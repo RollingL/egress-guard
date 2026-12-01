@@ -46,12 +46,15 @@ jobs:
           New-Item -ItemType Directory -Force "$D\sb" | Out-Null
           Copy-Item (Get-ChildItem -Recurse "$D\sbx" -Filter sing-box.exe).FullName "$D\sb\sing-box.exe"
           & "$D\sb\sing-box.exe" version | Select-Object -First 1
-          gh release download -R MetaCubeX/mihomo --pattern 'mihomo-windows-amd64-v[0-9]*.zip' -D $D
-          if ($?) {
-            Expand-Archive (Get-ChildItem "$D\mihomo-windows-amd64-v*.zip").FullName "$D\mhx"
+          gh release download -R MetaCubeX/mihomo --pattern 'mihomo-windows-amd64-v*.zip' -D $D
+          $zip = Get-ChildItem "$D\mihomo-windows-amd64-v*.zip" | Sort-Object Name | Select-Object -First 1
+          if ($zip) {
+            Write-Host "mihomo 压缩包：$($zip.Name)"
+            Expand-Archive $zip.FullName "$D\mhx"
             Copy-Item (Get-ChildItem -Recurse "$D\mhx" -Filter *.exe | Select-Object -First 1).FullName "$D\mihomo.exe"
             & "$D\mihomo.exe" -v
           } else { Write-Host 'mihomo 下载失败，跳过' }
+          $global:LASTEXITCODE = 0
       - name: 测量
         shell: pwsh
         run: .github/tun-noise/run-win.ps1
