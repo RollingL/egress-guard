@@ -41,7 +41,8 @@ fn start(state: StateFn) -> (EngineHandle, Log, Arc<AtomicUsize>) {
         }
     });
     let mut raw = RawConfig { whitelist: vec!["203.0.113.0/24".into()], ..Default::default() };
-    raw.apps = vec!["/usr/bin/curl".into()];
+    // 受控应用要写成本平台的完整路径
+    raw.apps = vec![if cfg!(windows) { r"C:\a\curl.exe" } else { "/usr/bin/curl" }.into()];
     raw.detect.services = vec![format!("http://127.0.0.1:{port}/")];
     raw.behavior.debounce_ms = 300;
     let log: Log = Arc::default();
