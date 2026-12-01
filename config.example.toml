@@ -47,7 +47,8 @@ proxy = ""
 [behavior]
 # 启动时先阻断，确认出口 IP 在白名单后再放行
 start_blocked = true
-# 网络变化时立即先阻断，重新检测确认后再放行（防止切换瞬间泄漏）
+# 网络变化时立即先阻断，重新检测确认后再放行（防止切换瞬间泄漏）。
+# 只有网卡地址、路由或去公网的源地址真的变了才算网络变化；系统发来的参数刷新类通知会被忽略
 block_on_network_change = true
 # 切换为阻断时，主动断开受控应用已有的 IPv4 TCP 连接
 kill_existing_tcp = true

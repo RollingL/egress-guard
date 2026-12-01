@@ -268,7 +268,7 @@ impl Default for DetectConfig {
 pub struct BehaviorConfig {
     /// 启动时先阻断，确认出口 IP 在白名单后再放行（避免启动瞬间泄漏）。
     pub start_blocked: bool,
-    /// 检测到网卡/地址/路由变化时立即先阻断，再重新检测出口 IP。
+    /// 检测到网卡/地址/路由变化时立即先阻断，再重新检测出口 IP（只算真的变了的，见 `netstate`）。
     pub block_on_network_change: bool,
     /// 切换到阻断时，强制断开受控应用现有的 IPv4 TCP 连接。
     pub kill_existing_tcp: bool,

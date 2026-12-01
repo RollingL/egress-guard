@@ -2,14 +2,16 @@
 //! macOS 上检测走降权子进程，测试环境里不一定能运行，只在其他平台跑。
 #![cfg(not(target_os = "macos"))]
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::{IpAddr, TcpListener};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egress_guard::config::{Config, RawConfig};
-use egress_guard::engine::{self, Event, Status};
+use egress_guard::engine::{self, Event, Status, StateFn};
+use egress_guard::netstate::Snapshot;
 
 #[test]
 fn continuous_network_changes_still_get_checked() {
@@ -28,7 +30,14 @@ fn continuous_network_changes_still_get_checked() {
     let mut raw = RawConfig { whitelist: vec!["203.0.113.0/24".into()], ..Default::default() };
     raw.detect.services = vec![format!("http://127.0.0.1:{port}/")];
     raw.behavior.debounce_ms = 500;
-    let eng = engine::spawn(Config::from_raw(raw).unwrap(), true, false, None, Arc::new(|_: &Status| {}));
+    // 每次读取的网络状态都不同：每个通知都是真的变化
+    let n = AtomicU32::new(0);
+    let state: StateFn = Arc::new(move |_| {
+        let i = n.fetch_add(1, Ordering::SeqCst);
+        let addr = IpAddr::from([10, 0, (i >> 8) as u8, i as u8]);
+        Some(Snapshot::from_parts(vec![("eth0".into(), "eth0".into(), vec![addr])], None, BTreeMap::new(), None, None))
+    });
+    let eng = engine::spawn_with_state(Config::from_raw(raw).unwrap(), true, false, None, Arc::new(|_: &Status| {}), state);
     // 等启动时的那次检测完成
     let t = Instant::now();
     while hits.load(Ordering::SeqCst) == 0 && t.elapsed() < Duration::from_secs(10) {

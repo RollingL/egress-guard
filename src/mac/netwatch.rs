@@ -2,6 +2,8 @@
 //!
 //! 路由套接字很"吵"：ARP/邻居表项、按目的地克隆的主机路由都会产生消息。这里只关心
 //! 地址增删、网卡状态变化和非主机路由的增删改；AirDrop 等使用的 awdl/llw 接口频繁开关，忽略。
+//! 剩下的消息里仍有不少什么都没变的（例如只带 fe80:: 的系统接口），由引擎比较网络状态快照
+//! （见 `netstate`）后再决定是不是网络变化。
 
 use std::ffi::CStr;
 
@@ -23,10 +25,7 @@ const RTF_WASCLONED: i32 = 0x20000;
 /// 监听线程的句柄（线程随进程结束）。
 pub struct Watcher;
 
-/// 被忽略的接口名前缀。
-fn ignored_interface(name: &str) -> bool {
-    ["awdl", "llw", "anpi", "ap", "bridge", "gif", "stf"].iter().any(|p| name.starts_with(p))
-}
+use crate::netstate::ignored_interface;
 
 fn if_name(index: u16) -> String {
     let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];

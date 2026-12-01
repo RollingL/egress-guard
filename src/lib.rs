@@ -22,6 +22,7 @@ pub mod logbuf;
 #[cfg(target_os = "macos")]
 pub mod mac;
 pub mod netext;
+pub mod netstate;
 pub mod pfrules;
 pub mod uninstall;
 pub mod update;

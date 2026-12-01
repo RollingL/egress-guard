@@ -16,10 +16,18 @@ use crate::controller::{Controller, DryRunFirewall, Egress, Firewall};
 use crate::discovery::{self, ExtraApp, Found, PendingChild, WatchSettings};
 use crate::egress::Detectors;
 use crate::leaktest::ifaces::Adapter;
+use crate::netstate::{self, Snapshot};
 use crate::{logbuf, vpn};
 
 /// 阻断规则同步失败后的重试间隔。
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// 「没有实际变化、已忽略」的系统网络通知最多每隔这么久在日志里汇总一次（第一次立即记）。
+const IGNORED_LOG_INTERVAL: Duration = Duration::from_secs(600);
+
+/// 读取当前网络状态（网卡地址、路由表、去公网的源地址），用来判断系统通知是不是真的变了。
+/// 参数是刚列出的网卡（列不出时为 None）。测试里可以换成假的。
+pub type StateFn = Arc<dyn Fn(Option<&[Adapter]>) -> Option<Snapshot> + Send + Sync>;
 
 /// 发给引擎的事件。
 pub enum Event {
@@ -185,15 +193,28 @@ pub fn spawn(
     learned_file: Option<PathBuf>,
     reporter: Reporter,
 ) -> EngineHandle {
+    spawn_with_state(cfg, dry_run, strict, learned_file, reporter, Arc::new(Snapshot::take))
+}
+
+/// 同 [`spawn`]，但用 `state` 读取网络状态（测试用来模拟网络真的变了 / 没变）。
+pub fn spawn_with_state(
+    cfg: Config,
+    dry_run: bool,
+    strict: bool,
+    learned_file: Option<PathBuf>,
+    reporter: Reporter,
+    state: StateFn,
+) -> EngineHandle {
     let (tx, rx) = mpsc::channel();
     let loop_tx = tx.clone();
     let join = std::thread::Builder::new()
         .name("engine".into())
-        .spawn(move || run(cfg, dry_run, strict, learned_file, loop_tx, rx, reporter))
+        .spawn(move || run(cfg, dry_run, strict, learned_file, loop_tx, rx, reporter, state))
         .expect("无法创建引擎线程");
     EngineHandle { tx, join: Mutex::new(Some(join)) }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     cfg: Config,
     dry_run: bool,
@@ -202,6 +223,7 @@ fn run(
     tx: Sender<Event>,
     rx: Receiver<Event>,
     reporter: Reporter,
+    state: StateFn,
 ) -> Result<()> {
     let mut status = Status { running: true, per_app: true, ..Default::default() };
 
@@ -213,7 +235,13 @@ fn run(
     // 引擎退出时 vpn_watch 被丢弃，线程随之结束
     let vpn_watch = vpn::spawn_engine_watch(tx.clone());
     vpn_watch.set_paused(nothing_to_protect(&cfg));
-    let mut adapters: Vec<Adapter> = vpn::scan().unwrap_or_default();
+    let scanned = vpn::scan();
+    let mut adapters: Vec<Adapter> = scanned.clone().unwrap_or_default();
+    // 上一次确认的网络状态：系统发来变化通知时与它比较，没有实际变化就不当作网络变化
+    let mut net_state: Option<Snapshot> = state(scanned.as_deref());
+    // 因为没有实际变化而忽略的通知（汇总写日志）
+    let mut ignored: u32 = 0;
+    let mut ignored_logged: Option<Instant> = None;
     // 守护中的 VPN 网卡（名称 + 稳定标识）与上一次看到的 VPN 网卡（含地址，用来发现同名换址）
     let mut guarded: Vec<vpn::Link> = Vec::new();
     let mut vpn_links: Vec<vpn::Link> = vpn::links(&adapters, &cfg.vpn);
@@ -351,26 +379,51 @@ fn run(
         match event {
             Ok(Event::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(Event::NetworkChanged) => {
+                // 先清标志再读状态：之后的通知会再发一个事件，之前的变化都能在下面读到的状态里看到
                 net.taken();
                 // 先看是不是守护中的 VPN 断了（原因更明确，也不受「网络变化时先阻断」开关影响）
                 // 列不出网卡时沿用上一次的结果（不当作全部断开）
-                if let Some(a) = vpn::scan() {
-                    adapters = a;
+                let scanned = vpn::scan();
+                if let Some(a) = &scanned {
+                    adapters = a.clone();
                 }
                 let vpn_blocked = check_vpn!();
-                // 每次网络变化都作废之前的出口（包括还没生效的放行），并按设置先行阻断；
-                // 防抖只合并之后的检测。防抖期间手动检测或改配置已经放行时，新的变化同样先阻断
-                if !vpn_blocked {
-                    if let Err(e) = ctrl.on_network_change() {
-                        log::error!("{e:#}");
+                // 系统的通知里有很多什么都没变的（有效期刷新、跃点数调整、只带 fe80:: 的接口等）：
+                // 和上一次的网络状态比较，网卡地址、路由、去公网的源地址都没变就忽略，不阻断也不重新检测
+                let now_state = state(scanned.as_deref());
+                let what = netstate::changed(net_state.as_ref(), now_state.as_ref(), ctrl.config().ipv6.mode);
+                match (what, vpn_blocked) {
+                    (None, false) => {
+                        ignored += 1;
+                        log::debug!("收到系统网络通知，但网卡地址、路由和出口源地址都没有变化，忽略");
+                        if ignored_logged.is_none_or(|t| t.elapsed() >= IGNORED_LOG_INTERVAL) {
+                            log::info!("已忽略 {ignored} 次没有实际变化的系统网络通知（网卡地址、路由、出口源地址都没变）");
+                            ignored = 0;
+                            ignored_logged = Some(Instant::now());
+                        }
+                    }
+                    (what, vpn_blocked) => {
+                        log::info!("网络发生变化：{}", what.as_deref().unwrap_or("守护中的 VPN 网卡断开"));
+                        // 读不到状态时保留上一次的，之后照样和它比较
+                        if now_state.is_some() {
+                            net_state = now_state;
+                        }
+                        // 每次网络变化都作废之前的出口（包括还没生效的放行），并按设置先行阻断；
+                        // 防抖只合并之后的检测。防抖期间手动检测或改配置已经放行时，新的变化同样先阻断
+                        if !vpn_blocked {
+                            if let Err(e) = ctrl.on_network_change() {
+                                log::error!("{e:#}");
+                            }
+                        }
+                        // 正在进行的检测结果作废；等网络安静下来再检测
+                        generation += 1;
+                        let now = Instant::now();
+                        let started = *change_started.get_or_insert(now);
+                        debounce_until =
+                            Some(settle_deadline(now, started, Duration::from_millis(ctrl.config().behavior.debounce_ms)));
+                        next_check = None;
                     }
                 }
-                // 正在进行的检测结果作废；等网络安静下来再检测
-                generation += 1;
-                let now = Instant::now();
-                let started = *change_started.get_or_insert(now);
-                debounce_until = Some(settle_deadline(now, started, Duration::from_millis(ctrl.config().behavior.debounce_ms)));
-                next_check = None;
             }
             Ok(Event::CheckNow) => {
                 log::info!("手动触发检测");
@@ -522,7 +575,7 @@ fn run(
                 if watcher.is_some() {
                     watch_retry.done();
                     log::info!("网卡变化监听已恢复");
-                    // 监听中断期间可能错过了变化：按网络变化处理
+                    // 监听中断期间可能错过了变化：和中断前的网络状态比较，变了就按网络变化处理
                     let _ = tx.send(Event::NetworkChanged);
                 } else {
                     watch_retry.failed();
