@@ -175,14 +175,20 @@ fn service_row(ui: &mut egui::Ui, p: &Palette, i: usize, n: usize, url: &str, pr
         None => (String::new(), p.secondary),
         Some(Probe::Running) => ("检测中…".to_owned(), p.secondary),
         Some(Probe::Done { result: Ok(ip), .. }) => (format!("返回 {ip}"), p.secondary),
-        Some(Probe::Done { result: Err(e), .. }) => (e.clone(), p.orange),
+        Some(Probe::Done { result: Err(e), .. }) => (friendly_error(e), p.orange),
+    };
+    let raw_error = match probe {
+        Some(Probe::Done { result: Err(e), .. }) => Some(e.as_str()),
+        _ => None,
     };
     let h = if sub.is_empty() { 34.0 } else { 44.0 };
     let mut action = None;
     ui.horizontal(|ui| {
         ui.set_min_height(h);
         if ordered {
-            ui.allocate_ui_with_layout(Vec2::new(18.0, h), Layout::left_to_right(Align::Center), |ui| {
+            // 序号与网址的第一行对齐
+            ui.allocate_ui_with_layout(Vec2::new(18.0, h), Layout::top_down(Align::Min), |ui| {
+                ui.add_space(if sub.is_empty() { 9.0 } else { 5.0 });
                 ui.label(RichText::new(format!("{}", i + 1)).size(12.0).color(p.tertiary));
             });
         }
@@ -193,7 +199,10 @@ fn service_row(ui: &mut egui::Ui, p: &Palette, i: usize, n: usize, url: &str, pr
             ui.add(egui::Label::new(RichText::new(url).monospace().color(p.label)).truncate());
             if !sub.is_empty() {
                 ui.add_space(-5.0);
-                ui.add(egui::Label::new(RichText::new(&sub).size(12.0).color(sub_color)).truncate());
+                let l = ui.add(egui::Label::new(RichText::new(&sub).size(12.0).color(sub_color)).truncate());
+                if let Some(e) = raw_error {
+                    l.on_hover_text(e);
+                }
             }
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -250,6 +259,29 @@ fn arrow_button(ui: &mut egui::Ui, p: &Palette, up: bool, enabled: bool) -> egui
     } else {
         resp
     }
+}
+
+/// 把常见的失败原因换成好懂的说法（原文悬停可看）。
+pub fn friendly_error(e: &str) -> String {
+    let has = |keys: &[&str]| keys.iter().any(|k| e.contains(k));
+    let hint = if has(&["failed to lookup address", "No such host is known", "nodename nor servname", "Name or service not known", "No address associated", "os error 11001"]) {
+        "域名解析不出地址：服务可能已经停用，或者域名被拦截"
+    } else if has(&["CONNECT proxy failed", "proxy server responded"]) {
+        "代理没有连上这个服务"
+    } else if has(&["timeout", "timed out", "os error 10060"]) {
+        "超时没有响应"
+    } else if has(&["Connection refused", "os error 10061", "os error 111"]) {
+        "连接被拒绝"
+    } else if has(&["Network is unreachable", "os error 10051", "os error 101", "No route to host"]) {
+        "网络不通：本机没有这个地址族（IPv4 / IPv6）的路由"
+    } else if has(&["certificate", "cert chain", "native-tls", "SSL", "TLS"]) {
+        "TLS 连接失败（证书校验没通过）"
+    } else if let Some(code) = e.split("http status: ").nth(1) {
+        return format!("服务返回 HTTP {}", code.trim());
+    } else {
+        return e.to_owned();
+    };
+    hint.to_owned()
 }
 
 /// 整理用户输入的网址：去掉首尾空白，没写 `http(s)://` 时补上 `https://`；重复、格式不对时返回原因。
@@ -315,6 +347,18 @@ mod tests {
         assert!(normalize_url("https://a b", &list).unwrap_err().contains("空格"));
         assert!(normalize_url("ftp://example.org", &list).unwrap_err().contains("http"));
         assert!(normalize_url("https://", &list).is_err());
+    }
+
+    #[test]
+    fn friendly_errors() {
+        assert!(friendly_error("io: No such host is known. (os error 11001)").contains("域名解析"));
+        assert!(friendly_error("io: failed to lookup address information: Name or service not known").contains("域名解析"));
+        assert!(friendly_error("timeout: global").contains("超时"));
+        assert!(friendly_error("io: Network is unreachable (os error 101)").contains("网络不通"));
+        assert!(friendly_error("native-tls: unable to find any user-specified roots in the final cert chain").contains("TLS"));
+        assert_eq!(friendly_error("http status: 403"), "服务返回 HTTP 403");
+        assert_eq!(friendly_error("响应中没有 IP: \"<html>\""), "响应中没有 IP: \"<html>\"");
+        assert_eq!(friendly_error("返回的不是 IPv4 地址（2001:db8::1）"), "返回的不是 IPv4 地址（2001:db8::1）");
     }
 
     #[test]

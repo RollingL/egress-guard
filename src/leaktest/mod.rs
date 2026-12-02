@@ -398,6 +398,8 @@ pub struct Lookup {
     pub failed: usize,
     /// 没查到的原因（只记第一个）。
     pub error: Option<String>,
+    /// 主用服务第一次失败的原因（之后的 IP 直接问备用服务）。
+    pub primary_error: Option<String>,
 }
 
 impl Lookup {
@@ -413,7 +415,8 @@ impl Lookup {
         } else if self.total == 0 {
             "没有需要查询的公网地址".to_owned()
         } else if self.fallback > 0 {
-            format!("{} 个 IP 都查到了，其中 {} 个用的是备用服务 {FALLBACK}", self.total, self.fallback)
+            let why = self.primary_error.as_deref().map(|e| format!("（{PRIMARY}：{e}）")).unwrap_or_default();
+            format!("{} 个 IP 都查到了，其中 {} 个用的是备用服务 {FALLBACK}{why}", self.total, self.fallback)
         } else {
             format!("{PRIMARY} 查到 {} 个 IP", self.total)
         };
@@ -491,7 +494,11 @@ fn lookup_with(ips: &[IpAddr], cancel: &(dyn Fn() -> bool + Sync), fetch: &(dyn 
             (Err(e1), Err(e2)) => Err(anyhow!("{PRIMARY}：{e1:#}；{FALLBACK}：{e2:#}")),
         })
     });
-    let mut out = Lookup { total: uniq.len(), ..Default::default() };
+    let primary_error = primary_down.into_inner().unwrap_or_else(|e| e.into_inner());
+    if let Some(e) = &primary_error {
+        log::info!("归属查询：{PRIMARY} 失败，改用 {FALLBACK}：{e}");
+    }
+    let mut out = Lookup { total: uniq.len(), primary_error, ..Default::default() };
     let mut infos: Vec<Option<IpInfo>> = Vec::with_capacity(uniq.len());
     for r in found.into_iter().map(Option::flatten) {
         infos.push(match r {
@@ -917,6 +924,7 @@ mod tests {
         let net = FakeNet::new(&pages);
         let l = lookup_with(&many, &|| false, &|u| net.fetch(u));
         assert_eq!((l.total, l.fallback, l.failed), (40, 40, 0));
+        assert!(l.status().detail.contains("连接失败"), "{:?}", l.status());
         let primaries = many.iter().filter(|&&i| net.asked(&primary_url(i))).count();
         assert!(primaries <= LOOKUP_PARALLEL, "主用服务被问了 {primaries} 次");
 
