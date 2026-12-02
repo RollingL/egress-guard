@@ -402,9 +402,8 @@ impl HttpSource {
 
 /// HTTP 检测源用的客户端。不走代理：域名必须由本机的系统解析器解析，测的才是本机的 DNS。
 fn http_agent() -> ureq::Agent {
-    use ureq::tls::{TlsConfig, TlsProvider};
     ureq::Agent::config_builder()
-        .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
+        .tls_config(crate::egress::tls_config())
         .proxy(None)
         .timeout_global(Some(Duration::from_secs(10)))
         .user_agent(concat!("egress-guard/", env!("CARGO_PKG_VERSION")))

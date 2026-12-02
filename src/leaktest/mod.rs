@@ -426,9 +426,8 @@ impl Lookup {
 /// 先问 [`PRIMARY`]；它失败或者没给出 AS 号时问 [`FALLBACK`]。两家都用 HTTPS、支持 IPv4 和 IPv6、不需要注册。
 /// `cancel` 为真时不再发出新的查询（已经发出的照常收尾）。
 pub fn lookup_info(ips: &[IpAddr], cancel: &(dyn Fn() -> bool + Sync)) -> Lookup {
-    use ureq::tls::{TlsConfig, TlsProvider};
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
+        .tls_config(crate::egress::tls_config())
         .timeout_global(Some(Duration::from_secs(6)))
         // 与其他测试请求一样直连：不用环境变量里的代理（ureq 默认会读），归属查询看的是本机直连能到的服务
         .proxy(None)

@@ -12,9 +12,8 @@ fn main() {
         println!("{url}: {:?} ({} ms)", r.map_err(|e| format!("{e:#}")), t.elapsed().as_millis());
     }
     println!("== DNS HTTP 检测源");
-    use ureq::tls::{TlsConfig, TlsProvider};
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
+        .tls_config(egress_guard::egress::tls_config())
         .proxy(proxy.as_deref().map(|p| ureq::Proxy::new(p).unwrap()))
         .timeout_global(Some(Duration::from_secs(15)))
         .http_status_as_error(false)
@@ -35,9 +34,28 @@ fn main() {
             Err(e) => println!("{}: ERR {e} ({} ms) url={url}", s.name(), t.elapsed().as_millis()),
         }
     }
+    println!("== STUN 服务器（逐个）");
+    for srv in ["myip.addr.tools:3478", "stun.cloudflare.com:3478", "stun.l.google.com:19302", "stun.miwifi.com:3478"] {
+        let t = Instant::now();
+        let r = stun_once(srv);
+        println!("{srv}: {r} ({} ms)", t.elapsed().as_millis());
+    }
     println!("== 更新检查");
     match egress_guard::update::fetch_latest("RollingL/egress-guard", "", Duration::from_secs(15)) {
         Ok(r) => println!("最新版本 {} 下载 {:?}", r.version, r.download),
         Err(e) => println!("更新检查失败：{e:#}"),
     }
+}
+
+/// 发一个 STUN 绑定请求，读出映射地址（只看有没有回应）。
+fn stun_once(srv: &str) -> String {
+    use std::net::{ToSocketAddrs, UdpSocket};
+    let addr = match srv.to_socket_addrs().ok().and_then(|mut a| a.find(|x| x.is_ipv4())) { Some(a) => a, None => return "解析失败".into() };
+    let s = UdpSocket::bind("0.0.0.0:0").unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut req = vec![0u8, 1, 0, 0, 0x21, 0x12, 0xA4, 0x42];
+    req.extend_from_slice(&[7u8; 12]);
+    if let Err(e) = s.send_to(&req, addr) { return format!("发送失败 {e}"); }
+    let mut buf = [0u8; 1500];
+    match s.recv_from(&mut buf) { Ok((n, _)) => format!("有回应 {n} 字节"), Err(e) => format!("无回应 {e}") }
 }
