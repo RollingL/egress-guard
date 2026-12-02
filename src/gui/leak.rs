@@ -328,6 +328,20 @@ fn toggle_chip(ui: &mut egui::Ui, p: &Palette, on: &mut bool, text: &str) -> egu
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// 解析器行的「信任」按钮：不认识的解析器可以一键加入可信列表，返回（按钮文字，要加入的条目）。
+/// 有 AS 号时按自治系统信任（公共解析器向外查询的 IP 不固定），查不到 AS 号时只信任这一个 IP。
+///
+/// 0.9.5 起解析器不再判为「泄露」而是「未知解析器」，按钮却还只在「泄露」时显示，所以一直没出现过。
+fn trust_option(x: &dns::Resolver) -> Option<(String, String)> {
+    if !matches!(x.verdict, Verdict::Unknown | Verdict::Leak) {
+        return None;
+    }
+    Some(match x.info.as_ref().and_then(|i| i.asn) {
+        Some(a) => (format!("信任 AS{a}"), format!("AS{a}")),
+        None => ("信任此 IP".to_owned(), x.ip.to_string()),
+    })
+}
+
 /// 列表行：左侧主文字（等宽）+ 说明，右侧控件。
 fn item_row(ui: &mut egui::Ui, p: &Palette, main: &str, sub: &str, right: impl FnOnce(&mut egui::Ui)) {
     /// 右侧（判定标签、「信任」按钮）预留的宽度；左侧文字超出时截断，悬停看全文。
@@ -538,14 +552,9 @@ impl App {
                 if !x.sources.is_empty() {
                     sub.push_str(&format!("{}{}", if sub.is_empty() { "" } else { " · " }, x.sources.join("、")));
                 }
-                let asn = x.info.as_ref().and_then(|i| i.asn);
                 item_row(ui, p, &x.ip.to_string(), &sub, |ui| {
                     theme::chip(ui, verdict_color(p, x.verdict), x.verdict.label()).on_hover_text(verdict_hint(x.verdict));
-                    if x.verdict.is_leak() {
-                        let (label, entry) = match asn {
-                            Some(a) => (format!("信任 AS{a}"), format!("AS{a}")),
-                            None => ("信任".to_owned(), x.ip.to_string()),
-                        };
+                    if let Some((label, entry)) = trust_option(x) {
                         let hover = format!("把 {entry} 加入可信 DNS 解析器（保存后生效）");
                         if theme::text_button(ui, p.accent, &label).on_hover_text(hover).clicked() {
                             trust = Some(entry);
@@ -876,6 +885,48 @@ impl LeakView {
         match self {
             LeakView::Done { level, .. } => *level,
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::leaktest::IpInfo;
+
+    fn resolver(ip: &str, asn: Option<u32>) -> dns::Resolver {
+        dns::Resolver {
+            ip: ip.parse().unwrap(),
+            queries: 1,
+            sources: vec![],
+            protos: vec![],
+            info: asn.map(|a| IpInfo { asn: Some(a), ..Default::default() }),
+            verdict: Verdict::Unknown,
+        }
+    }
+
+    #[test]
+    fn unknown_resolvers_can_be_trusted() {
+        // 不在白名单、不可信的解析器经过判定是「未知」：要有信任按钮
+        let judge = Judge::from_strings(&["203.0.113.0/24".to_owned()], &[]);
+        let mut x = resolver("8.8.8.8", Some(15169));
+        x.verdict = judge.resolver(x.ip, Some(15169), None);
+        assert_eq!(x.verdict, Verdict::Unknown);
+        assert_eq!(trust_option(&x), Some(("信任 AS15169".to_owned(), "AS15169".to_owned())));
+        // 没查到 AS 号：只信任这个 IP
+        let x = resolver("9.9.9.9", None);
+        assert_eq!(trust_option(&x), Some(("信任此 IP".to_owned(), "9.9.9.9".to_owned())));
+        // 加入可信以后就不再显示
+        let judge = Judge::from_strings(&["203.0.113.0/24".to_owned()], &["AS15169".to_owned()]);
+        let mut x = resolver("8.8.8.8", Some(15169));
+        x.verdict = judge.resolver(x.ip, Some(15169), None);
+        assert_eq!(x.verdict, Verdict::Trusted);
+        assert_eq!(trust_option(&x), None);
+        // 白名单内、同一网络、局域网：不需要
+        for v in [Verdict::Whitelisted, Verdict::SameNetwork, Verdict::Local] {
+            let mut x = resolver("203.0.113.53", Some(64500));
+            x.verdict = v;
+            assert_eq!(trust_option(&x), None, "{v:?}");
         }
     }
 }
