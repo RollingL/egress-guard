@@ -158,7 +158,7 @@ Register-ScheduledTask -TaskName "egress-guard-cli" -Action $action -Trigger $tr
 
 - `apps` 写 exe 完整路径，TOML 里用单引号就不用转义反斜杠。应用文件必须存在（WFP 根据文件路径生成应用 ID）。
 - `detect.fail_mode`：检测失败时 `block`（默认）/ `allow` / `keep`，在连续失败 `failure_threshold` 次后生效。
-- `detect.services`：任意返回包含 IP 文本的 HTTPS 地址都可以。
+- `detect.services`：任意返回包含 IP 文本的 HTTPS 地址都可以。界面的设置页里可以点上移 / 下移调整顺序、添加删除，点「全部检测」按当前设置向每个服务各查询一次，看返回的 IP 和耗时，再点「按速度排序」把又快又能用的排在前面。IPv6 查询服务（`[ipv6] services`）同样可以添加删除和检测。默认列表从 0.9.10 起不再包含 `4.ipw.cn` / `6.ipw.cn`（ipw.cn 已经没有域名记录）；配置里还是旧的默认列表时会自动换成新的默认列表，改过的列表保持不变。
 - `detect.proxy`：通过代理检测出口，默认为空（直连检测），见下面「注意事项」。地址里可以带用户名密码（`http://user:pass@host:port`），这时和 GitHub 令牌一样当作凭据：配置文件只让所有者读写，日志、状态和错误信息里显示为 `***`，macOS 上非管理员账户读到的配置也是 `***`，检测子进程通过管道而不是命令行参数拿到它。
 - `[block_all]`：全局断网，界面里在 **全局断网** 页设置。默认放行局域网和 DNS。
 - `[leak_test]`：泄露测试的可信 DNS 解析器、检测源、STUN 服务器和自动测试，界面里在 **泄露测试** 页设置。

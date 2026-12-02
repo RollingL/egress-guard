@@ -96,8 +96,22 @@ impl Default for Ipv6Config {
     fn default() -> Self {
         Self {
             mode: Ipv6Mode::Block,
-            services: vec!["https://6.ipw.cn".into(), "https://api6.ipify.org".into(), "https://v6.ident.me".into()],
+            services: vec!["https://api-ipv6.ip.sb/ip".into(), "https://api6.ipify.org".into(), "https://v6.ident.me".into()],
         }
+    }
+}
+
+/// 0.9.9 及以前的默认查询服务。ipw.cn 到 2026-12 已经没有任何域名记录（4.ipw.cn、6.ipw.cn 都解析不出地址），
+/// 配置里还是原样的旧默认列表时换成新的默认列表；用户改过的列表不动（设置页可以一键检测哪些不能用）。
+const OLD_DEFAULT_SERVICES: [&str; 4] =
+    ["https://4.ipw.cn", "https://api.ipify.org", "https://ifconfig.me/ip", "https://checkip.amazonaws.com"];
+const OLD_DEFAULT_V6_SERVICES: [&str; 3] = ["https://6.ipw.cn", "https://api6.ipify.org", "https://v6.ident.me"];
+
+/// 列表与旧默认列表完全相同时换成新的默认列表。
+fn migrate_default_services(list: &mut Vec<String>, old: &[&str], new: Vec<String>, name: &str) {
+    if list.len() == old.len() && list.iter().zip(old).all(|(a, b)| a.trim() == *b) {
+        log::info!("{name} 还是旧的默认列表（其中 ipw.cn 已经停用），换成新的默认列表：{}", new.join("、"));
+        *list = new;
     }
 }
 
@@ -251,7 +265,7 @@ impl Default for DetectConfig {
             interval_secs: 60,
             timeout_secs: 5,
             services: vec![
-                "https://4.ipw.cn".into(),
+                "https://api-ipv4.ip.sb/ip".into(),
                 "https://api.ipify.org".into(),
                 "https://ifconfig.me/ip".into(),
                 "https://checkip.amazonaws.com".into(),
@@ -519,6 +533,7 @@ impl Config {
         let mut behavior = raw.behavior;
         behavior.debounce_ms = clamp_field("[behavior] debounce_ms", behavior.debounce_ms, MAX_DEBOUNCE_MS);
         detect.services.retain(|s| !s.trim().is_empty());
+        migrate_default_services(&mut detect.services, &OLD_DEFAULT_SERVICES, DetectConfig::default().services, "[detect] services");
         detect.proxy = detect.proxy.trim().to_owned();
         if !detect.proxy.is_empty() {
             if let Err(e) = ureq::Proxy::new(&detect.proxy) {
@@ -567,6 +582,7 @@ impl Config {
         vpn.check_interval_secs = clamp_field("[vpn] check_interval_secs", vpn.check_interval_secs, MAX_INTERVAL_SECS);
         let mut ipv6 = raw.ipv6;
         ipv6.services.retain(|s| !s.trim().is_empty());
+        migrate_default_services(&mut ipv6.services, &OLD_DEFAULT_V6_SERVICES, Ipv6Config::default().services, "[ipv6] services");
         if ipv6.mode == Ipv6Mode::Check && ipv6.services.is_empty() {
             bail!("检测 IPv6 出口需要至少一个 IPv6 查询服务");
         }
@@ -1302,5 +1318,21 @@ apps = ['C:\Program Files\App\app.exe']
     fn example_config_is_valid() {
         let text = include_str!("../config.example.toml");
         Config::parse(text).unwrap();
+    }
+
+    #[test]
+    fn old_default_services_are_replaced() {
+        let old = OLD_DEFAULT_SERVICES.map(|s| format!("{s:?}")).join(", ");
+        let old6 = OLD_DEFAULT_V6_SERVICES.map(|s| format!("{s:?}")).join(", ");
+        let c = Config::parse(&format!("{SAMPLE}\n[detect]\nservices=[{old}]\n[ipv6]\nmode=\"check\"\nservices=[{old6}]")).unwrap();
+        assert_eq!(c.detect.services, DetectConfig::default().services);
+        assert_eq!(c.ipv6.services, Ipv6Config::default().services);
+        assert!(!c.detect.services.iter().chain(&c.ipv6.services).any(|s| s.contains("ipw.cn")));
+        // 用户改过的列表（顺序、增删）不动
+        let custom = "\"https://api.ipify.org\", \"https://4.ipw.cn\", \"https://ifconfig.me/ip\", \"https://checkip.amazonaws.com\"";
+        let c = Config::parse(&format!("{SAMPLE}\n[detect]\nservices=[{custom}]")).unwrap();
+        assert_eq!(c.detect.services[1], "https://4.ipw.cn");
+        let c = Config::parse(&format!("{SAMPLE}\n[detect]\nservices=[\"https://4.ipw.cn\"]")).unwrap();
+        assert_eq!(c.detect.services, vec!["https://4.ipw.cn"]);
     }
 }
