@@ -578,7 +578,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(RichText::new("检测源：").size(12.0).color(p.secondary));
-                for s in &r.sources {
+                let dot = |ui: &mut egui::Ui, s: &dns::SourceStatus| {
                     let c = if s.ok { p.green } else { p.orange };
                     let hover = if s.ok { s.detail.clone() } else { format!("失败：{}", s.detail) };
                     ui.horizontal(|ui| {
@@ -589,7 +589,13 @@ impl App {
                     })
                     .response
                     .on_hover_text(hover);
+                };
+                for s in &r.sources {
+                    dot(ui, s);
                 }
+                // 归属查询（AS 号、运营商）不是检测源，用竖线隔开；失败时变橙色，悬停看原因
+                ui.label(RichText::new("|").size(12.0).color(p.secondary));
+                dot(ui, &r.lookup);
             });
         });
         if let Some(e) = trust {
@@ -780,7 +786,7 @@ impl App {
             p,
             "DNS 测试解析几个随机子域名，由检测服务的权威服务器告诉本程序是哪些解析器来查询的（方法参考 addr.tools 与 MyIP）。\
              WebRTC 测试从默认路由和每个网卡分别向 STUN 服务器发送绑定请求，与浏览器收集 ICE 候选地址的方式相同。\
-             解析器与出口 IP 的归属信息来自 ip.addr.tools。",
+             解析器与出口 IP 的归属信息（运营商、AS 号、地区）来自 ip.sb，查不到 AS 号时用 RIPEstat 补上。",
         );
     }
 }
