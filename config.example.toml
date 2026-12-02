@@ -29,7 +29,7 @@ timeout_secs = 5
 # 响应可以是纯 IP，也可以是包含 IP 的一段文字。
 # 注意：如果用分流 VPN/代理，请选与受控应用走同一出口的服务。
 services = [
-    "https://4.ipw.cn",
+    "https://api-ipv4.ip.sb/ip",
     "https://api.ipify.org",
     "https://ifconfig.me/ip",
     "https://checkip.amazonaws.com",
@@ -138,7 +138,7 @@ check_interval_secs = 15
 # 0.9.1 及以前默认为 check；已有配置里写明了 mode 的，升级后保持不变。
 mode = "block"
 # 只走 IPv6 的出口查询服务，同时查询，取第一个成功结果
-services = ["https://6.ipw.cn", "https://api6.ipify.org", "https://v6.ident.me"]
+services = ["https://api-ipv6.ip.sb/ip", "https://api6.ipify.org", "https://v6.ident.me"]
 
 [update]
 # 界面启动 20 秒后、之后每天检查一次 GitHub Releases，有新版本时提醒（只提醒，不会自动下载安装）

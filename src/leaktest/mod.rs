@@ -16,7 +16,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
@@ -159,6 +159,10 @@ pub fn dns_summary(r: &dns::DnsReport) -> (Level, String) {
     }
     if same_net > 0 {
         notes.push(format!("{same_net} 个解析器只是按自治系统推断与出口同网络"));
+    }
+    // 没查到 AS 号时，按 AS 号的可信条目和同网络判断都不生效，「未知」可能只是因为这个
+    if unknown > 0 && !r.lookup.ok {
+        notes.push("部分 IP 的归属（AS 号）没查到，按 AS 号信任的解析器也可能显示为未知".to_owned());
     }
     if ecs_partial > 0 && (ecs_leak > 0 || unknown > 0) {
         notes.push(format!("另有 {ecs_partial} 个客户端网段与白名单只部分重叠"));
@@ -332,7 +336,7 @@ pub fn random_u64() -> u64 {
     h.finish()
 }
 
-/// IP 的归属信息（来自 ip.addr.tools）。
+/// IP 的归属信息（见 [`lookup_info`]）。
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct IpInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -367,39 +371,197 @@ impl IpInfo {
 /// 同时进行的归属查询数上限（解析器可能有几十个，不要一下子开几十个连接）。
 const LOOKUP_PARALLEL: usize = 8;
 
-/// 查询多个 IP 的归属（并行，失败的为 None）。
+/// 归属查询的主用服务：一次拿到 AS 号、运营商和地区。
+/// （以前用的 ip.addr.tools 已经被作者撤掉：2026-12-02 查过，这个域名已经没有地址。）
+const PRIMARY: &str = "ip.sb";
+/// 备用服务：RIPE NCC 的公开数据接口，按全球 BGP 路由表给出宣告这个地址的自治系统（只有 AS 号和名称）。
+const FALLBACK: &str = "RIPEstat";
+
+fn primary_url(ip: IpAddr) -> String {
+    format!("https://api.ip.sb/geoip/{ip}")
+}
+
+fn fallback_url(ip: IpAddr) -> String {
+    format!("https://stat.ripe.net/data/prefix-overview/data.json?resource={ip}&sourceapp=egress-guard")
+}
+
+/// 一批归属查询的结果。
+#[derive(Debug, Clone, Default)]
+pub struct Lookup {
+    /// 与输入一一对应；没查到、不是公网地址、或者测试取消时为 None。
+    pub infos: Vec<Option<IpInfo>>,
+    /// 查询的公网 IP 数（去重后）。
+    pub total: usize,
+    /// 其中主用服务没给出 AS 号、由备用服务补上的数目。
+    pub fallback: usize,
+    /// 两个服务都没查到的数目。
+    pub failed: usize,
+    /// 没查到的原因（只记第一个）。
+    pub error: Option<String>,
+    /// 主用服务第一次失败的原因（之后的 IP 直接问备用服务）。
+    pub primary_error: Option<String>,
+}
+
+impl Lookup {
+    /// 显示在「检测源」一行里的状态。查询失败以前不会显示，AS 号就悄悄没了，所以单独列出来。
+    pub fn status(&self) -> dns::SourceStatus {
+        let detail = if self.failed > 0 {
+            format!(
+                "{} 个 IP 中有 {} 个没查到归属，按 AS 号信任和同网络判断对它们不生效。{}",
+                self.total,
+                self.failed,
+                self.error.as_deref().unwrap_or_default()
+            )
+        } else if self.total == 0 {
+            "没有需要查询的公网地址".to_owned()
+        } else if self.fallback > 0 {
+            let why = self.primary_error.as_deref().map(|e| format!("（{PRIMARY}：{e}）")).unwrap_or_default();
+            format!("{} 个 IP 都查到了，其中 {} 个用的是备用服务 {FALLBACK}{why}", self.total, self.fallback)
+        } else {
+            format!("{PRIMARY} 查到 {} 个 IP", self.total)
+        };
+        dns::SourceStatus { name: "归属查询".into(), ok: self.failed == 0, detail }
+    }
+}
+
+/// 查询多个 IP 的归属（运营商、AS 号、地区）。并行查询，不是公网地址的不查。
+///
+/// 先问 [`PRIMARY`]；它失败或者没给出 AS 号时问 [`FALLBACK`]。两家都用 HTTPS、支持 IPv4 和 IPv6、不需要注册。
 /// `cancel` 为真时不再发出新的查询（已经发出的照常收尾）。
-pub fn lookup_info(ips: &[IpAddr], cancel: &(dyn Fn() -> bool + Sync)) -> Vec<Option<IpInfo>> {
-    use ureq::tls::{TlsConfig, TlsProvider};
+pub fn lookup_info(ips: &[IpAddr], cancel: &(dyn Fn() -> bool + Sync)) -> Lookup {
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
+        .tls_config(crate::egress::tls_config())
         .timeout_global(Some(Duration::from_secs(6)))
         // 与其他测试请求一样直连：不用环境变量里的代理（ureq 默认会读），归属查询看的是本机直连能到的服务
         .proxy(None)
         .user_agent(concat!("egress-guard/", env!("CARGO_PKG_VERSION")))
         .build()
         .into();
+    let fetch = |url: &str| -> Result<String> {
+        Ok(agent
+            .get(url)
+            .header("Accept", "application/json")
+            .call()?
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024)
+            .read_to_string()?)
+    };
+    lookup_with(ips, cancel, &fetch)
+}
+
+/// [`lookup_info`] 的查询流程；`fetch` 取回一个网址的响应正文（测试里换成假的）。
+fn lookup_with(ips: &[IpAddr], cancel: &(dyn Fn() -> bool + Sync), fetch: &(dyn Fn(&str) -> Result<String> + Sync)) -> Lookup {
     // 同一个 IP 只查一次（例如 ECS 网段与出口相同时）
-    let mut uniq: Vec<IpAddr> = ips.to_vec();
+    let mut uniq: Vec<IpAddr> = ips.iter().copied().filter(|ip| is_public(*ip)).collect();
     uniq.sort();
     uniq.dedup();
-    let found = parallel_map(&uniq, LOOKUP_PARALLEL, |ip| -> Option<IpInfo> {
+    // 主用服务失败一次（多半是整个服务连不上或者限流）以后，剩下的 IP 直接问备用服务，不再每个都等超时。
+    // 记下第一次失败的原因，跳过的 IP 也报这个原因
+    let primary_down: std::sync::Mutex<Option<String>> = Default::default();
+    let found = parallel_map(&uniq, LOOKUP_PARALLEL, |&ip| -> Option<Result<(IpInfo, bool)>> {
         if cancel() {
             return None;
         }
-        let body = agent
-            .get(&format!("https://ip.addr.tools/{ip}"))
-            .header("Accept", "application/json")
-            .call()
-            .ok()?
-            .body_mut()
-            .with_config()
-            .limit(16 * 1024)
-            .read_to_string()
-            .ok()?;
-        serde_json::from_str(&body).ok()
+        let skip = primary_down.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let primary = match skip {
+            Some(why) => Err(anyhow!("{why}")),
+            None => {
+                let r = fetch(&primary_url(ip)).and_then(|b| parse_ipsb(&b));
+                if let Err(e) = &r {
+                    primary_down.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| format!("{e:#}"));
+                }
+                r
+            }
+        };
+        if let Ok(info) = &primary {
+            if info.asn.is_some() {
+                return Some(Ok((info.clone(), false)));
+            }
+        }
+        Some(match (primary, fetch(&fallback_url(ip)).and_then(|b| parse_ripestat(&b))) {
+            (p, Ok(Some((asn, holder)))) => {
+                let mut info = p.unwrap_or_default();
+                info.asn = Some(asn);
+                if info.org.is_none() {
+                    info.org = holder;
+                }
+                Ok((info, true))
+            }
+            // 主用服务查到了、只是没有 AS 号，备用服务也没有：就是没有（例如没有对外宣告的地址）
+            (Ok(info), _) => Ok((info, false)),
+            (Err(e1), Ok(None)) => Err(anyhow!("{PRIMARY}：{e1:#}；{FALLBACK}：这个地址没有自治系统宣告")),
+            (Err(e1), Err(e2)) => Err(anyhow!("{PRIMARY}：{e1:#}；{FALLBACK}：{e2:#}")),
+        })
     });
-    ips.iter().map(|ip| uniq.binary_search(ip).ok().and_then(|i| found[i].clone().flatten())).collect()
+    let primary_error = primary_down.into_inner().unwrap_or_else(|e| e.into_inner());
+    if let Some(e) = &primary_error {
+        log::info!("归属查询：{PRIMARY} 失败，改用 {FALLBACK}：{e}");
+    }
+    let mut out = Lookup { total: uniq.len(), primary_error, ..Default::default() };
+    let mut infos: Vec<Option<IpInfo>> = Vec::with_capacity(uniq.len());
+    for r in found.into_iter().map(Option::flatten) {
+        infos.push(match r {
+            Some(Ok((info, fallback))) => {
+                out.fallback += usize::from(fallback);
+                Some(info)
+            }
+            Some(Err(e)) => {
+                out.failed += 1;
+                out.error.get_or_insert_with(|| format!("{e:#}"));
+                None
+            }
+            None => None,
+        });
+    }
+    out.infos = ips.iter().map(|ip| uniq.binary_search(ip).ok().and_then(|i| infos[i].clone())).collect();
+    out
+}
+
+/// 去掉首尾空白，空字符串当作没有。
+fn text_field(v: &serde_json::Value, key: &str) -> Option<String> {
+    v.get(key).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// AS 号：数字，或者「AS15169」这样的文字。0 不是有效的 AS 号。
+fn asn_field(v: &serde_json::Value) -> Option<u32> {
+    let n = match v {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            let s = s.get(..2).filter(|p| p.eq_ignore_ascii_case("as")).map_or(s, |_| &s[2..]);
+            s.parse().ok()
+        }
+        _ => None,
+    };
+    n.and_then(|n| u32::try_from(n).ok()).filter(|&n| n != 0)
+}
+
+/// 解析 ip.sb 的 `/geoip/<IP>` 响应。
+fn parse_ipsb(body: &str) -> Result<IpInfo> {
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|_| anyhow!("返回的不是 JSON"))?;
+    if let Some(e) = text_field(&v, "error") {
+        bail!("{}", text_field(&v, "message").unwrap_or(e));
+    }
+    Ok(IpInfo {
+        asn: v.get("asn").and_then(asn_field),
+        // isp 通常比 asn_organization 好读（如「China Telecom Heilongjiang」与「asn for Heilongjiang Provincial Net of CT」）
+        org: text_field(&v, "isp").or_else(|| text_field(&v, "asn_organization")).or_else(|| text_field(&v, "organization")),
+        country: text_field(&v, "country_code").or_else(|| text_field(&v, "country")),
+        region: text_field(&v, "region"),
+        city: text_field(&v, "city"),
+    })
+}
+
+/// 解析 RIPEstat 的 prefix-overview 响应：宣告这个地址的自治系统（可能不止一个，取第一个）及其名称。
+/// 地址没有被宣告时为 None。
+fn parse_ripestat(body: &str) -> Result<Option<(u32, Option<String>)>> {
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|_| anyhow!("返回的不是 JSON"))?;
+    if v.get("status").and_then(|s| s.as_str()) != Some("ok") {
+        let why = v.pointer("/messages/0/1").and_then(|m| m.as_str()).unwrap_or("返回的状态不是 ok");
+        bail!("{why}");
+    }
+    Ok(v.pointer("/data/asns/0").and_then(|a| Some((asn_field(a.get("asn")?)?, text_field(a, "holder")))))
 }
 
 /// 用最多 `workers` 个线程对每一项执行 `f`，结果按原顺序返回（线程异常退出时对应项为 None）。
@@ -543,6 +705,7 @@ mod tests {
             egress_info: None,
             queries: 3,
             sources: vec![SourceStatus { name: "dnscheck".into(), ok: true, detail: String::new() }],
+            lookup: SourceStatus { name: "归属查询".into(), ok: true, detail: String::new() },
         };
         r = r.judged(&j);
         assert_eq!(r.resolvers[0].verdict, Verdict::Trusted);
@@ -619,6 +782,7 @@ mod tests {
             egress_info: None,
             queries: 1,
             sources: vec![SourceStatus { name: "dnscheck".into(), ok: true, detail: String::new() }],
+            lookup: SourceStatus { name: "归属查询".into(), ok: true, detail: String::new() },
         };
         assert_eq!(dns_summary(&r).0, Level::Ok);
         // VPN 合法使用公共 DNS（不在白名单、没有加入可信列表、不同网络）：需要留意，不算泄露
@@ -660,8 +824,141 @@ mod tests {
 
     #[test]
     fn info_line() {
-        let i: IpInfo = serde_json::from_str(r#"{"ip":"8.8.8.8","asn":15169,"org":"Google LLC","country":"US"}"#).unwrap();
+        let i = IpInfo { asn: Some(15169), org: Some("Google LLC".into()), country: Some("US".into()), ..Default::default() };
         assert_eq!(i.describe(), "Google LLC · AS15169 · US");
         assert_eq!(IpInfo::default().describe(), "");
+    }
+
+    /// ip.sb 的真实响应（2026-12-02 取的样本）。
+    const IPSB_GOOGLE: &str = r#"{"region":"California","organization":"Google","isp":"Google","city":"Mountain View","asn_organization":"Google LLC","asn":15169,"latitude":37.751,"ip":"8.8.8.8","continent_code":"NA","offset":-21600,"country":"United States","timezone":"America\/Chicago","country_code":"US","longitude":-97.822}"#;
+    const IPSB_V6: &str = r#"{"organization":"Google","isp":"Google","asn_organization":"Google LLC","asn":15169,"latitude":37.751,"ip":"2001:4860:4860::8888","continent_code":"NA","offset":-21600,"country":"United States","timezone":"America\/Chicago","country_code":"US","longitude":-97.822}"#;
+    const IPSB_LIMIT: &str = r#"{"error":"rate_limit_exceeded","message":"Too many requests. Please reduce your request frequency and try again later."}"#;
+    /// RIPEstat prefix-overview 的真实响应（节选）。
+    const RIPE_GOOGLE: &str = r#"{"messages":[["warning","Given resource is not announced but result has been aligned to first-level less-specific (8.8.8.0/24)."]],"status":"ok","status_code":200,"data":{"is_less_specific":true,"announced":true,"asns":[{"asn":15169,"holder":"GOOGLE - Google LLC"}],"resource":"8.8.8.0/24","type":"prefix"}}"#;
+    const RIPE_NONE: &str = r#"{"messages":[],"status":"ok","status_code":200,"data":{"announced":false,"asns":[],"resource":"198.51.100.9"}}"#;
+    const RIPE_ERR: &str = r#"{"messages":[["error","Rate limit exceeded"]],"status":"error","status_code":429,"data":{}}"#;
+
+    #[test]
+    fn parse_services() {
+        let i = parse_ipsb(IPSB_GOOGLE).unwrap();
+        assert_eq!(i.describe(), "Google · AS15169 · Mountain View, California, US");
+        let i = parse_ipsb(IPSB_V6).unwrap();
+        assert_eq!((i.asn, i.region, i.city), (Some(15169), None, None));
+        assert!(parse_ipsb(IPSB_LIMIT).unwrap_err().to_string().contains("Too many requests"));
+        assert!(parse_ipsb("<!DOCTYPE html>").is_err());
+        // AS 号写成文字、为 0、为空
+        assert_eq!(parse_ipsb(r#"{"asn":"AS13335","isp":" "}"#).unwrap(), IpInfo { asn: Some(13335), ..Default::default() });
+        assert_eq!(parse_ipsb(r#"{"asn":0,"asn_organization":"X"}"#).unwrap().asn, None);
+        assert_eq!(parse_ipsb(r#"{"ip":"1.2.3.4"}"#).unwrap(), IpInfo::default());
+
+        assert_eq!(parse_ripestat(RIPE_GOOGLE).unwrap(), Some((15169, Some("GOOGLE - Google LLC".into()))));
+        assert_eq!(parse_ripestat(RIPE_NONE).unwrap(), None);
+        assert!(parse_ripestat(RIPE_ERR).unwrap_err().to_string().contains("Rate limit"));
+        assert!(parse_ripestat("").is_err());
+    }
+
+    /// 假的网络：按网址返回固定内容，记录请求过的网址。
+    struct FakeNet {
+        pages: Vec<(String, Result<&'static str, &'static str>)>,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeNet {
+        fn new(pages: &[(String, Result<&'static str, &'static str>)]) -> Self {
+            Self { pages: pages.to_vec(), asked: Default::default() }
+        }
+        fn fetch(&self, url: &str) -> Result<String> {
+            self.asked.lock().unwrap().push(url.to_owned());
+            match self.pages.iter().find(|(u, _)| u == url) {
+                Some((_, Ok(body))) => Ok((*body).to_owned()),
+                Some((_, Err(e))) => bail!("{e}"),
+                None => bail!("连接失败"),
+            }
+        }
+        fn asked(&self, url: &str) -> bool {
+            self.asked.lock().unwrap().iter().any(|u| u == url)
+        }
+    }
+
+    #[test]
+    fn lookup_uses_fallback_and_reports_failures() {
+        let google = ip("8.8.8.8");
+        let v6 = ip("2001:4860:4860::8888");
+        let unknown = ip("198.51.100.9");
+        let private = ip("192.168.1.1");
+
+        // 主用服务正常：不问备用；私有地址不查；重复的 IP 只查一次
+        let net = FakeNet::new(&[(primary_url(google), Ok(IPSB_GOOGLE)), (primary_url(v6), Ok(IPSB_V6))]);
+        let l = lookup_with(&[google, private, v6, google], &|| false, &|u| net.fetch(u));
+        assert_eq!(l.infos.iter().map(|i| i.as_ref().and_then(|i| i.asn)).collect::<Vec<_>>(), [Some(15169), None, Some(15169), Some(15169)]);
+        assert_eq!((l.total, l.fallback, l.failed), (2, 0, 0));
+        assert_eq!(net.asked.lock().unwrap().len(), 2);
+        let st = l.status();
+        assert!(st.ok && st.detail.contains("ip.sb"), "{st:?}");
+
+        // 主用服务没有 AS 号：备用补上，保留主用的地区
+        let net = FakeNet::new(&[(primary_url(google), Ok(r#"{"country_code":"US"}"#)), (fallback_url(google), Ok(RIPE_GOOGLE))]);
+        let l = lookup_with(&[google], &|| false, &|u| net.fetch(u));
+        assert_eq!(
+            l.infos[0],
+            Some(IpInfo { asn: Some(15169), org: Some("GOOGLE - Google LLC".into()), country: Some("US".into()), ..Default::default() })
+        );
+        assert_eq!((l.fallback, l.failed), (1, 0));
+        assert!(l.status().ok && l.status().detail.contains("RIPEstat"));
+
+        // 主用服务整个连不上（以前的 ip.addr.tools 就是这样）：都由备用服务查到；
+        // 地址没有被宣告、主用又失败：算没查到，状态变成失败并写出原因
+        let net = FakeNet::new(&[(fallback_url(google), Ok(RIPE_GOOGLE)), (fallback_url(v6), Ok(RIPE_GOOGLE)), (fallback_url(unknown), Ok(RIPE_NONE))]);
+        let l = lookup_with(&[google, v6, unknown], &|| false, &|u| net.fetch(u));
+        assert_eq!(l.infos[0].as_ref().and_then(|i| i.asn), Some(15169));
+        assert_eq!(l.infos[1].as_ref().and_then(|i| i.asn), Some(15169));
+        assert_eq!(l.infos[2], None);
+        assert_eq!((l.total, l.fallback, l.failed), (3, 2, 1));
+        let st = l.status();
+        assert!(!st.ok && st.name == "归属查询", "{st:?}");
+        assert!(st.detail.contains("3 个 IP 中有 1 个") && st.detail.contains("连接失败"), "{st:?}");
+
+        // 主用服务失败一次以后，其余的 IP 不再问主用服务（并行时最多再多问几个已经发出的）
+        let many: Vec<IpAddr> = (1..=40).map(|i| IpAddr::from([8, 8, 9, i])).collect();
+        let pages: Vec<_> = many.iter().map(|&i| (fallback_url(i), Ok(RIPE_GOOGLE))).collect();
+        let net = FakeNet::new(&pages);
+        let l = lookup_with(&many, &|| false, &|u| net.fetch(u));
+        assert_eq!((l.total, l.fallback, l.failed), (40, 40, 0));
+        assert!(l.status().detail.contains("连接失败"), "{:?}", l.status());
+        let primaries = many.iter().filter(|&&i| net.asked(&primary_url(i))).count();
+        assert!(primaries <= LOOKUP_PARALLEL, "主用服务被问了 {primaries} 次");
+
+        // 两个都失败
+        let net = FakeNet::new(&[(primary_url(google), Ok(IPSB_LIMIT)), (fallback_url(google), Ok(RIPE_ERR))]);
+        let l = lookup_with(&[google], &|| false, &|u| net.fetch(u));
+        assert_eq!(l.infos, vec![None]);
+        let st = l.status();
+        assert!(!st.ok && st.detail.contains("Too many requests") && st.detail.contains("Rate limit"), "{st:?}");
+
+        // 已取消：不发请求，也不算失败
+        let net = FakeNet::new(&[]);
+        let l = lookup_with(&[google], &|| true, &|u| net.fetch(u));
+        assert_eq!((l.infos.clone(), l.failed), (vec![None], 0));
+        assert!(net.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lookup_failure_noted_in_summary() {
+        use super::dns::{DnsReport, Resolver, SourceStatus};
+        let mut r = DnsReport {
+            resolvers: vec![Resolver { ip: ip("8.8.8.8"), queries: 1, sources: vec![], protos: vec![], info: None, verdict: Verdict::Unknown }],
+            client_subnets: vec![],
+            egress: None,
+            egress_info: None,
+            queries: 1,
+            sources: vec![SourceStatus { name: "dnscheck".into(), ok: true, detail: String::new() }],
+            lookup: SourceStatus { name: "归属查询".into(), ok: false, detail: "连接失败".into() },
+        };
+        let (l, t) = dns_summary(&r);
+        assert_eq!(l, Level::Warn);
+        // 归属查询不是检测源：不算进「检测源失败」
+        assert!(t.contains("AS 号") && !t.contains("检测源失败"), "{t}");
+        r.lookup.ok = true;
+        assert!(!dns_summary(&r).1.contains("AS 号"));
     }
 }

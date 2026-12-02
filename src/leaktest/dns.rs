@@ -5,7 +5,7 @@
 //! 2. 用系统解析器（和普通应用一样，走 getaddrinfo）查询几个含 ID 的随机子域名：
 //!    `a.<ID>-nxdomain.test.<zone>` 等不存在的名字（解析器不会缓存，也可能换别的上游重试），
 //!    `<ID>.test.<zone>`，以及只有 IPv6 权威服务器的 `<ID>.test-ipv6.<zone>`；
-//! 3. 收集一会儿推送，按解析器汇总，再查询各解析器的运营商归属（ip.addr.tools）。
+//! 3. 收集一会儿推送，按解析器汇总，再查询各解析器的运营商归属（ip.sb，备用 RIPEstat，见 [`super::lookup_info`]）。
 //!
 //! 另外还并行使用几个「一次 HTTP 请求」式的检测源（做法参考 MyIP 项目）：访问一个随机子域名，
 //! 对方的权威服务器记下是哪个解析器来查的，直接在 HTTP 响应里返回。它们每个只能看到一个解析器，
@@ -80,6 +80,9 @@ pub struct DnsReport {
     pub queries: u32,
     /// 各检测源的结果。
     pub sources: Vec<SourceStatus>,
+    /// 归属查询（AS 号、运营商）的结果。它不是检测源，失败时不影响「检测源失败」的统计，
+    /// 但按 AS 号信任和同网络判断会对没查到的 IP 失效。
+    pub lookup: SourceStatus,
 }
 
 /// 一个检测源的运行结果。
@@ -258,7 +261,9 @@ pub fn run(
     let mut ips: Vec<IpAddr> = resolvers.iter().map(|r| r.ip).collect();
     ips.extend(subnets.iter().map(|n| n.network()));
     ips.extend(egress);
-    let mut infos = lookup_info(&ips, cancel).into_iter();
+    let lookup = lookup_info(&ips, cancel);
+    let lookup_status = lookup.status();
+    let mut infos = lookup.infos.into_iter();
     if cancel() {
         bail!("测试已取消（网络或设置变了）");
     }
@@ -270,7 +275,7 @@ pub fn run(
     let egress_info = infos.next().flatten();
     // 发现次数多的排前面
     resolvers.sort_by(|a, b| (b.queries, b.sources.len()).cmp(&(a.queries, a.sources.len())).then(a.ip.cmp(&b.ip)));
-    Ok(DnsReport { resolvers, client_subnets, egress, egress_info, queries: total, sources: statuses }.judged(judge))
+    Ok(DnsReport { resolvers, client_subnets, egress, egress_info, queries: total, sources: statuses, lookup: lookup_status }.judged(judge))
 }
 
 /// 全部检测源的名称（配置文件默认值）。
@@ -397,9 +402,8 @@ impl HttpSource {
 
 /// HTTP 检测源用的客户端。不走代理：域名必须由本机的系统解析器解析，测的才是本机的 DNS。
 fn http_agent() -> ureq::Agent {
-    use ureq::tls::{TlsConfig, TlsProvider};
     ureq::Agent::config_builder()
-        .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
+        .tls_config(crate::egress::tls_config())
         .proxy(None)
         .timeout_global(Some(Duration::from_secs(10)))
         .user_agent(concat!("egress-guard/", env!("CARGO_PKG_VERSION")))
@@ -657,6 +661,7 @@ mod tests {
             egress_info: Some(IpInfo { asn: Some(64500), ..Default::default() }),
             queries: 4,
             sources: vec![],
+            lookup: SourceStatus { name: "归属查询".into(), ok: true, detail: String::new() },
         };
         let j = Judge::from_strings(&["203.0.113.0/24".to_owned()], &[]);
         let a = r.judged(&j);

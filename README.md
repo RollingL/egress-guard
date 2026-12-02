@@ -86,7 +86,7 @@ Windows 版提供两个程序：
 
 - DNS 检测源：主要用 [addr.tools](https://github.com/brianshea2/addr.tools) 的 dnscheck 服务（`wss://ws.dnscheck.tools/watch/<ID>` 实时推送每一个查询的来源，能看到全部解析器和 ECS，服务端开源、可以自建）；另外参考 [MyIP](https://github.com/jason5ng32/MyIP)，并行使用 ip-api、every1dns、fastly、surfshark、ipleak、browserleaks 六个「一次 HTTP 请求」式的检测源，dnscheck 连不上时也能给出结果。这些请求不走代理，域名一定由本机系统解析器解析。
 - 用 Cloudflare、Google 等公共解析器时，它们向外查询的 IP 不固定，可以在结果里点「信任 AS…」，按自治系统信任整个服务商。
-- 解析器和出口 IP 的归属（运营商、自治系统号、国家）来自 `ip.addr.tools`。
+- 解析器和出口 IP 的归属（运营商、自治系统号、地区）来自 `api.ip.sb`；它查不到或没有给出 AS 号时，用 RIPE NCC 的 `stat.ripe.net` 补上 AS 号和名称（原来用的 `ip.addr.tools` 已被作者停用）。查询结果显示在 DNS 结果下方「检测源」一行末尾的「归属查询」，没查到时变成橙色，悬停可以看原因。
 - 自动测试（默认关闭）：在 **泄露测试 → 自动测试** 里打开「允许后台自动测试」后，界面在后台自动测试，窗口收在托盘 / 菜单栏里也照常进行。出口放行后、出口 IP 变化后等 10 秒测一次，之后默认每 60 分钟测一次（距上次测试，手动的也算）。发现泄露时发系统通知（同一出口、同样的结论只提醒一次），并写进「连接记录」。出口处于阻断、模拟模式、切换没有生效时不测试；测试期间网络、设置或阻断状态变了会停止发出后续探测，结果作废。命令行版本只在执行 `leak-test` 时测试。
   - 为什么默认关闭：测试本身会绕过代理直连上面的检测源和 STUN 服务器（用系统 DNS 解析检测域名，并从默认路由和每个网卡地址发 UDP）。只靠 HTTP 代理上网的用户，会因此在后台向这些第三方暴露直连的公网地址。0.9.0 保存的配置升级后同样是关闭的。
 - 测试由 Egress Guard 自己发出：Windows 上全局断网会放行本程序，所以断网时测到的是「不断网时会怎样」；macOS 上测试以当前用户身份运行，全局断网时会被 pf 拦截。
@@ -158,7 +158,7 @@ Register-ScheduledTask -TaskName "egress-guard-cli" -Action $action -Trigger $tr
 
 - `apps` 写 exe 完整路径，TOML 里用单引号就不用转义反斜杠。应用文件必须存在（WFP 根据文件路径生成应用 ID）。
 - `detect.fail_mode`：检测失败时 `block`（默认）/ `allow` / `keep`，在连续失败 `failure_threshold` 次后生效。
-- `detect.services`：任意返回包含 IP 文本的 HTTPS 地址都可以。
+- `detect.services`：任意返回包含 IP 文本的 HTTPS 地址都可以。界面的设置页里可以点上移 / 下移调整顺序、添加删除，点「全部检测」按当前设置向每个服务各查询一次，看返回的 IP 和耗时，再点「按速度排序」把又快又能用的排在前面。IPv6 查询服务（`[ipv6] services`）同样可以添加删除和检测。默认列表从 0.9.10 起不再包含 `4.ipw.cn` / `6.ipw.cn`（ipw.cn 已经没有域名记录）；配置里还是旧的默认列表时会自动换成新的默认列表，改过的列表保持不变。
 - `detect.proxy`：通过代理检测出口，默认为空（直连检测），见下面「注意事项」。地址里可以带用户名密码（`http://user:pass@host:port`），这时和 GitHub 令牌一样当作凭据：配置文件只让所有者读写，日志、状态和错误信息里显示为 `***`，macOS 上非管理员账户读到的配置也是 `***`，检测子进程通过管道而不是命令行参数拿到它。
 - `[block_all]`：全局断网，界面里在 **全局断网** 页设置。默认放行局域网和 DNS。
 - `[leak_test]`：泄露测试的可信 DNS 解析器、检测源、STUN 服务器和自动测试，界面里在 **泄露测试** 页设置。

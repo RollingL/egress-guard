@@ -8,8 +8,19 @@ use ureq::config::IpFamily;
 
 use crate::config::{redact_proxy, scrub_proxy, Config, Ipv6Mode};
 use crate::controller::Egress;
-use ureq::tls::{TlsConfig, TlsProvider};
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::Agent;
+
+/// 本程序所有 HTTPS 请求的 TLS 设置：系统的 TLS（Windows 上为 SChannel，macOS 上为 Security.framework）
+/// 加上系统的根证书（Windows 证书存储、macOS 钥匙串）。
+///
+/// ureq 默认（`RootCerts::WebPki`）即使用系统 TLS，也只信任它内置的 Mozilla 根证书列表。Windows 自己构建的证书链
+/// 可能终止于系统信任、却不在这个列表里的根证书（例如交叉签名的旧根），这时连接失败，报
+/// 「unable to find any user-specified roots in the final cert chain」：GitHub 的 Windows 机器上 ip.sb、ipify、
+/// icanhazip、every1dns 都是这样。
+pub fn tls_config() -> TlsConfig {
+    TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build()
+}
 
 /// 检测用的地址族。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,8 +91,7 @@ impl EgressDetector {
             }
         };
         let agent: Agent = Agent::config_builder()
-            // 使用系统 TLS（Windows 上为 SChannel，macOS 上为 Security.framework），无需额外证书
-            .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
+            .tls_config(tls_config())
             .timeout_global(Some(timeout))
             // 走代理时这里限制的是连到代理的地址族（代理多半在 127.0.0.1），出口的地址族由返回的地址校验
             .ip_family(match (family, proxy.is_some()) {
@@ -287,6 +297,15 @@ impl EgressDetector {
 
     fn query(&self, url: &str) -> Result<IpAddr> {
         query(&self.agent, url)
+    }
+
+    /// 只查询一个服务（设置页的「检测」用），按本检测器的地址族、代理和超时，与真正检测时的请求相同。
+    /// 不经过 macOS 的 `nobody` 子进程：界面本来就不是 root。错误里的代理凭据已遮掉。
+    pub fn query_service(&self, url: &str) -> Result<IpAddr> {
+        if let Some(e) = &self.proxy_error {
+            return Err(anyhow!("{e}"));
+        }
+        self.query(url).and_then(|ip| self.check_family(ip)).map_err(|e| self.label(e))
     }
 
     /// 只走某个地址族时，服务返回的地址必须属于这个地址族（IPv4 映射地址算 IPv4）。

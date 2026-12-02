@@ -102,12 +102,11 @@ fn parse_release(body: &str) -> Result<Release> {
 
 /// 查询仓库最新的正式发布版本。
 pub fn fetch_latest(repo: &str, token: &str, timeout: Duration) -> Result<Release> {
-    use ureq::tls::{TlsConfig, TlsProvider};
     if !valid_repo(repo) {
         bail!("仓库应为 owner/name 的形式: {repo:?}");
     }
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
+        .tls_config(crate::egress::tls_config())
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .user_agent(concat!("egress-guard/", env!("CARGO_PKG_VERSION")))

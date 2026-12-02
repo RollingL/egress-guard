@@ -7,6 +7,7 @@ pub mod icons;
 mod leak;
 mod notify;
 mod platform;
+mod services;
 mod theme;
 #[cfg(windows)]
 mod tray;
@@ -235,7 +236,9 @@ struct App {
     applied: RawConfig,
     /// 正在编辑的配置。
     draft: RawConfig,
-    services_text: String,
+    /// 出口 IP 查询服务、IPv6 查询服务的列表（调整顺序、增删、检测）。
+    services: services::ServiceList,
+    v6_services: services::ServiceList,
     page: Page,
     new_entry: String,
     entry_error: Option<String>,
@@ -278,9 +281,8 @@ struct App {
     /// 「立即检查更新」。
     update_tx: mpsc::Sender<()>,
     gui_state: auto::GuiState,
-    /// 「VPN 守护」网卡名称、IPv6 查询服务的文本框。
+    /// 「VPN 守护」网卡名称的文本框。
     vpn_text: String,
-    v6_services_text: String,
     /// 本机网卡（设置页显示可选的 VPN 网卡），以及上次读取的时间。
     adapters: (Option<Instant>, Vec<(String, String, bool)>),
     /// 连接记录页的筛选。
@@ -395,7 +397,6 @@ pub fn run(opts: Options) -> Result<()> {
                 update_tx,
                 gui_state: auto::GuiState::load(),
                 vpn_text: raw.vpn.interfaces.join("\n"),
-                v6_services_text: raw.ipv6.services.join("\n"),
                 adapters: (None, Vec::new()),
                 event_filter: None,
                 run_leak_test: opts.run_leak_test,
@@ -404,7 +405,8 @@ pub fn run(opts: Options) -> Result<()> {
                 backend,
                 status,
                 show_requested,
-                services_text: raw.detect.services.join("\n"),
+                services: Default::default(),
+                v6_services: Default::default(),
                 applied: raw.clone(),
                 draft: raw,
                 page: start_page,
@@ -698,9 +700,7 @@ impl App {
 
     /// 让文本框与 draft 一致。
     fn reset_texts(&mut self) {
-        self.services_text = self.draft.detect.services.join("\n");
         self.vpn_text = self.draft.vpn.interfaces.join("\n");
-        self.v6_services_text = self.draft.ipv6.services.join("\n");
         self.leak.reset_text(&self.draft.leak_test.stun_servers);
     }
 
@@ -712,11 +712,26 @@ impl App {
         self.remote_error = None;
     }
 
+    /// 让 draft 与文本框（VPN 守护的网卡名称）一致。
     fn sync_services(&mut self) {
-        let lines = |t: &str| -> Vec<String> { t.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect() };
-        self.draft.detect.services = lines(&self.services_text);
-        self.draft.vpn.interfaces = lines(&self.vpn_text);
-        self.draft.ipv6.services = lines(&self.v6_services_text);
+        self.draft.vpn.interfaces = self.vpn_text.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect();
+    }
+
+    /// 设置页检测查询服务用的设置：正在编辑的超时和代理。
+    fn probe_settings(&self, family: crate::egress::Family) -> services::ProbeSettings {
+        services::ProbeSettings {
+            family,
+            timeout: Duration::from_secs(self.draft.detect.timeout_secs.clamp(1, 60)),
+            proxy: self.draft.detect.proxy.clone(),
+        }
+    }
+
+    /// macOS 的全局断网（pf）只放行后台服务自己的检测，界面发出的检测请求在断网期间也会被切断。
+    /// Windows 上引擎就在界面进程里，规则放行本程序，不受影响。
+    fn probe_blocked_note(&self, ui: &mut egui::Ui, p: &Palette) {
+        if cfg!(target_os = "macos") && self.applied.block_all.enabled && self.status.lock().unwrap().blocked {
+            theme::footnote(ui, p, "全局断网正在生效：这里的检测请求也会被切断，会显示失败。放行后再检测，结果才准确。");
+        }
     }
 
     fn add_whitelist_entry(&mut self, entry: String) {
@@ -1075,24 +1090,19 @@ impl App {
                 Ipv6Mode::Off => "只按默认路由检测到的出口 IP 决定（0.8 及以前的行为）",
             };
             ui.label(RichText::new(explain).size(12.0).color(p.secondary));
-            if self.draft.ipv6.mode == Ipv6Mode::Check {
-                theme::hairline(ui, p);
-                ui.add_space(4.0);
-                ui.label(RichText::new("IPv6 查询服务").color(p.label));
-                ui.add_space(-2.0);
-                ui.label(RichText::new("每行一个，只走 IPv6、同时请求，第一个成功的结果生效；本机有 IPv6 路由却都失败时按检测失败处理").size(12.0).color(p.secondary));
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.v6_services_text)
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY)
-                        .font(egui::TextStyle::Monospace)
-                        .margin(Margin::symmetric(8, 6)),
-                );
-            }
             ui.add_space(4.0);
         });
         if self.draft.ipv6.mode == Ipv6Mode::Check {
             theme::footnote(ui, p, "IPv6 出口不在白名单而又用不到 IPv6 时，可以改为「始终阻断」，或者把 IPv6 出口加入白名单。");
+            theme::section(ui, p, &format!("IPv6 查询服务 {} 个", self.draft.ipv6.services.len()));
+            let settings = self.probe_settings(crate::egress::Family::V6);
+            let defaults = config::Ipv6Config::default().services;
+            self.v6_services.ui(ui, p, "ipv6", &mut self.draft.ipv6.services, &settings, false, &defaults);
+            theme::footnote(
+                ui,
+                p,
+                "只走 IPv6、同时请求，第一个成功的结果生效，所以顺序无关；本机有 IPv6 路由却都失败时按检测失败处理。",
+            );
         }
     }
 
@@ -2217,22 +2227,18 @@ impl App {
             theme::footnote(ui, p, &note);
         }
 
-        theme::section(ui, p, "出口 IP 查询服务");
-        theme::card(ui, p, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut self.services_text)
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY)
-                    .font(egui::TextStyle::Monospace)
-                    .margin(Margin::symmetric(8, 6)),
-            );
-        });
-        self.sync_services();
+        theme::section(ui, p, &format!("出口 IP 查询服务 {} 个", self.draft.detect.services.len()));
+        let settings = self.probe_settings(crate::egress::Family::for_main(self.draft.ipv6.mode));
+        let defaults = config::DetectConfig::default().services;
+        self.services.ui(ui, p, "detect", &mut self.draft.detect.services, &settings, true, &defaults);
         theme::footnote(
             ui,
             p,
-            "每行一个，按顺序尝试。若使用按应用或域名分流的 VPN/代理，请选择与受控应用走同一出口的服务。",
+            "按顺序尝试，第一个成功的结果生效，建议把又快又稳的排在前面。「全部检测」按当前（还没保存的）超时、代理和 IPv6 设置向每个服务各查询一次，\
+             显示返回的 IP 和一次完整查询的耗时。各服务返回的 IP 不一样时，说明它们走的出口不同（例如按应用或域名分流的 VPN/代理），\
+             请把与受控应用走同一出口的服务排在前面。",
         );
+        self.probe_blocked_note(ui, p);
 
         theme::section(ui, p, "行为");
         theme::card(ui, p, |ui| {

@@ -391,6 +391,7 @@ fn leak_test(cfg: &Config, do_dns: bool, do_webrtc: bool, json: bool, fail_on_le
                     for s in &r.sources {
                         println!("  检测源 {}：{}{}", s.name, if s.ok { "" } else { "失败，" }, s.detail);
                     }
+                    println!("  {}：{}{}", r.lookup.name, if r.lookup.ok { "" } else { "失败，" }, r.lookup.detail);
                     for x in &r.resolvers {
                         let info = x.info.as_ref().map(|i| i.describe()).unwrap_or_default();
                         let mut extra = x.sources.join("、");
