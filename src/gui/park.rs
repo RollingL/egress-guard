@@ -8,7 +8,7 @@
 //! 关窗口时只直接隐藏，屏幕上不做别的：刚隐藏的一小会儿里系统可能还在显示这个窗口，
 //! 这时改大小、画图都会被看到（闪一下）。等 [`PARK_DELAY`] 之后窗口确实撤下了，
 //! 再在看不见的状态下把它变成全透明、缩到很小，然后放到所有窗口后面显示出来（全透明、不接收鼠标，
-//! 看不见也点不到），画几帧小画面让系统按小尺寸重新分配画布，再隐藏。
+//! 看不见也点不到），在 [`GHOST_TIME`] 里画几帧小画面让系统按小尺寸重新分配画布，再隐藏。
 //! 再次显示时先在隐藏状态下恢复大小和位置，再以全透明显示、画好几帧，然后变回不透明，
 //! 这样不会先露出一帧空白。
 
@@ -25,7 +25,13 @@ pub const MIN_SIZE: Vec2 = Vec2::new(720.0, 480.0);
 const PARKED_SIZE: Vec2 = Vec2::new(64.0, 64.0);
 /// 隐藏后等多久再缩小：等系统确实把窗口从屏幕上撤下。
 pub const PARK_DELAY: Duration = Duration::from_secs(1);
-/// 改变大小后再画几帧（大小的变化可能晚一帧才生效）。
+/// 隐藏状态下缩小、变透明之后，等这么久再放到后面显示出来，确保这些变化已经生效。
+const SETTLE: Duration = Duration::from_millis(100);
+/// 全透明地放在后面显示多久：期间每隔 [`GHOST_PAINT_GAP`] 画一帧小画面。只画一两帧、马上隐藏的话，
+/// 系统有时来不及换下旧画布，会留下一块。
+const GHOST_TIME: Duration = Duration::from_millis(300);
+const GHOST_PAINT_GAP: Duration = Duration::from_millis(50);
+/// 显示时全透明地先画几帧，再变回不透明（大小的变化可能晚一帧才生效）。
 const PAINTS: u8 = 2;
 
 /// 窗口当前是否处于收起（缩小）状态。菜单栏的「显示窗口」据此决定能否直接把窗口调到前面：
@@ -63,10 +69,10 @@ enum State {
     Shown,
     /// 已直接隐藏，窗口还是原来的大小；等到 `since` 之后 [`PARK_DELAY`] 再缩小。
     Hidden { restore: Placement, since: Instant },
-    /// 隐藏状态下已变成全透明、发出缩小的命令；下一帧放到所有窗口后面显示出来。
-    Shrinking { restore: Placement },
-    /// 全透明地显示在所有窗口后面，再画 `paints` 帧小画面后隐藏。
-    Ghost { restore: Placement, paints: u8 },
+    /// 隐藏状态下已在 `since` 变成全透明、发出缩小的命令；等 [`SETTLE`] 后放到所有窗口后面显示出来。
+    Shrinking { restore: Placement, since: Instant },
+    /// 全透明地显示在所有窗口后面，一边画小画面，到 `until` 时隐藏。
+    Ghost { restore: Placement, until: Instant },
     /// 已隐藏、缩小，画布已按小尺寸重新分配。
     Parked { restore: Placement },
     /// 已在隐藏状态下恢复大小；下一帧全透明显示（`shown`），再画 `paints` 帧后变回不透明。
@@ -145,7 +151,7 @@ impl Park {
                 self.set(State::Shown);
                 show_now()
             }
-            State::Shrinking { restore } | State::Ghost { restore, .. } | State::Parked { restore } => {
+            State::Shrinking { restore, .. } | State::Ghost { restore, .. } | State::Parked { restore } => {
                 self.set(State::Revealing { restore, shown: false, paints: PAINTS });
                 let mut steps = vec![Alpha(0.0), Cmd(ViewportCommand::MinInnerSize(MIN_SIZE)), Cmd(ViewportCommand::InnerSize(restore.size))];
                 steps.extend(restore.pos.map(ViewportCommand::OuterPosition).or(center).map(Cmd));
@@ -164,18 +170,22 @@ impl Park {
                 if waited < PARK_DELAY {
                     return (Vec::new(), Next::After(PARK_DELAY - waited));
                 }
-                self.set(State::Shrinking { restore });
-                (vec![Alpha(0.0), Cmd(ViewportCommand::MinInnerSize(PARKED_SIZE)), Cmd(ViewportCommand::InnerSize(PARKED_SIZE))], Next::Frame)
+                self.set(State::Shrinking { restore, since: now });
+                (vec![Alpha(0.0), Cmd(ViewportCommand::MinInnerSize(PARKED_SIZE)), Cmd(ViewportCommand::InnerSize(PARKED_SIZE))], Next::After(SETTLE))
             }
-            State::Shrinking { restore } => {
-                self.set(State::Ghost { restore, paints: PAINTS });
-                (vec![Ghost(true), paint()], Next::Frame)
+            State::Shrinking { restore, since } => {
+                let waited = now.saturating_duration_since(since);
+                if waited < SETTLE {
+                    return (Vec::new(), Next::After(SETTLE - waited));
+                }
+                self.set(State::Ghost { restore, until: now + GHOST_TIME });
+                (vec![Ghost(true), paint()], Next::After(GHOST_PAINT_GAP))
             }
-            State::Ghost { restore, paints: p @ 1.. } => {
-                self.set(State::Ghost { restore, paints: p - 1 });
-                (vec![paint()], Next::Frame)
-            }
-            State::Ghost { restore, paints: 0 } => {
+            State::Ghost { restore, until } => {
+                if now < until {
+                    // 画的是下一次调用时的那一帧
+                    return (vec![paint()], Next::After(GHOST_PAINT_GAP.min(until - now)));
+                }
                 self.set(State::Parked { restore });
                 (hide_now(), Next::Idle)
             }
@@ -207,7 +217,7 @@ mod tests {
     /// 要等一段时间时把时间往后拨。
     fn frames(p: &mut Park, first: Vec<Step>, now: &mut Instant) -> Vec<Vec<Step>> {
         let mut all = vec![first];
-        for _ in 0..12 {
+        for _ in 0..20 {
             let (steps, next) = p.tick(*now);
             all.push(steps);
             match next {
@@ -255,12 +265,12 @@ mod tests {
         let shrunk = pos(&f, &cmd(ViewportCommand::InnerSize(PARKED_SIZE))).unwrap();
         let ghost = pos(&f, &Ghost(true)).unwrap();
         let hidden = f.iter().rposition(|fr| *fr == hide_now()).unwrap();
-        assert!(now - start >= PARK_DELAY);
+        assert!(now - start >= PARK_DELAY + SETTLE + GHOST_TIME, "等窗口撤下、变化生效，并在后面停留一会儿");
         assert!(transparent > 0 && transparent <= shrunk, "等过之后、窗口已撤下时才变透明、缩小");
         assert!(shrunk < ghost, "缩小生效之后的一帧才放到后面显示出来");
         assert_eq!(hidden, f.len() - 1, "最后再隐藏");
         let paints = f[ghost..hidden].iter().filter(|fr| fr.contains(&paint())).count();
-        assert!(paints >= PAINTS as usize, "显示出来后画几帧小画面");
+        assert!(paints >= 3, "显示出来后画几帧小画面");
         assert!(f.iter().flatten().all(|s| !matches!(s, Alpha(a) if *a > 0.0)), "收起过程中一直全透明");
         assert!(f.iter().flatten().all(|s| *s != cmd(ViewportCommand::Visible(true)) && *s != cmd(ViewportCommand::Focus)));
         assert!(p.parked());
@@ -333,7 +343,8 @@ mod tests {
         // 缩小到一半（已放到后面显示）时要显示：恢复记下的大小
         now += PARK_DELAY;
         p.tick(now);
-        p.tick(now);
+        now += SETTLE;
+        assert!(p.tick(now).0.contains(&Ghost(true)));
         assert_eq!(p.hide(None, false, now), Vec::new(), "收起中重复收起：什么也不做");
         let first = p.show(None);
         assert!(first.contains(&cmd(ViewportCommand::InnerSize(size))));
