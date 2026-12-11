@@ -132,6 +132,19 @@ pub fn set_window_alpha(view: usize, alpha: f64) {
     }
 }
 
+/// 临时（复测用）：窗口隐藏时让系统释放它的绘图区。
+pub fn set_window_one_shot(view: usize) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: 同 set_window_alpha。
+    let view: &NSView = unsafe { &*(view as *const NSView) };
+    if let Some(w) = view.window() {
+        w.setOneShot(true);
+        eprintln!("oneShot = {}", w.isOneShot());
+    }
+}
+
 /// 创建菜单栏图标。必须在主线程调用。
 pub fn spawn(t: TrayCtx, state_rx: Receiver<TrayState>) {
     if MainThreadMarker::new().is_none() {

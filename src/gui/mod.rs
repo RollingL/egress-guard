@@ -347,6 +347,12 @@ pub fn run(opts: Options) -> Result<()> {
             theme::apply_style(&cc.egui_ctx);
             #[cfg(target_os = "macos")]
             let window_view = tray::window_view(cc);
+            #[cfg(target_os = "macos")]
+            if std::env::var("EG_EXP_PARK").as_deref() == Ok("oneshot") {
+                if let Some(v) = window_view {
+                    tray::set_window_one_shot(v);
+                }
+            }
             #[cfg(not(target_os = "macos"))]
             let window_view = None;
             let ctx = cc.egui_ctx.clone();
@@ -433,7 +439,7 @@ pub fn run(opts: Options) -> Result<()> {
                 logs_cache: Default::default(),
                 events_cache: Default::default(),
                 hide_on_first_frame: opts.start_minimized,
-                park: park::Park::new(window_view.is_some() && std::env::var("EG_EXP_PARK").as_deref() != Ok("old"))
+                park: park::Park::new(window_view.is_some() && !matches!(std::env::var("EG_EXP_PARK").as_deref(), Ok("old") | Ok("oneshot")))
                     .with_delay(std::env::var("EG_EXP_PARK").as_deref() != Ok("alpha")),
                 window_view,
                 started: false,

@@ -1,6 +1,6 @@
 #!/bin/bash
 # 临时（复测用，不合并）：录下关窗口、再打开窗口的过程，看会不会闪；并测收起后的内存。
-# EG_EXP_PARK=old 不缩小（0.9.12 的做法）；alpha 变透明和缩小在同一帧（0.9.13）；delay 先变透明、下一帧再缩小。
+# EG_EXP_PARK=old 不缩小（0.9.12）；alpha 变透明和缩小在同一帧（0.9.13）；delay 先变透明、下一帧再缩小；oneshot 直接隐藏，靠窗口的 oneShot 让系统释放绘图区。
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -21,7 +21,7 @@ winbounds() {
      .map(w => { var b = w.kCGWindowBounds; return [b.X, b.Y, b.Width, b.Height].join(' '); })[0] || ''" 2>&1
 }
 
-click() {
+clickat() {
   osascript -l JavaScript -e "ObjC.import('CoreGraphics');
     var p = \$.CGPointMake($1, $2);
     [\$.kCGEventMouseMoved, \$.kCGEventLeftMouseDown, \$.kCGEventLeftMouseUp].forEach(function (t) {
@@ -36,43 +36,54 @@ footprint_of() {
   echo "$(grep -m1 -o 'Footprint: [0-9.]* [KMG]*B' "$f" | sed 's/Footprint: //')，IOSurface $(grep -m1 -E 'IOSurface$' "$f" | awk '{print $1" "$2}')"
 }
 
-# record 名称 变体 方式：方式 hook = 用测试开关在第 5 秒收起、第 9 秒显示；click = 第 5 秒点窗口的关闭按钮
-record() {
-  local name="$1" variant="$2" how="$3"
-  local envs=(EG_EXP_PARK="$variant")
-  [[ "$how" == hook ]] && envs+=(EG_MEM_HIDE_AT=5 EG_MEM_SHOW_AT=9)
-  env "${envs[@]}" "$GUI" > "$OUT/raw/$name.log" 2>&1 &
+# hook：用测试开关在第 5 秒收起、第 9 秒显示、第 13 秒再收起；录第 3–13 秒，并在每一步之后测内存。
+hook() {
+  local name="$1" variant="$2"
+  EG_EXP_PARK="$variant" EG_MEM_HIDE_AT=5,13 EG_MEM_SHOW_AT=9 "$GUI" > "$OUT/raw/$name.log" 2>&1 &
   local pid=$! start=$SECONDS
   sleep 3
-  local b
-  b=$(winbounds "$pid")
-  say "### ${name}（${variant}，${how}）窗口：${b}"
-  screencapture -v -V 8 -x "$OUT/$name.mov" > "$OUT/raw/$name.rec.log" 2>&1 &
+  say "### ${name}（${variant}）窗口：$(winbounds "$pid")"
+  screencapture -v -V 10 -x "$OUT/$name.mov" > "$OUT/raw/$name.rec.log" 2>&1 &
   local rec=$!
-  if [[ "$how" == click ]]; then
-    while (( SECONDS - start < 5 )); do sleep 0.1; done
-    read -r x y w h <<< "$b"
-    # 红色关闭按钮在窗口左上角（统一标题栏：约 x+20、y+20）
-    click $((x + 20)) $((y + 20)) | tee -a "$RES"
-    echo "点击时间：$(date +%T.%N)" >> "$OUT/raw/$name.log"
-  fi
+  while (( SECONDS - start < 7 )); do sleep 0.2; done
+  say "第一次收起后：$(footprint_of "$pid" "$name-1")"
+  while (( SECONDS - start < 11 )); do sleep 0.2; done
+  say "再次显示后：$(footprint_of "$pid" "$name-2")，窗口：$(winbounds "$pid")"
   wait "$rec"
-  say "录像：$(ls -l "$OUT/$name.mov" 2>&1 | awk '{print $5}') 字节；$(cat "$OUT/raw/$name.rec.log")"
-  sleep 1
-  if [[ "$how" == click ]]; then
-    say "关闭后：$(footprint_of "$pid" "$name")，窗口：$(winbounds "$pid")"
-  else
-    say "再次显示后：$(footprint_of "$pid" "$name")，窗口：$(winbounds "$pid")"
-  fi
+  while (( SECONDS - start < 16 )); do sleep 0.2; done
+  say "第二次收起后：$(footprint_of "$pid" "$name-3")"
   kill "$pid" 2>/dev/null
   wait "$pid" 2>/dev/null
   sleep 2
 }
 
-for v in old alpha delay; do
-  record "hook-$v" "$v" hook
+# click：第 5 秒点窗口的关闭按钮
+click() {
+  local name="$1" variant="$2"
+  EG_EXP_PARK="$variant" "$GUI" > "$OUT/raw/$name.log" 2>&1 &
+  local pid=$! start=$SECONDS
+  sleep 3
+  local b
+  b=$(winbounds "$pid")
+  say "### ${name}（${variant}）窗口：${b}"
+  screencapture -v -V 5 -x "$OUT/$name.mov" > "$OUT/raw/$name.rec.log" 2>&1 &
+  local rec=$!
+  while (( SECONDS - start < 5 )); do sleep 0.1; done
+  read -r x y w h <<< "$b"
+  # 红色关闭按钮在窗口左上角（统一标题栏：约 x+20、y+20）
+  clickat $((x + 20)) $((y + 20)) | tee -a "$RES"
+  wait "$rec"
+  sleep 1
+  say "关闭后：$(footprint_of "$pid" "$name")，窗口：$(winbounds "$pid")"
+  kill "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  sleep 2
+}
+
+for v in oneshot delay old; do
+  hook "hook-$v" "$v"
 done
-for v in alpha delay old; do
-  record "click-$v" "$v" click
+for v in oneshot delay; do
+  click "click-$v" "$v"
 done
 exit 0
