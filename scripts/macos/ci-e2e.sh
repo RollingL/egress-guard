@@ -128,6 +128,12 @@ fi
 step "安装后台服务"
 sudo "$CLI" service install || fail "安装失败"
 ls -l /Library/LaunchDaemons/com.egressguard.daemon.plist /var/run/egress-guard.sock
+# root 运行的服务程序必须只有 root 能改（以前复制时沿用了 .app 里文件的所有者，即普通用户）
+SVC_BIN="/Library/Application Support/EgressGuard/bin/egress-guard"
+SVC_OWNER=$(stat -f '%Su:%Sg %Lp' "$SVC_BIN")
+echo "服务程序：$SVC_OWNER"
+[[ "$SVC_OWNER" == "root:wheel 755" ]] || fail "服务程序应归 root:wheel、权限 755，实际是 $SVC_OWNER"
+ls -le@ "$SVC_BIN"
 wait_for "s.get('running') and s.get('egress_ip')" 60 || fail "服务没有检测到出口 IP"
 IP=$(field egress_ip)
 echo "出口 IP：$IP"

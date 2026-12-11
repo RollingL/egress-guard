@@ -96,11 +96,16 @@ fn icon(shade: Shade) -> Option<Icon> {
 }
 
 /// 直接用 AppKit 把窗口调到前面（窗口隐藏时 egui 不刷新，ViewportCommand 要等下一帧才生效）。
+///
+/// 窗口收起（缩小）时只激活程序：界面会先恢复窗口大小、画好再显示，这里调到前面会先露出缩小后的窗口。
 pub fn bring_to_front() {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let app = NSApplication::sharedApplication(mtm);
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
+    if super::park::WINDOW_PARKED.load(Ordering::SeqCst) {
+        return;
+    }
     for w in app.windows().iter() {
         w.makeKeyAndOrderFront(None);
     }
