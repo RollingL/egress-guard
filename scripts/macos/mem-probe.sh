@@ -98,7 +98,7 @@ run_gui() {
     local name="${t#*:}" secs="${t%%:*}"
     while (( SECONDS - start < secs )); do sleep 0.5; done
     measure "界面 $label @${secs}s $name" "$pid"
-    if [[ "$label" == 现状* ]]; then screencapture -x "$OUT/shots/$(echo "$label-$secs" | tr ' /' '__').png" 2>/dev/null; fi
+    if [[ "$label" == 新版* ]]; then screencapture -x "$OUT/shots/$(echo "$label-$secs" | tr ' /' '__').png" 2>/dev/null; fi
   done
   if [[ -s /tmp/eg-atlas.txt ]]; then
     echo "  字形图集（${label}）：$(tail -1 /tmp/eg-atlas.txt)" >> "$OUT/atlas.txt"
@@ -115,24 +115,15 @@ say ""
 say "| 进程 / 场景 | vmmap 物理占用 | 峰值 | footprint | RSS |"
 say "| --- | --- | --- | --- | --- |"
 : > "$OUT/atlas.txt"
-# 第二轮：2 倍缩放（模拟 Retina 的字形图集）浏览全部页面、隐藏 60 秒；自启隐藏 2 分钟后的稳定值
-for variant in "现状:" "字体映射:EG_MEM_FONT=mmap" "映射+图集2048:EG_MEM_FONT=mmap EG_MEM_MAXTEX=2048" "映射+图集1024:EG_MEM_FONT=mmap EG_MEM_MAXTEX=1024"; do
-  name="${variant%%:*}"
-  # shellcheck disable=SC2206
-  vars=(${variant#*:})
-  vars+=(EG_MEM_DUMMY=1)
-  run_gui "$name 2倍缩放 浏览全部页面" 20:窗口打开 90:隐藏60秒 -- "${vars[@]}" EG_MEM_ZOOM=2 EG_MEM_CYCLE=1 EG_MEM_HIDE_AT=30 -- --page overview
-done
-for variant in "现状:" "映射+图集2048:EG_MEM_FONT=mmap EG_MEM_MAXTEX=2048"; do
-  name="${variant%%:*}"
-  # shellcheck disable=SC2206
-  vars=(${variant#*:})
-  vars+=(EG_MEM_DUMMY=1)
-  run_gui "$name 自启隐藏" 10:从未打开窗口 120:两分钟后 -- "${vars[@]}" -- --minimized
-done
+# 复测：改好的版本（字体映射 + 图集按倍率设上限），场景与改前相同
+run_gui "新版 自启隐藏" 10:从未打开窗口 120:两分钟后 -- EG_MEM_DUMMY=1 -- --minimized
+run_gui "新版 打开概览" 10:窗口打开 -- EG_MEM_DUMMY=1 -- --page overview
+run_gui "新版 浏览全部页面" 20:窗口打开 45:隐藏15秒 90:隐藏60秒 -- EG_MEM_CYCLE=1 EG_MEM_HIDE_AT=30 -- --page overview
+run_gui "新版 2倍缩放 浏览全部页面" 20:窗口打开 90:隐藏60秒 -- EG_MEM_ZOOM=2 EG_MEM_CYCLE=1 EG_MEM_HIDE_AT=30 -- --page overview
+run_gui "新版 泄露测试" 45:测完 -- EG_MEM_DUMMY=1 -- --page leaktest --leak-test
 
 # 只有菜单栏图标的最小进程（没有窗口、没有 OpenGL）：估算「关窗后只留菜单栏小程序」的下限
-FLOOR="$PWD/target/release/examples/tray_floor"
+FLOOR="/nonexistent"
 if [[ -x "$FLOOR" ]]; then
   for v in "只有菜单栏图标:" "菜单栏+HTTPS:TRAY_FLOOR_HTTP=1" "菜单栏+HTTPS+连接后台服务:TRAY_FLOOR_HTTP=1 TRAY_FLOOR_IPC=1"; do
     # shellcheck disable=SC2206
@@ -165,7 +156,7 @@ echo "================ 结果 ================"
 cat "$RES"
 echo
 echo "================ vmmap 摘要（现状，浏览全部页面后隐藏 60 秒） ================"
-cat "$OUT/raw/"*现状_2倍缩放_浏览全部页面*90s*.vmmap.txt 2>/dev/null | sed -n '/REGION TYPE/,$p' | head -80
+cat "$OUT/raw/"*新版_2倍缩放_浏览全部页面*90s*.vmmap.txt 2>/dev/null | sed -n '/REGION TYPE/,$p' | head -80
 echo
 echo "================ footprint（现状，浏览全部页面后窗口打开） ================"
 cat "$OUT/raw/"*最小菜单栏进程*连接后台服务*.footprint.txt 2>/dev/null | head -60
