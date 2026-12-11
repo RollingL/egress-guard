@@ -2467,8 +2467,95 @@ fn letter_icon(ui: &mut egui::Ui, p: &Palette, name: &str) {
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, letter, theme::bold(15.0), colors[idx]);
 }
 
+/// 临时（内存测量用，不合并）：EG_MEM_MAXTEX 限制字形图集宽度；EG_MEM_CYCLE 依次打开每个页面；
+/// EG_MEM_HIDE_AT 到点隐藏窗口；EG_MEM_REPORT 每 2 秒记录一次字形图集尺寸。
+mod memprobe {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use eframe::egui;
+
+    use super::Page;
+
+    pub static UI_RAN: AtomicBool = AtomicBool::new(false);
+
+    pub fn raw_input(raw: &mut egui::RawInput) {
+        if let Some(m) = std::env::var("EG_MEM_MAXTEX").ok().and_then(|v| v.parse::<usize>().ok()) {
+            raw.max_texture_side = Some(raw.max_texture_side.map_or(m, |v| v.min(m)));
+        }
+    }
+
+    pub fn tick(ctx: &egui::Context, page: &mut Page) {
+        let t = ctx.input(|i| i.time);
+        let mut active = false;
+        if let Some(z) = std::env::var("EG_MEM_ZOOM").ok().and_then(|v| v.parse::<f32>().ok()) {
+            static ZOOMED: AtomicBool = AtomicBool::new(false);
+            if !ZOOMED.swap(true, Ordering::Relaxed) {
+                ctx.set_zoom_factor(z);
+            }
+        }
+        if std::env::var_os("EG_MEM_CYCLE").is_some() {
+            static DONE: AtomicBool = AtomicBool::new(false);
+            const PAGES: [Page; 8] = [
+                Page::Overview,
+                Page::Whitelist,
+                Page::Apps,
+                Page::Network,
+                Page::Leak,
+                Page::Events,
+                Page::Settings,
+                Page::Log,
+            ];
+            if !DONE.load(Ordering::Relaxed) && t >= 1.5 {
+                let i = (t / 1.5) as usize;
+                if i <= PAGES.len() {
+                    *page = PAGES[i - 1];
+                } else {
+                    *page = Page::Overview;
+                    DONE.store(true, Ordering::Relaxed);
+                }
+            }
+            active = true;
+        }
+        if let Some(at) = std::env::var("EG_MEM_HIDE_AT").ok().and_then(|v| v.parse::<f64>().ok()) {
+            static HIDDEN: AtomicBool = AtomicBool::new(false);
+            if t >= at && !HIDDEN.swap(true, Ordering::Relaxed) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+            active = true;
+        }
+        if let Some(path) = std::env::var_os("EG_MEM_REPORT") {
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            let slot = (t / 2.0) as u64 + 1;
+            if UI_RAN.load(Ordering::Relaxed) && LAST.swap(slot, Ordering::Relaxed) != slot {
+                let (size, fill) = ctx.fonts(|f| (f.font_image_size(), f.font_atlas_fill_ratio()));
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    let _ = writeln!(
+                        f,
+                        "t={t:.1} atlas={}x{} ({:.1} MB) fill={fill:.3} ppp={}",
+                        size[0],
+                        size[1],
+                        (size[0] * size[1] * 4) as f64 / 1048576.0,
+                        ctx.pixels_per_point()
+                    );
+                }
+            }
+            active = true;
+        }
+        if active {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+}
+
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        memprobe::raw_input(raw_input);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        memprobe::tick(ctx, &mut self.page);
         self.poll_service_job();
         self.poll_netext(ctx);
         self.poll_applying();
@@ -2511,6 +2598,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        memprobe::UI_RAN.store(true, Ordering::Relaxed);
         let ctx = ui.ctx().clone();
         if theme::center_glyphs(&ctx) {
             ctx.request_repaint();

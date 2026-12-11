@@ -146,7 +146,7 @@ pub fn bold(size: f32) -> FontId {
 }
 
 /// 系统字体：(字体文件内容, 字形序号)。
-type Face = (Vec<u8>, u32);
+type Face = (egui::epaint::text::Blob, u32);
 
 struct SystemFonts {
     regular: Option<Face>,
@@ -158,7 +158,9 @@ struct SystemFonts {
 fn system_fonts() -> SystemFonts {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
     let fonts_dir = std::path::Path::new(&windir).join("Fonts");
-    let read = |names: &[&str]| names.iter().find_map(|n| std::fs::read(fonts_dir.join(n)).ok());
+    let read = |names: &[&str]| {
+        names.iter().find_map(|n| std::fs::read(fonts_dir.join(n)).ok()).map(|b| std::sync::Arc::new(b) as egui::epaint::text::Blob)
+    };
     // msyh.ttc 的第 2 个字形是 Microsoft YaHei UI：行距更紧凑，专为界面设计
     let ui = if cfg!(windows) { 1 } else { 0 };
     SystemFonts {
@@ -172,7 +174,7 @@ fn system_fonts() -> SystemFonts {
 /// 找不到时退回华文黑体；等宽字体用 Menlo。
 #[cfg(target_os = "macos")]
 fn system_fonts() -> SystemFonts {
-    let read = |cands: &[(&str, u32)]| cands.iter().find_map(|(p, i)| std::fs::read(p).ok().map(|b| (b, *i)));
+    let read = |cands: &[(&str, u32)]| cands.iter().find_map(|(p, i)| memprobe::read_font(p).map(|b| (b, *i)));
     SystemFonts {
         regular: read(&[
             ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
@@ -224,11 +226,7 @@ fn load_fonts(ctx: &egui::Context, regular_offset: f32, bold_offset: f32) {
     let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
 
     let SystemFonts { regular, bold: bold_font, mono } = system_fonts();
-    let ui_face = |(bytes, index): Face| {
-        let mut d = egui::FontData::from_owned(bytes);
-        d.index = index;
-        d
-    };
+    let ui_face = |(bytes, index): Face| egui::FontData::from_blob(bytes, index);
     let shifted = |mut d: egui::FontData, factor: f32| {
         d.tweak.y_offset_factor = factor;
         d
@@ -874,4 +872,59 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, p: &Palette, value: &mut T, o
             });
         });
     changed
+}
+
+/// 临时（内存测量用，不合并）：EG_MEM_FONT = 空（现状：每次都整文件读入堆）/ share（同一文件只读一次、共用）/ mmap（映射文件，不复制）。
+#[cfg(target_os = "macos")]
+pub mod memprobe {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use eframe::egui::epaint::text::Blob;
+
+    struct Mapped {
+        ptr: *const u8,
+        len: usize,
+    }
+    unsafe impl Send for Mapped {}
+    unsafe impl Sync for Mapped {}
+    impl AsRef<[u8]> for Mapped {
+        fn as_ref(&self) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+    impl Drop for Mapped {
+        fn drop(&mut self) {
+            unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
+        }
+    }
+
+    fn map(path: &str) -> Option<Blob> {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len() as usize;
+        if len == 0 {
+            return None;
+        }
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0) };
+        if p == libc::MAP_FAILED {
+            return None;
+        }
+        Some(Arc::new(Mapped { ptr: p as *const u8, len }))
+    }
+
+    pub fn read_font(path: &str) -> Option<Blob> {
+        let mode = std::env::var("EG_MEM_FONT").unwrap_or_default();
+        if mode.is_empty() {
+            return std::fs::read(path).ok().map(|b| Arc::new(b) as Blob);
+        }
+        static CACHE: OnceLock<Mutex<HashMap<String, Blob>>> = OnceLock::new();
+        let mut c = CACHE.get_or_init(Default::default).lock().unwrap();
+        if let Some(b) = c.get(path) {
+            return Some(b.clone());
+        }
+        let b = if mode == "mmap" { map(path)? } else { Arc::new(std::fs::read(path).ok()?) as Blob };
+        c.insert(path.to_owned(), b.clone());
+        Some(b)
+    }
 }
