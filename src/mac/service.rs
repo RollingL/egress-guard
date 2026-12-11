@@ -66,8 +66,8 @@ pub fn daemon_plist(bin: &Path, run_at_load: bool) -> String {
     )
 }
 
-/// 当前用户登录时启动界面的 LaunchAgent plist。
-pub fn gui_agent_plist(exe: &Path) -> String {
+/// 当前用户登录时启动界面的 LaunchAgent plist：运行 `launcher`（见 [`gui_launcher_script`]）。
+pub fn gui_agent_plist(launcher: &Path) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -77,8 +77,7 @@ pub fn gui_agent_plist(exe: &Path) -> String {
 	<string>{label}</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>{exe}</string>
-		<string>--minimized</string>
+		<string>{launcher}</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
@@ -90,8 +89,71 @@ pub fn gui_agent_plist(exe: &Path) -> String {
 </plist>
 "#,
         label = paths::GUI_LABEL,
-        exe = xml_escape(&exe.to_string_lossy()),
+        launcher = xml_escape(&launcher.to_string_lossy()),
     )
+}
+
+/// 登录项运行的小脚本：在菜单栏启动 `exe`。
+///
+/// 登录项不直接指向 .app 里的程序：没有开发者签名时，macOS 的「后台项目管理」按程序文件本身识别登录项，
+/// 程序每次更新都会变，系统就当成一个新的后台项目，更新后的下一次登录都会弹「可在后台运行」的通知。
+/// 这个脚本只在 .app 的位置变了时才改写，内容与版本无关，更新后系统看到的登录项不变，也就不再提醒。
+/// 脚本文件名就是通知和「登录项」设置里显示的名字。内容一旦改动，已有用户都会再收到一次通知，所以不要随意修改。
+pub fn gui_launcher_script(exe: &Path) -> String {
+    format!("#!/bin/sh\nexec {} --minimized\n", shell_quote(&exe.to_string_lossy()))
+}
+
+/// 从本程序写的 LaunchAgent plist 里取出 ProgramArguments 的第一项。
+fn plist_program(plist: &str) -> Option<String> {
+    let rest = plist.split("<key>ProgramArguments</key>").nth(1)?;
+    let start = rest.find("<string>")? + "<string>".len();
+    let len = rest[start..].find("</string>")?;
+    let s = &rest[start..start + len];
+    Some(s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&"))
+}
+
+/// 内容不同时才写入（文件不变，系统就不会认为登录项改过）。
+fn write_if_changed(path: &Path, text: &str, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if std::fs::read_to_string(path).is_ok_and(|old| old == text) {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("无法创建 {}", dir.display()))?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).with_context(|| format!("无法写入 {}", tmp.display()))?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("无法写入 {}", path.display()))
+}
+
+fn write_login_item(plist: &Path, launcher: &Path, exe: &Path) -> Result<()> {
+    write_if_changed(launcher, &gui_launcher_script(exe), 0o755)?;
+    write_if_changed(plist, &gui_agent_plist(launcher), 0o644)
+}
+
+fn remove_login_item(plist: &Path, launcher: &Path) -> Result<()> {
+    for p in [plist, launcher] {
+        match std::fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("无法删除 {}", p.display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// 旧版本的登录项直接指向 .app 里的程序：改为指向小脚本（脚本启动的仍是原来那个程序）。
+/// 返回是否改动了。改动后的下一次登录，macOS 还会最后提醒一次。
+fn upgrade_login_item_at(plist: &Path, launcher: &Path) -> Result<bool> {
+    let Ok(text) = std::fs::read_to_string(plist) else { return Ok(false) };
+    let Some(program) = plist_program(&text) else { return Ok(false) };
+    if Path::new(&program) == launcher {
+        return Ok(false);
+    }
+    write_login_item(plist, launcher, Path::new(&program))?;
+    Ok(true)
 }
 
 pub fn is_installed() -> bool {
@@ -151,14 +213,12 @@ pub fn install(src_bin: &Path) -> Result<()> {
     }
     if src_bin != bin {
         let tmp = bin.with_extension("new");
-        std::fs::copy(src_bin, &tmp).with_context(|| format!("无法复制 {}", src_bin.display()))?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-        // 从网上下载的 .app 带有隔离属性，复制出来的程序也会带上；launchd 启动前去掉
-        if let Ok(c) = std::ffi::CString::new(tmp.as_os_str().as_encoded_bytes()) {
-            unsafe { libc::removexattr(c.as_ptr(), c"com.apple.quarantine".as_ptr(), 0) };
-        }
+        copy_root_owned(src_bin, &tmp)?;
         std::fs::rename(&tmp, &bin)?;
     }
+    // 程序由 root 运行，必须只有 root 能改：旧版本装出来的文件归普通用户所有，这里一并改正
+    std::os::unix::fs::chown(&bin, Some(0), Some(0)).with_context(|| format!("无法设置 {} 的所有者", bin.display()))?;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
     // 重新安装时保留原来的「自动启动」设置；首次安装默认关闭（与界面的开关一致，开启后才开机自动保护）
     let run = is_installed() && run_at_load();
     // 先停止旧服务（它收到 SIGTERM 后会清空自己的规则）
@@ -179,6 +239,34 @@ pub fn install(src_bin: &Path) -> Result<()> {
     // 立即启动一次（RunAtLoad 关闭时也让保护马上生效）；没能启动要告诉调用者
     launchctl(&["kickstart", &target]).context("后台服务已安装，但没能启动")?;
     println!("后台服务已安装：{}", bin.display());
+    Ok(())
+}
+
+/// 把 `src` 的内容复制成一个新文件 `dst`，归 root:wheel 所有、权限 0755。
+///
+/// 不能用 `std::fs::copy`：它在 macOS 上用 clonefile，以 root 运行时会把源文件的所有者、ACL 和扩展属性
+/// 一起复制过来。.app 里的程序归普通用户所有，复制出来的服务程序也就归普通用户所有，
+/// 任何以该用户身份运行的程序都能替换这个由 root 运行的程序，从而拿到 root 权限。
+/// 这里只复制内容：新文件由 root 创建，不带隔离属性（从网上下载的 .app 带有 com.apple.quarantine）。
+fn copy_root_owned(src: &Path, dst: &Path) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    match std::fs::remove_file(dst) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("无法删除 {}", dst.display()));
+        }
+        _ => {}
+    }
+    let mut from = std::fs::File::open(src).with_context(|| format!("无法读取 {}", src.display()))?;
+    let mut to = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(dst)
+        .with_context(|| format!("无法创建 {}", dst.display()))?;
+    std::io::copy(&mut from, &mut to).with_context(|| format!("无法复制 {}", src.display()))?;
+    std::os::unix::fs::fchown(&to, Some(0), Some(0)).with_context(|| format!("无法设置 {} 的所有者", dst.display()))?;
+    to.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    to.sync_all()?;
     Ok(())
 }
 
@@ -292,18 +380,24 @@ pub fn login_item_enabled() -> bool {
     paths::gui_agent_plist().is_some_and(|p| p.exists())
 }
 
+/// 开启或关闭「登录时在菜单栏启动界面」（登录项运行 [`gui_launcher_script`]，由它启动 `exe`）。
 pub fn set_login_item(on: bool, exe: &Path) -> Result<()> {
-    let path = paths::gui_agent_plist().context("无法确定用户主目录")?;
+    let plist = paths::gui_agent_plist().context("无法确定用户主目录")?;
+    let launcher = paths::gui_launcher().context("无法确定用户主目录")?;
     if on {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(&path, gui_agent_plist(exe)).with_context(|| format!("无法写入 {}", path.display()))
+        write_login_item(&plist, &launcher, exe)
     } else {
-        match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
-        }
+        remove_login_item(&plist, &launcher)
+    }
+}
+
+/// 界面启动时调用：把旧版本的登录项改为指向小脚本，见 [`gui_launcher_script`]。
+pub fn upgrade_login_item() {
+    let (Some(plist), Some(launcher)) = (paths::gui_agent_plist(), paths::gui_launcher()) else { return };
+    match upgrade_login_item_at(&plist, &launcher) {
+        Ok(true) => log::info!("登录项已改为通过 {} 启动", launcher.display()),
+        Ok(false) => {}
+        Err(e) => log::warn!("无法更新登录项: {e:#}"),
     }
 }
 
@@ -351,7 +445,65 @@ mod tests {
         assert!(p.contains("<string>daemon</string>"));
         assert!(p.contains("<key>RunAtLoad</key>\n\t<false/>"));
         assert!(p.contains("<integer>438</integer>"));
-        let g = gui_agent_plist(Path::new("/Applications/A&B.app/Contents/MacOS/egress-guard-gui"));
-        assert!(g.contains("A&amp;B.app"));
+        let g = gui_agent_plist(Path::new("/Users/a&b/Library/Application Support/EgressGuard/Egress Guard"));
+        assert!(g.contains("a&amp;b"));
+        assert!(!g.contains("--minimized"), "参数在脚本里");
+        assert_eq!(plist_program(&g).as_deref(), Some("/Users/a&b/Library/Application Support/EgressGuard/Egress Guard"));
+    }
+
+    #[test]
+    fn launcher_script_quotes_path() {
+        let s = gui_launcher_script(Path::new("/Applications/Tom's Egress Guard.app/Contents/MacOS/egress-guard-gui"));
+        assert_eq!(s, "#!/bin/sh\nexec '/Applications/Tom'\\''s Egress Guard.app/Contents/MacOS/egress-guard-gui' --minimized\n");
+    }
+
+    /// 0.9.12 及以前写的登录项。
+    fn old_plist(exe: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.egressguard.gui</string>\n\
+             \t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{}</string>\n\t\t<string>--minimized</string>\n\t</array>\n</dict>\n</plist>\n",
+            xml_escape(exe)
+        )
+    }
+
+    #[test]
+    fn login_item_upgrade_and_stability() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("egress-guard-login-item-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plist = dir.join("LaunchAgents/com.egressguard.gui.plist");
+        let launcher = dir.join("Application Support/EgressGuard/Egress Guard");
+        let exe = "/Applications/A&B \"Egress\" Guard.app/Contents/MacOS/egress-guard-gui";
+
+        // 没有登录项：什么也不做
+        assert!(!upgrade_login_item_at(&plist, &launcher).unwrap());
+        assert!(!launcher.exists());
+
+        // 旧版本的登录项：改为通过脚本启动原来的程序
+        std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
+        std::fs::write(&plist, old_plist(exe)).unwrap();
+        assert!(upgrade_login_item_at(&plist, &launcher).unwrap());
+        assert_eq!(std::fs::read_to_string(&plist).unwrap(), gui_agent_plist(&launcher));
+        assert_eq!(std::fs::read_to_string(&launcher).unwrap(), gui_launcher_script(Path::new(exe)));
+        assert_eq!(std::fs::metadata(&launcher).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // 已经是新的：不再改动，文件保持原样（修改时间不变）
+        let before = (std::fs::metadata(&plist).unwrap().modified().unwrap(), std::fs::metadata(&launcher).unwrap().modified().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!upgrade_login_item_at(&plist, &launcher).unwrap());
+        write_login_item(&plist, &launcher, Path::new(exe)).unwrap();
+        let after = (std::fs::metadata(&plist).unwrap().modified().unwrap(), std::fs::metadata(&launcher).unwrap().modified().unwrap());
+        assert_eq!(before, after);
+
+        // .app 换了位置：只改脚本
+        write_login_item(&plist, &launcher, Path::new("/Applications/Egress Guard.app/Contents/MacOS/egress-guard-gui")).unwrap();
+        assert!(std::fs::read_to_string(&launcher).unwrap().contains("'/Applications/Egress Guard.app/"));
+        assert_eq!(std::fs::read_to_string(&plist).unwrap(), gui_agent_plist(&launcher));
+
+        // 关闭：两个文件都删掉；再关一次也没问题
+        remove_login_item(&plist, &launcher).unwrap();
+        assert!(!plist.exists() && !launcher.exists());
+        remove_login_item(&plist, &launcher).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

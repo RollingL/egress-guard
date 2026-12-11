@@ -32,6 +32,12 @@ pub fn gui_agent_plist() -> Option<PathBuf> {
     Some(PathBuf::from(home).join("Library/LaunchAgents").join(format!("{GUI_LABEL}.plist")))
 }
 
+/// 登录时启动界面的小脚本（登录项指向它，见 [`crate::mac::service::set_login_item`]）。
+pub fn gui_launcher() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library/Application Support/EgressGuard/Egress Guard"))
+}
+
 /// 界面程序自己的数据目录（单实例锁、界面日志）。
 pub fn gui_data_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);

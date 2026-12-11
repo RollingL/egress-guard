@@ -143,6 +143,8 @@ fn main() {
     let log_dir = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Library/Logs"));
     logbuf::init("info", true, log_dir.map(|d| d.join("egress-guard-gui.log")).as_deref());
     log::info!("egress-guard-gui {} 启动", env!("CARGO_PKG_VERSION"));
+    // 旧版本的登录项改为通过不随版本变化的小脚本启动（更新后不再弹「可在后台运行」的通知）
+    egress_guard::mac::service::upgrade_login_item();
 
     // 配置由后台服务保存；这里的路径只在连不上服务时作为占位
     let config_path = paths::config_path();

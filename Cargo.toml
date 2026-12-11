@@ -1,6 +1,6 @@
 [package]
 name = "egress-guard"
-version = "0.9.12"
+version = "0.9.13"
 edition = "2021"
 description = "根据本机公网出口 IP 判断是否阻断选中应用（Windows：WFP；macOS：网络扩展）或全部网络（Windows：WFP；macOS：pf）的连接"
 
@@ -33,7 +33,7 @@ rfd = "0.18"
 dispatch2 = "0.3"
 winit = { version = "0.30", default-features = false }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSResponder", "NSRunningApplication", "NSWindow", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "NSWorkspace"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.26"
