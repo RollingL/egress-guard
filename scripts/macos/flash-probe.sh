@@ -21,6 +21,13 @@ winbounds() {
      .map(w => { var b = w.kCGWindowBounds; return [b.X, b.Y, b.Width, b.Height].join(' '); })[0] || ''" 2>&1
 }
 
+winlist() {
+  osascript -l JavaScript -e "ObjC.import('CoreGraphics');
+    var a = ObjC.deepUnwrap(ObjC.castRefToObject(\$.CGWindowListCopyWindowInfo(\$.kCGWindowListOptionAll, 0)));
+    a.filter(w => w.kCGWindowOwnerPID == $1)
+     .map(w => { var b = w.kCGWindowBounds; return '#' + w.kCGWindowNumber + ' L' + w.kCGWindowLayer + (w.kCGWindowIsOnscreen ? ' on' : ' off') + ' a' + w.kCGWindowAlpha + ' ' + [b.X, b.Y, b.Width, b.Height].join(' '); }).join(' | ')" 2>&1
+}
+
 clickat() {
   osascript -l JavaScript -e "ObjC.import('CoreGraphics');
     var p = \$.CGPointMake($1, $2);
@@ -52,12 +59,13 @@ hook() {
   osascript -e 'tell application "Finder" to activate' >/dev/null 2>&1
   say "收起后把访达调到前台：前台 $(front)"
   while (( SECONDS - start < 8 )); do sleep 0.2; done
-  say "第一次收起后：$(footprint_of "$pid" "$name-1")；前台 $(front)；窗口：$(winbounds "$pid")"
+  say "第一次收起后：$(footprint_of "$pid" "$name-1")；前台 $(front)；窗口：$(winlist "$pid")"
   while (( SECONDS - start < 11 )); do sleep 0.2; done
-  say "再次显示后：$(footprint_of "$pid" "$name-2")，窗口：$(winbounds "$pid")；前台 $(front)"
+  say "再次显示后：$(footprint_of "$pid" "$name-2")，窗口：$(winlist "$pid")；前台 $(front)"
   wait "$rec"
   while (( SECONDS - start < 17 )); do sleep 0.2; done
-  say "第二次收起后：$(footprint_of "$pid" "$name-3")；窗口：$(winbounds "$pid")"
+  say "第二次收起后：$(footprint_of "$pid" "$name-3")；窗口：$(winlist "$pid")"
+  say "$(grep "^park" "$OUT/raw/$name.log")"
   kill "$pid" 2>/dev/null
   wait "$pid" 2>/dev/null
   sleep 2
@@ -80,13 +88,14 @@ click() {
   clickat $((x + 20)) $((y + 20)) | tee -a "$RES"
   wait "$rec"
   sleep 1
-  say "关闭后：$(footprint_of "$pid" "$name")，窗口：$(winbounds "$pid")；前台 $(front)"
+  say "关闭后：$(footprint_of "$pid" "$name")，窗口：$(winlist "$pid")；前台 $(front)"
+  say "$(grep "^park" "$OUT/raw/$name.log")"
   kill "$pid" 2>/dev/null
   wait "$pid" 2>/dev/null
   sleep 2
 }
 
-for v in new old; do
+for v in new; do
   hook "hook-$v" "$v"
 done
 for v in new old; do
