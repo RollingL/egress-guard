@@ -44,17 +44,21 @@ use Step::{Alpha, Cmd};
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
     Shown,
-    /// 全透明、正在缩小；再画 `paints` 帧后隐藏。
-    Shrinking { restore: Placement, paints: u8 },
+    /// 全透明、正在缩小；再画 `paints` 帧后隐藏。`resized`：已经发出缩小的命令。
+    Shrinking { restore: Placement, paints: u8, resized: bool },
     /// 已隐藏并缩小。
     Parked { restore: Placement },
-    /// 全透明、已恢复大小并显示；再画 `paints` 帧后变回不透明。
-    Revealing { restore: Placement, paints: u8 },
+    /// 全透明、恢复大小并显示；再画 `paints` 帧后变回不透明。`placed`：已经发出恢复大小、显示的命令。
+    Revealing { restore: Placement, paints: u8, placed: bool },
 }
 
 pub struct Park {
     enabled: bool,
+    /// 临时（复测用）：false 时按 0.9.13 的做法，变透明和改大小在同一帧。
+    delay: bool,
     state: State,
+    /// 恢复时没有记下位置就居中：显示的那一帧才用到。
+    center: Option<ViewportCommand>,
 }
 
 /// 全透明的窗口可能被系统当作被遮住，界面框架就不画了：明确要求它画这一帧。
@@ -69,7 +73,13 @@ fn show_now() -> Vec<Step> {
 impl Park {
     /// `enabled` 为 false（不是 macOS，或拿不到窗口）时只是普通的隐藏、显示。
     pub fn new(enabled: bool) -> Self {
-        Park { enabled, state: State::Shown }
+        Park { enabled, delay: true, state: State::Shown, center: None }
+    }
+
+    /// 临时（复测用）。
+    pub fn with_delay(mut self, delay: bool) -> Self {
+        self.delay = delay;
+        self
     }
 
     /// 窗口是否处于收起（缩小）或正在收起、恢复的状态。
@@ -83,25 +93,39 @@ impl Park {
         WINDOW_PARKED.store(!matches!(state, State::Shown), Ordering::SeqCst);
     }
 
+    fn shrink_steps() -> Vec<Step> {
+        vec![Cmd(ViewportCommand::MinInnerSize(PARKED_SIZE)), Cmd(ViewportCommand::InnerSize(PARKED_SIZE)), paint()]
+    }
+
+    fn place_steps(restore: Placement, center: Option<ViewportCommand>) -> Vec<Step> {
+        let mut steps = vec![Cmd(ViewportCommand::MinInnerSize(MIN_SIZE)), Cmd(ViewportCommand::InnerSize(restore.size))];
+        steps.extend(restore.pos.map(ViewportCommand::OuterPosition).or(center).map(Cmd));
+        steps.extend([Cmd(ViewportCommand::Visible(true)), paint()]);
+        steps
+    }
+
+    /// 先只变成全透明（并画一帧，让透明先生效），下一帧再缩小：同一帧里又变透明又改大小时，
+    /// 系统可能先按原来的不透明度显示出改了大小的窗口，看起来就是闪一下。
     fn shrink(&mut self, restore: Placement) -> Vec<Step> {
-        self.set(State::Shrinking { restore, paints: PAINTS });
-        vec![
-            Alpha(0.0),
-            Cmd(ViewportCommand::MinInnerSize(PARKED_SIZE)),
-            Cmd(ViewportCommand::InnerSize(PARKED_SIZE)),
-            paint(),
-        ]
+        let mut steps = vec![Alpha(0.0)];
+        if self.delay {
+            steps.push(paint());
+        } else {
+            steps.extend(Self::shrink_steps());
+        }
+        self.set(State::Shrinking { restore, paints: PAINTS, resized: !self.delay });
+        steps
     }
 
     fn reveal(&mut self, restore: Placement, center: Option<ViewportCommand>) -> Vec<Step> {
-        self.set(State::Revealing { restore, paints: PAINTS });
-        let mut steps = vec![
-            Alpha(0.0),
-            Cmd(ViewportCommand::MinInnerSize(MIN_SIZE)),
-            Cmd(ViewportCommand::InnerSize(restore.size)),
-        ];
-        steps.extend(restore.pos.map(ViewportCommand::OuterPosition).or(center).map(Cmd));
-        steps.extend([Cmd(ViewportCommand::Visible(true)), paint()]);
+        let mut steps = vec![Alpha(0.0)];
+        if self.delay {
+            steps.push(paint());
+        } else {
+            steps.extend(Self::place_steps(restore, center.clone()));
+        }
+        self.center = center;
+        self.set(State::Revealing { restore, paints: PAINTS, placed: !self.delay });
         steps
     }
 
@@ -135,16 +159,24 @@ impl Park {
     pub fn tick(&mut self) -> (Vec<Step>, bool) {
         match self.state {
             State::Shown | State::Parked { .. } => (Vec::new(), false),
-            State::Shrinking { restore, paints: p @ 1.. } => {
-                self.set(State::Shrinking { restore, paints: p - 1 });
+            State::Shrinking { restore, paints, resized: false } => {
+                self.set(State::Shrinking { restore, paints, resized: true });
+                (Self::shrink_steps(), true)
+            }
+            State::Shrinking { restore, paints: p @ 1.., resized: true } => {
+                self.set(State::Shrinking { restore, paints: p - 1, resized: true });
                 (vec![paint()], true)
             }
-            State::Shrinking { restore, paints: 0 } => {
+            State::Shrinking { restore, paints: 0, .. } => {
                 self.set(State::Parked { restore });
                 (vec![Cmd(ViewportCommand::Visible(false))], false)
             }
-            State::Revealing { restore, paints: p @ 1.. } => {
-                self.set(State::Revealing { restore, paints: p - 1 });
+            State::Revealing { restore, paints, placed: false } => {
+                self.set(State::Revealing { restore, paints, placed: true });
+                (Self::place_steps(restore, self.center.take()), true)
+            }
+            State::Revealing { restore, paints: p @ 1.., placed: true } => {
+                self.set(State::Revealing { restore, paints: p - 1, placed: true });
                 (vec![paint()], true)
             }
             State::Revealing { paints: 0, .. } => {
