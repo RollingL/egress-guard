@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use dispatch2::DispatchQueue;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{msg_send, sel, Encode, Encoding, MainThreadMarker};
-use objc2_app_kit::NSApplication;
+use objc2_app_kit::{NSApplication, NSView};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
@@ -108,6 +108,27 @@ pub fn bring_to_front() {
     }
     for w in app.windows().iter() {
         w.makeKeyAndOrderFront(None);
+    }
+}
+
+/// 主窗口的 NSView（地址），给 [`set_window_alpha`] 用。
+pub fn window_view(cc: &eframe::CreationContext<'_>) -> Option<usize> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::AppKit(h) => Some(h.ns_view.as_ptr() as usize),
+        _ => None,
+    }
+}
+
+/// 设置主窗口的不透明度（0 全透明，1 不透明），见 [`super::park`]。必须在主线程调用。
+pub fn set_window_alpha(view: usize, alpha: f64) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: view 是 window_view 取得的主窗口内容视图，主窗口在程序运行期间一直存在；在主线程使用。
+    let view: &NSView = unsafe { &*(view as *const NSView) };
+    if let Some(w) = view.window() {
+        w.setAlphaValue(alpha);
     }
 }
 

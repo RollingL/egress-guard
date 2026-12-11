@@ -260,6 +260,9 @@ struct App {
     hide_on_first_frame: bool,
     /// macOS：窗口收到菜单栏时缩小画布，见 [`park`]。
     park: park::Park,
+    /// macOS：主窗口（设置不透明度用，见 `tray::set_window_alpha`）。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    window_view: Option<usize>,
     /// 已经处理过第一帧。
     started: bool,
     /// 当前已应用到界面的外观。
@@ -342,6 +345,10 @@ pub fn run(opts: Options) -> Result<()> {
         Box::new(move |cc| {
             theme::setup_fonts(&cc.egui_ctx);
             theme::apply_style(&cc.egui_ctx);
+            #[cfg(target_os = "macos")]
+            let window_view = tray::window_view(cc);
+            #[cfg(not(target_os = "macos"))]
+            let window_view = None;
             let ctx = cc.egui_ctx.clone();
             let status = Arc::new(Mutex::new(Status::default()));
             let (tray_tx, tray_rx) = mpsc::channel();
@@ -426,7 +433,8 @@ pub fn run(opts: Options) -> Result<()> {
                 logs_cache: Default::default(),
                 events_cache: Default::default(),
                 hide_on_first_frame: opts.start_minimized,
-                park: park::Park::new(cfg!(target_os = "macos") && std::env::var_os("EG_EXP_NO_PARK").is_none()),
+                park: park::Park::new(window_view.is_some() && std::env::var_os("EG_EXP_NO_PARK").is_none()),
+                window_view,
                 started: false,
                 shown_appearance: None,
                 shown_page: start_page,
@@ -2482,10 +2490,25 @@ impl App {
             let current = v.inner_rect.map(|r| park::Placement { size: r.size(), pos: v.outer_rect.map(|o| o.min) });
             (current, v.fullscreen.unwrap_or(false))
         });
-        for c in self.park.hide(current, fullscreen) {
-            ctx.send_viewport_cmd(c);
-        }
+        let steps = self.park.hide(current, fullscreen);
+        self.do_park_steps(ctx, steps);
         ctx.request_repaint();
+    }
+
+    fn do_park_steps(&self, ctx: &egui::Context, steps: Vec<park::Step>) {
+        for s in steps {
+            match s {
+                park::Step::Cmd(c) => ctx.send_viewport_cmd(c),
+                #[cfg(target_os = "macos")]
+                park::Step::Alpha(a) => {
+                    if let Some(v) = self.window_view {
+                        tray::set_window_alpha(v, a);
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                park::Step::Alpha(_) => {}
+            }
+        }
     }
 }
 
@@ -2572,10 +2595,8 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
         }
-        let (cmds, more) = self.park.tick();
-        for c in cmds {
-            ctx.send_viewport_cmd(c);
-        }
+        let (steps, more) = self.park.tick();
+        self.do_park_steps(ctx, steps);
         if more {
             ctx.request_repaint();
         }
@@ -2590,9 +2611,8 @@ impl eframe::App for App {
             }
         }
         if self.show_requested.swap(false, Ordering::SeqCst) {
-            for c in self.park.show(egui::ViewportCommand::center_on_screen(ctx)) {
-                ctx.send_viewport_cmd(c);
-            }
+            let steps = self.park.show(egui::ViewportCommand::center_on_screen(ctx));
+            self.do_park_steps(ctx, steps);
             ctx.request_repaint();
         }
         // 点窗口的关闭按钮：隐藏到托盘，程序继续在后台保护
