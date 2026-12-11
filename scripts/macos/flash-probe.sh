@@ -1,6 +1,6 @@
 #!/bin/bash
 # 临时（复测用，不合并）：录下关窗口、再打开窗口的过程，看会不会闪；并测收起后的内存。
-# EG_EXP_PARK=old 直接隐藏（0.9.12）；drop 直接隐藏，之后在隐藏状态下缩小并丢掉旧画布；nodrop 只缩小不丢画布。
+# EG_EXP_PARK=old 直接隐藏（0.9.12）；其他值：直接隐藏，一秒后在看不见的状态下缩小、重新分配画布。
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -36,22 +36,28 @@ footprint_of() {
   echo "$(grep -m1 -o 'Footprint: [0-9.]* [KMG]*B' "$f" | sed 's/Footprint: //')，IOSurface $(grep -m1 -E 'IOSurface$' "$f" | awk '{print $1" "$2}')"
 }
 
-# hook：用测试开关在第 5 秒收起、第 9 秒显示、第 13 秒再收起；录第 3–13 秒，并在每一步之后测内存。
+front() { lsappinfo info -only name "$(lsappinfo front)" 2>&1 | sed 's/.*=//'; }
+
+# hook：用测试开关在第 5 秒收起、第 9 秒显示、第 13 秒再收起；录第 3–16 秒，并在每一步之后测内存。
+# 收起后马上把访达调到前台，看收起过程会不会抢走前台。
 hook() {
   local name="$1" variant="$2"
   EG_EXP_PARK="$variant" EG_MEM_HIDE_AT=5,13 EG_MEM_SHOW_AT=9 "$GUI" > "$OUT/raw/$name.log" 2>&1 &
   local pid=$! start=$SECONDS
   sleep 3
   say "### ${name}（${variant}）窗口：$(winbounds "$pid")"
-  screencapture -v -V 10 -x "$OUT/$name.mov" > "$OUT/raw/$name.rec.log" 2>&1 &
+  screencapture -v -V 13 -x "$OUT/$name.mov" > "$OUT/raw/$name.rec.log" 2>&1 &
   local rec=$!
-  while (( SECONDS - start < 7 )); do sleep 0.2; done
-  say "第一次收起后：$(footprint_of "$pid" "$name-1")"
+  while (( SECONDS - start < 6 )); do sleep 0.1; done
+  osascript -e 'tell application "Finder" to activate' >/dev/null 2>&1
+  say "收起后把访达调到前台：前台 $(front)"
+  while (( SECONDS - start < 8 )); do sleep 0.2; done
+  say "第一次收起后：$(footprint_of "$pid" "$name-1")；前台 $(front)；窗口：$(winbounds "$pid")"
   while (( SECONDS - start < 11 )); do sleep 0.2; done
-  say "再次显示后：$(footprint_of "$pid" "$name-2")，窗口：$(winbounds "$pid")"
+  say "再次显示后：$(footprint_of "$pid" "$name-2")，窗口：$(winbounds "$pid")；前台 $(front)"
   wait "$rec"
-  while (( SECONDS - start < 16 )); do sleep 0.2; done
-  say "第二次收起后：$(footprint_of "$pid" "$name-3")"
+  while (( SECONDS - start < 17 )); do sleep 0.2; done
+  say "第二次收起后：$(footprint_of "$pid" "$name-3")；窗口：$(winbounds "$pid")"
   kill "$pid" 2>/dev/null
   wait "$pid" 2>/dev/null
   sleep 2
@@ -66,7 +72,7 @@ click() {
   local b
   b=$(winbounds "$pid")
   say "### ${name}（${variant}）窗口：${b}"
-  screencapture -v -V 5 -x "$OUT/$name.mov" > "$OUT/raw/$name.rec.log" 2>&1 &
+  screencapture -v -V 6 -x "$OUT/$name.mov" > "$OUT/raw/$name.rec.log" 2>&1 &
   local rec=$!
   while (( SECONDS - start < 5 )); do sleep 0.1; done
   read -r x y w h <<< "$b"
@@ -74,16 +80,16 @@ click() {
   clickat $((x + 20)) $((y + 20)) | tee -a "$RES"
   wait "$rec"
   sleep 1
-  say "关闭后：$(footprint_of "$pid" "$name")，窗口：$(winbounds "$pid")"
+  say "关闭后：$(footprint_of "$pid" "$name")，窗口：$(winbounds "$pid")；前台 $(front)"
   kill "$pid" 2>/dev/null
   wait "$pid" 2>/dev/null
   sleep 2
 }
 
-for v in drop nodrop old; do
+for v in new old; do
   hook "hook-$v" "$v"
 done
-for v in drop old; do
+for v in new old; do
   click "click-$v" "$v"
 done
 exit 0

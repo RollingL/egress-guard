@@ -2490,7 +2490,7 @@ impl App {
             let current = v.inner_rect.map(|r| park::Placement { size: r.size(), pos: v.outer_rect.map(|o| o.min) });
             (current, v.fullscreen.unwrap_or(false))
         });
-        let steps = self.park.hide(current, fullscreen);
+        let steps = self.park.hide(current, fullscreen, std::time::Instant::now());
         self.do_park_steps(ctx, steps);
         ctx.request_repaint();
     }
@@ -2506,16 +2506,13 @@ impl App {
                     }
                 }
                 #[cfg(target_os = "macos")]
-                park::Step::DropCanvas => {
+                park::Step::Ghost(on) => {
                     if let Some(v) = self.window_view {
-                        // 临时（复测用）：nodrop 时只在隐藏状态下缩小，不丢掉旧画布
-                        if std::env::var("EG_EXP_PARK").as_deref() != Ok("nodrop") {
-                            tray::drop_gl_canvas(v);
-                        }
+                        tray::set_window_ghost(v, on);
                     }
                 }
                 #[cfg(not(target_os = "macos"))]
-                park::Step::Alpha(_) | park::Step::DropCanvas => {}
+                park::Step::Alpha(_) | park::Step::Ghost(_) => {}
             }
         }
     }
@@ -2604,10 +2601,12 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
         }
-        let (steps, more) = self.park.tick();
+        let (steps, next) = self.park.tick(std::time::Instant::now());
         self.do_park_steps(ctx, steps);
-        if more {
-            ctx.request_repaint();
+        match next {
+            park::Next::Frame => ctx.request_repaint(),
+            park::Next::After(d) => ctx.request_repaint_after(d),
+            park::Next::Idle => {}
         }
         if !self.started {
             self.started = true;
