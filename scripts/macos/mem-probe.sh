@@ -31,7 +31,8 @@ field() { status_json | python3 -c "import json,sys; print(json.load(sys.stdin)[
 measure() {
   local label="$1" pid="$2" f
   f="$OUT/raw/$(echo "$label" | tr ' /:' '___')"
-  if ! kill -0 "$pid" 2>/dev/null; then say "| $label | 进程已退出 | | | |"; return; fi
+  # 后台服务是 root 进程，普通用户 kill -0 会失败，所以用 ps 判断
+  if ! ps -p "$pid" >/dev/null 2>&1; then say "| $label | 进程已退出 | | | |"; return; fi
   sudo footprint -p "$pid" > "$f.footprint.txt" 2>&1 || sudo footprint "$pid" > "$f.footprint.txt" 2>&1
   sudo vmmap -summary "$pid" > "$f.vmmap.txt" 2>&1
   local fp peak rss
@@ -100,7 +101,7 @@ run_gui() {
     if [[ "$label" == 现状* ]]; then screencapture -x "$OUT/shots/$(echo "$label-$secs" | tr ' /' '__').png" 2>/dev/null; fi
   done
   if [[ -s /tmp/eg-atlas.txt ]]; then
-    echo "  字形图集（$label）：$(tail -1 /tmp/eg-atlas.txt)" >> "$OUT/atlas.txt"
+    echo "  字形图集（${label}）：$(tail -1 /tmp/eg-atlas.txt)" >> "$OUT/atlas.txt"
     cp /tmp/eg-atlas.txt "$OUT/raw/atlas-$(echo "$label" | tr ' /' '__').txt"
   fi
   kill "$pid" 2>/dev/null
