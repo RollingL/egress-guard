@@ -1,7 +1,11 @@
 //! 苹果风格的配色、样式和自绘控件（开关、卡片、分组行、图标等）。
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use eframe::egui::epaint::text::Blob;
 use eframe::egui::{
     self, epaint::Shadow, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Margin,
     Pos2, Rect, Response, RichText, Sense, Shape, Stroke, Theme, Ui, Vec2,
@@ -146,7 +150,7 @@ pub fn bold(size: f32) -> FontId {
 }
 
 /// 系统字体：(字体文件内容, 字形序号)。
-type Face = (Vec<u8>, u32);
+type Face = (Blob, u32);
 
 struct SystemFonts {
     regular: Option<Face>,
@@ -158,7 +162,7 @@ struct SystemFonts {
 fn system_fonts() -> SystemFonts {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
     let fonts_dir = std::path::Path::new(&windir).join("Fonts");
-    let read = |names: &[&str]| names.iter().find_map(|n| std::fs::read(fonts_dir.join(n)).ok());
+    let read = |names: &[&str]| names.iter().find_map(|n| font_file(&fonts_dir.join(n)));
     // msyh.ttc 的第 2 个字形是 Microsoft YaHei UI：行距更紧凑，专为界面设计
     let ui = if cfg!(windows) { 1 } else { 0 };
     SystemFonts {
@@ -172,7 +176,7 @@ fn system_fonts() -> SystemFonts {
 /// 找不到时退回华文黑体；等宽字体用 Menlo。
 #[cfg(target_os = "macos")]
 fn system_fonts() -> SystemFonts {
-    let read = |cands: &[(&str, u32)]| cands.iter().find_map(|(p, i)| std::fs::read(p).ok().map(|b| (b, *i)));
+    let read = |cands: &[(&str, u32)]| cands.iter().find_map(|(p, i)| font_file(Path::new(p)).map(|b| (b, *i)));
     SystemFonts {
         regular: read(&[
             ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
@@ -184,6 +188,97 @@ fn system_fonts() -> SystemFonts {
         ]),
         mono: read(&[("/System/Library/Fonts/Menlo.ttc", 0)]),
     }
+}
+
+/// 字体文件的内容。每个文件只打开一次，之后常规、粗体和 [`center_glyphs`] 的重新加载都共用这一份。
+///
+/// macOS 的冬青黑体（23.5 MB）常规、粗体在同一个文件里，以前每次都把整个文件复制进内存：
+/// 界面常驻两份，刚启动的一两分钟里（首帧居中字形时又读了一遍）是四份，占了界面内存的一大半。
+/// Unix（macOS）上改为只读映射：用到哪部分系统读哪部分，这些页面属于文件、系统随时可以丢掉再读，
+/// 不算进程序的内存；映射不了时退回读入内存。系统字体在只读的系统卷上，运行中不会被改写。
+fn font_file(path: &Path) -> Option<Blob> {
+    static FILES: OnceLock<Mutex<HashMap<PathBuf, Blob>>> = OnceLock::new();
+    let mut files = FILES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(b) = files.get(path) {
+        return Some(b.clone());
+    }
+    let blob = open_font_file(path)?;
+    files.insert(path.to_path_buf(), blob.clone());
+    Some(blob)
+}
+
+fn open_font_file(path: &Path) -> Option<Blob> {
+    #[cfg(unix)]
+    {
+        let file = std::fs::File::open(path).ok()?;
+        match mapped::Mapped::new(&file) {
+            Some(m) => return Some(Arc::new(m)),
+            None => log::debug!("无法映射字体文件 {}，改为读入内存", path.display()),
+        }
+    }
+    std::fs::read(path).ok().map(|b| Arc::new(b) as Blob)
+}
+
+#[cfg(unix)]
+mod mapped {
+    use std::os::fd::AsRawFd;
+    use std::ptr::NonNull;
+
+    /// 只读映射的整个文件，最后一个引用释放时解除映射。
+    pub struct Mapped {
+        ptr: NonNull<u8>,
+        len: usize,
+    }
+
+    // 只读映射：本进程不会改写这段内存，可以在线程间共享。
+    unsafe impl Send for Mapped {}
+    unsafe impl Sync for Mapped {}
+
+    impl Mapped {
+        pub fn new(file: &std::fs::File) -> Option<Self> {
+            let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+            if len == 0 {
+                return None;
+            }
+            // SAFETY: 映射整个文件、只读、私有；fd 在映射建立后可以关闭，映射仍然有效。
+            let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0) };
+            if p == libc::MAP_FAILED {
+                return None;
+            }
+            Some(Mapped { ptr: NonNull::new(p.cast())?, len })
+        }
+    }
+
+    impl AsRef<[u8]> for Mapped {
+        fn as_ref(&self) -> &[u8] {
+            // SAFETY: ptr/len 来自成功的 mmap，映射在 self 存活期间一直有效。
+            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        }
+    }
+
+    impl Drop for Mapped {
+        fn drop(&mut self) {
+            // SAFETY: 与 new 里的 mmap 一一对应。
+            unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len) };
+        }
+    }
+}
+
+/// 字形图集（egui 把画过的字存成一张贴图）的边长上限。
+///
+/// egui 默认用显卡支持的最大宽度（Mac 上 16384 像素），高度不够就翻倍，满 80% 才清空：
+/// 这么宽的图几乎永远不会满，看过的字越多就越大；而且界面和图形驱动里各有副本，
+/// 实际占用约是图本身的 3 倍。这里按屏幕倍率（含缩放）给够全部页面的文字：
+/// 2 倍（Retina）时 1024，全部页面看一遍约占 64%；满了 egui 会清空、只重画当前页面用到的字。
+/// 字形面积随倍率的平方增长，所以边长随倍率线性放大，至少 1024（egui 要求的最小值），不超过显卡上限。
+/// 显卡上限不到 1024 时不限制（交给 egui）。
+pub fn atlas_side(pixels_per_point: f32, gpu_max: usize) -> Option<usize> {
+    if gpu_max < 1024 {
+        return None;
+    }
+    let ppp = if pixels_per_point.is_finite() { pixels_per_point.max(1.0) } else { 1.0 };
+    let want = (512.0 * ppp).ceil() as usize;
+    Some(want.next_power_of_two().clamp(1024, gpu_max))
 }
 
 /// 加载中文字体（常规 + 粗体）。egui 自带字体不含中文。
@@ -224,11 +319,7 @@ fn load_fonts(ctx: &egui::Context, regular_offset: f32, bold_offset: f32) {
     let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
 
     let SystemFonts { regular, bold: bold_font, mono } = system_fonts();
-    let ui_face = |(bytes, index): Face| {
-        let mut d = egui::FontData::from_owned(bytes);
-        d.index = index;
-        d
-    };
+    let ui_face = |(bytes, index): Face| egui::FontData::from_blob(bytes, index);
     let shifted = |mut d: egui::FontData, factor: f32| {
         d.tweak.y_offset_factor = factor;
         d
@@ -874,4 +965,39 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, p: &Palette, value: &mut T, o
             });
         });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_file_is_opened_once_and_shared() {
+        let path = std::env::temp_dir().join(format!("egress-guard-font-test-{}.bin", std::process::id()));
+        let bytes: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let a = font_file(&path).expect("第一次打开");
+        // 文件被删掉后仍然用同一份（不会再去读文件），内容不变
+        std::fs::remove_file(&path).unwrap();
+        let b = font_file(&path).expect("第二次应来自缓存");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!((*a).as_ref(), &bytes[..]);
+    }
+
+    #[test]
+    fn missing_font_file_is_none() {
+        assert!(font_file(Path::new("/nonexistent/egress-guard/font.ttc")).is_none());
+    }
+
+    #[test]
+    fn atlas_side_follows_pixel_density() {
+        assert_eq!(atlas_side(1.0, 16384), Some(1024));
+        assert_eq!(atlas_side(0.5, 16384), Some(1024));
+        assert_eq!(atlas_side(2.0, 16384), Some(1024));
+        assert_eq!(atlas_side(2.5, 16384), Some(2048));
+        assert_eq!(atlas_side(4.0, 16384), Some(2048));
+        assert_eq!(atlas_side(8.0, 2048), Some(2048));
+        assert_eq!(atlas_side(f32::NAN, 16384), Some(1024));
+        assert_eq!(atlas_side(2.0, 512), None);
+    }
 }

@@ -229,6 +229,8 @@ impl<T> Refreshing<T> {
 }
 
 struct App {
+    /// 显卡支持的最大贴图边长（第一帧由界面框架给出），见 [`theme::atlas_side`]。
+    gpu_max_texture: Option<usize>,
     backend: Arc<dyn Backend>,
     status: Arc<Mutex<Status>>,
     show_requested: Arc<AtomicBool>,
@@ -429,6 +431,7 @@ pub fn run(opts: Options) -> Result<()> {
                 service_error: None,
                 netext: Default::default(),
                 netext_refreshed: None,
+                gpu_max_texture: None,
             }))
         }),
     )
@@ -2468,6 +2471,17 @@ fn letter_icon(ui: &mut egui::Ui, p: &Palette, name: &str) {
 }
 
 impl eframe::App for App {
+    /// 限制字形图集的大小（省内存，见 [`theme::atlas_side`]）。界面框架只在第一帧给出显卡上限，
+    /// 之后每帧按当前的屏幕倍率设置；倍率不变时值也不变，图集不会被重建。
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(gpu) = raw_input.max_texture_side {
+            self.gpu_max_texture = Some(gpu);
+        }
+        if let Some(side) = self.gpu_max_texture.and_then(|gpu| theme::atlas_side(ctx.pixels_per_point(), gpu)) {
+            raw_input.max_texture_side = Some(side);
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_service_job();
         self.poll_netext(ctx);
