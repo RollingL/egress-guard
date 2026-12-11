@@ -258,7 +258,7 @@ struct App {
     events_cache: Refreshing<Vec<crate::eventlog::ConnEvent>>,
     autostart: bool,
     hide_on_first_frame: bool,
-    /// macOS：窗口收到菜单栏时缩小画布，见 [`park`]。
+    /// macOS：窗口收到菜单栏后释放画布，见 [`park`]。
     park: park::Park,
     /// macOS：主窗口（设置不透明度用，见 `tray::set_window_alpha`）。
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -2483,14 +2483,14 @@ fn letter_icon(ui: &mut egui::Ui, p: &Palette, name: &str) {
 }
 
 impl App {
-    /// 把窗口收到托盘 / 菜单栏（macOS 上同时缩小画布，见 [`park`]）。
+    /// 把窗口收到托盘 / 菜单栏（macOS 上隐藏后再释放画布，见 [`park`]）。
     fn hide_window(&mut self, ctx: &egui::Context) {
         let (current, fullscreen) = ctx.input(|i| {
             let v = i.viewport();
             let current = v.inner_rect.map(|r| park::Placement { size: r.size(), pos: v.outer_rect.map(|o| o.min) });
             (current, v.fullscreen.unwrap_or(false))
         });
-        let steps = self.park.hide(current, fullscreen);
+        let steps = self.park.hide(current, fullscreen, std::time::Instant::now());
         self.do_park_steps(ctx, steps);
         ctx.request_repaint();
     }
@@ -2505,8 +2505,14 @@ impl App {
                         tray::set_window_alpha(v, a);
                     }
                 }
+                #[cfg(target_os = "macos")]
+                park::Step::Ghost(on) => {
+                    if let Some(v) = self.window_view {
+                        tray::set_window_ghost(v, on);
+                    }
+                }
                 #[cfg(not(target_os = "macos"))]
-                park::Step::Alpha(_) => {}
+                park::Step::Alpha(_) | park::Step::Ghost(_) => {}
             }
         }
     }
@@ -2544,10 +2550,13 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
         }
-        let (steps, more) = self.park.tick();
+        let gone = ctx.input(|i| i.viewport().occluded == Some(true));
+        let (steps, next) = self.park.tick(std::time::Instant::now(), gone);
         self.do_park_steps(ctx, steps);
-        if more {
-            ctx.request_repaint();
+        match next {
+            park::Next::Frame => ctx.request_repaint(),
+            park::Next::After(d) => ctx.request_repaint_after(d),
+            park::Next::Idle => {}
         }
         if !self.started {
             self.started = true;

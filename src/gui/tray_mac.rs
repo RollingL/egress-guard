@@ -132,6 +132,23 @@ pub fn set_window_alpha(view: usize, alpha: f64) {
     }
 }
 
+/// `true`：主窗口不接收鼠标，并放到所有窗口后面显示出来（不改变当前的前台应用和键盘焦点）；
+/// `false`：恢复接收鼠标。收起时窗口已全透明，用来让系统按小尺寸重新分配画布，见 [`super::park`]。
+/// 必须在主线程调用。
+pub fn set_window_ghost(view: usize, ghost: bool) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: 同 set_window_alpha。
+    let view: &NSView = unsafe { &*(view as *const NSView) };
+    if let Some(w) = view.window() {
+        w.setIgnoresMouseEvents(ghost);
+        if ghost {
+            w.orderBack(None);
+        }
+    }
+}
+
 /// 创建菜单栏图标。必须在主线程调用。
 pub fn spawn(t: TrayCtx, state_rx: Receiver<TrayState>) {
     if MainThreadMarker::new().is_none() {
