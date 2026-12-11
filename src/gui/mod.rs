@@ -2498,7 +2498,9 @@ impl App {
     fn do_park_steps(&self, ctx: &egui::Context, steps: Vec<park::Step>) {
         // 临时（复测用）：记下每一步
         if !steps.is_empty() && std::env::var_os("EG_EXP_PARK").is_some() {
-            eprintln!("park {:.3}s {:?}", ctx.input(|i| i.time), steps);
+            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let _ = ctx;
+            eprintln!("park {:.3}s {:?}", T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64(), steps);
         }
         for s in steps {
             match s {

@@ -95,10 +95,8 @@ click() {
   sleep 2
 }
 
-for v in new; do
-  hook "hook-$v" "$v"
-done
-for v in new old; do
-  click "click-$v" "$v"
+for i in 1 2 3; do
+  hook "hook-new-$i" new
+  click "click-new-$i" new
 done
 exit 0
