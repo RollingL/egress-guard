@@ -433,7 +433,7 @@ pub fn run(opts: Options) -> Result<()> {
                 logs_cache: Default::default(),
                 events_cache: Default::default(),
                 hide_on_first_frame: opts.start_minimized,
-                park: park::Park::new(window_view.is_some() && std::env::var("EG_EXP_PARK").as_deref() != Ok("old")),
+                park: park::Park::new(window_view.is_some()),
                 window_view,
                 started: false,
                 shown_appearance: None,
@@ -2496,12 +2496,6 @@ impl App {
     }
 
     fn do_park_steps(&self, ctx: &egui::Context, steps: Vec<park::Step>) {
-        // 临时（复测用）：记下每一步
-        if !steps.is_empty() && std::env::var_os("EG_EXP_PARK").is_some() {
-            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            let _ = ctx;
-            eprintln!("park {:.3}s {:?}", T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64(), steps);
-        }
         for s in steps {
             match s {
                 park::Step::Cmd(c) => ctx.send_viewport_cmd(c),
@@ -2524,53 +2518,6 @@ impl App {
     }
 }
 
-/// 临时（复测用，合并前删除）：EG_MEM_HIDE_AT / EG_MEM_SHOW_AT=秒,秒… 模拟点窗口的关闭按钮、点菜单栏的「显示窗口」。
-mod memprobe {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Once};
-    use std::time::{Duration, Instant};
-
-    use eframe::egui;
-
-    pub static HIDE: AtomicBool = AtomicBool::new(false);
-
-    fn times(var: &str) -> Vec<f64> {
-        std::env::var(var).ok().map(|v| v.split(',').filter_map(|t| t.trim().parse().ok()).collect()).unwrap_or_default()
-    }
-
-    pub fn start(ctx: &egui::Context, show: &Arc<AtomicBool>) {
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| {
-            let t0 = Instant::now();
-            let mut events: Vec<(f64, bool)> = times("EG_MEM_HIDE_AT")
-                .into_iter()
-                .map(|t| (t, false))
-                .chain(times("EG_MEM_SHOW_AT").into_iter().map(|t| (t, true)))
-                .collect();
-            if events.is_empty() {
-                return;
-            }
-            events.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let (ctx, show) = (ctx.clone(), show.clone());
-            std::thread::spawn(move || {
-                for (t, is_show) in events {
-                    std::thread::sleep(Duration::from_secs_f64(t).saturating_sub(t0.elapsed()));
-                    eprintln!("memprobe t={t}: {}", if is_show { "显示" } else { "收起" });
-                    if is_show {
-                        show.store(true, Ordering::SeqCst);
-                        ctx.request_repaint();
-                        #[cfg(target_os = "macos")]
-                        dispatch2::DispatchQueue::main().exec_async(super::tray::bring_to_front);
-                    } else {
-                        HIDE.store(true, Ordering::SeqCst);
-                        ctx.request_repaint();
-                    }
-                }
-            });
-        });
-    }
-}
-
 impl eframe::App for App {
     /// 限制字形图集的大小（省内存，见 [`theme::atlas_side`]）。界面框架只在第一帧给出显卡上限，
     /// 之后每帧按当前的屏幕倍率设置；倍率不变时值也不变，图集不会被重建。
@@ -2584,10 +2531,6 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        memprobe::start(ctx, &self.show_requested);
-        if memprobe::HIDE.swap(false, Ordering::SeqCst) {
-            self.hide_window(ctx);
-        }
         self.poll_service_job();
         self.poll_netext(ctx);
         self.poll_applying();
@@ -2608,13 +2551,6 @@ impl eframe::App for App {
             }
         }
         let gone = ctx.input(|i| i.viewport().occluded == Some(true));
-        {
-            // 临时（复测用）：记下「看不见」通知的变化
-            static LAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if LAST.swap(gone, Ordering::SeqCst) != gone && std::env::var_os("EG_EXP_PARK").is_some() {
-                eprintln!("park gone={gone} at {:?}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() % 1000.0));
-            }
-        }
         let (steps, next) = self.park.tick(std::time::Instant::now(), gone);
         self.do_park_steps(ctx, steps);
         match next {
