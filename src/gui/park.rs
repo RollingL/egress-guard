@@ -195,16 +195,12 @@ mod tests {
         Some(Placement { size: Vec2::new(w, h), pos: Some(Pos2::new(x, y)) })
     }
 
-    fn has(steps: &[Step], c: ViewportCommand) -> bool {
-        steps.contains(&Cmd(c))
-    }
-
-    /// 一直调用 tick 直到不需要下一帧，返回期间所有步骤。
-    fn settle(p: &mut Park) -> Vec<Step> {
-        let mut all = Vec::new();
+    /// 一次收起或显示的全过程：第一帧的步骤，加上之后每帧 tick 的步骤，直到不需要下一帧。
+    fn frames(p: &mut Park, first: Vec<Step>) -> Vec<Vec<Step>> {
+        let mut all = vec![first];
         for _ in 0..10 {
             let (steps, more) = p.tick();
-            all.extend(steps);
+            all.push(steps);
             if !more {
                 return all;
             }
@@ -212,34 +208,49 @@ mod tests {
         panic!("tick 没有结束");
     }
 
+    fn pos(frames: &[Vec<Step>], s: &Step) -> Option<usize> {
+        frames.iter().position(|f| f.contains(s))
+    }
+
+    fn cmd(c: ViewportCommand) -> Step {
+        Cmd(c)
+    }
+
     #[test]
-    fn hide_shrinks_invisibly_then_hides() {
+    fn hide_turns_transparent_before_shrinking_and_hides_last() {
         let mut p = Park::new(true);
-        let steps = p.hide(at(100.0, 50.0, 1000.0, 700.0), false);
-        assert_eq!(steps[0], Alpha(0.0), "先变成全透明，缩小过程看不见");
-        assert!(has(&steps, ViewportCommand::InnerSize(PARKED_SIZE)));
-        assert!(!has(&steps, ViewportCommand::Visible(false)), "画出小画面之前不能隐藏");
-        let rest = settle(&mut p);
-        assert_eq!(rest.last(), Some(&Cmd(ViewportCommand::Visible(false))));
-        assert_eq!(rest.iter().filter(|s| **s == paint()).count(), PAINTS as usize);
+        let first = p.hide(at(100.0, 50.0, 1000.0, 700.0), false);
+        let f = frames(&mut p, first);
+        let transparent = pos(&f, &Alpha(0.0)).unwrap();
+        let shrunk = pos(&f, &cmd(ViewportCommand::InnerSize(PARKED_SIZE))).unwrap();
+        let hidden = pos(&f, &cmd(ViewportCommand::Visible(false))).unwrap();
+        assert_eq!(transparent, 0);
+        assert!(transparent < shrunk, "透明生效之后的一帧才缩小，否则会闪一下");
+        assert_eq!(hidden, f.len() - 1, "最后才隐藏");
+        // 缩小之后、隐藏之前至少画了 PAINTS 帧小画面
+        let paints = f[shrunk + 1..hidden].iter().filter(|fr| fr.contains(&paint())).count();
+        assert!(paints >= PAINTS as usize);
         assert!(p.parked());
     }
 
     #[test]
-    fn show_restores_size_before_becoming_opaque() {
+    fn show_restores_size_while_transparent_then_becomes_opaque() {
         let mut p = Park::new(true);
-        p.hide(at(100.0, 50.0, 1000.0, 700.0), false);
-        settle(&mut p);
-        let steps = p.show(None);
-        assert_eq!(steps[0], Alpha(0.0), "全透明之后才显示");
-        assert!(has(&steps, ViewportCommand::MinInnerSize(MIN_SIZE)));
-        assert!(has(&steps, ViewportCommand::InnerSize(Vec2::new(1000.0, 700.0))));
-        assert!(has(&steps, ViewportCommand::OuterPosition(Pos2::new(100.0, 50.0))));
-        assert!(!steps.contains(&Alpha(1.0)), "画好之前保持全透明");
-        let rest = settle(&mut p);
-        // 先画 PAINTS 帧，最后一步才变回不透明
-        assert_eq!(rest.iter().take_while(|s| **s == paint()).count(), PAINTS as usize);
-        assert_eq!(&rest[PAINTS as usize..], &show_now()[..]);
+        let first = p.hide(at(100.0, 50.0, 1000.0, 700.0), false);
+        frames(&mut p, first);
+        let first = p.show(None);
+        assert_eq!(first[0], Alpha(0.0));
+        let f = frames(&mut p, first);
+        let placed = pos(&f, &cmd(ViewportCommand::InnerSize(Vec2::new(1000.0, 700.0)))).unwrap();
+        assert!(f[placed].contains(&cmd(ViewportCommand::MinInnerSize(MIN_SIZE))));
+        assert!(f[placed].contains(&cmd(ViewportCommand::OuterPosition(Pos2::new(100.0, 50.0)))));
+        let shown = pos(&f, &cmd(ViewportCommand::Visible(true))).unwrap();
+        let opaque = pos(&f, &Alpha(1.0)).unwrap();
+        assert!(placed > 0, "透明生效之后的一帧才恢复大小、显示");
+        assert!(shown < opaque && opaque == f.len() - 1, "画好之后最后才变回不透明");
+        let paints = f[shown..opaque].iter().filter(|fr| fr.contains(&paint())).count();
+        assert!(paints >= PAINTS as usize);
+        assert_eq!(f[opaque], show_now());
         assert!(!p.parked());
         // 已显示时再显示：直接显示，并确保不透明
         assert_eq!(p.show(None), show_now());
@@ -248,53 +259,57 @@ mod tests {
     #[test]
     fn disabled_or_fullscreen_only_hides() {
         let mut p = Park::new(false);
-        assert_eq!(p.hide(at(0.0, 0.0, 900.0, 620.0), false), vec![Cmd(ViewportCommand::Visible(false))]);
+        assert_eq!(p.hide(at(0.0, 0.0, 900.0, 620.0), false), vec![cmd(ViewportCommand::Visible(false))]);
         assert_eq!(p.show(None), show_now());
 
         let mut p = Park::new(true);
-        assert_eq!(p.hide(at(0.0, 0.0, 1920.0, 1080.0), true), vec![Cmd(ViewportCommand::Visible(false))]);
+        assert_eq!(p.hide(at(0.0, 0.0, 1920.0, 1080.0), true), vec![cmd(ViewportCommand::Visible(false))]);
         assert_eq!(p.show(None), show_now());
     }
 
     #[test]
     fn unknown_or_tiny_size_restores_default() {
         let mut p = Park::new(true);
-        p.hide(None, false);
-        settle(&mut p);
+        let first = p.hide(None, false);
+        frames(&mut p, first);
         let center = ViewportCommand::OuterPosition(Pos2::new(7.0, 8.0));
-        let steps = p.show(Some(center.clone()));
-        assert!(has(&steps, ViewportCommand::InnerSize(DEFAULT_SIZE)));
-        assert!(has(&steps, center), "没有记下位置时居中");
-        settle(&mut p);
+        let first = p.show(Some(center.clone()));
+        let f = frames(&mut p, first);
+        let placed = pos(&f, &cmd(ViewportCommand::InnerSize(DEFAULT_SIZE))).unwrap();
+        assert!(f[placed].contains(&cmd(center)), "没有记下位置时居中");
 
         let mut p = Park::new(true);
         p.hide(at(5.0, 6.0, 64.0, 64.0), false);
-        let steps = p.show(None);
-        assert!(has(&steps, ViewportCommand::InnerSize(DEFAULT_SIZE)));
-        assert!(has(&steps, ViewportCommand::OuterPosition(Pos2::new(5.0, 6.0))));
+        let first = p.show(None);
+        let f = frames(&mut p, first);
+        let placed = pos(&f, &cmd(ViewportCommand::InnerSize(DEFAULT_SIZE))).unwrap();
+        assert!(f[placed].contains(&cmd(ViewportCommand::OuterPosition(Pos2::new(5.0, 6.0)))));
     }
 
     #[test]
     fn interrupted_transitions_keep_original_size() {
+        let size = Vec2::new(800.0, 600.0);
         // 缩小到一半就要显示（刚关窗口又点了显示）：直接开始恢复
         let mut p = Park::new(true);
         p.hide(at(10.0, 20.0, 800.0, 600.0), false);
-        let steps = p.show(None);
-        assert!(has(&steps, ViewportCommand::InnerSize(Vec2::new(800.0, 600.0))));
+        p.tick();
+        let first = p.show(None);
+        let (second, _) = p.tick();
+        assert!(first.iter().chain(&second).any(|s| *s == cmd(ViewportCommand::InnerSize(size))));
         // 恢复到一半又被收起
-        let steps = p.hide(at(10.0, 20.0, 800.0, 600.0), false);
-        assert!(has(&steps, ViewportCommand::InnerSize(PARKED_SIZE)));
-        // 缩小中重复收起：什么也不做；收起后再收起：只隐藏
+        p.hide(at(10.0, 20.0, 64.0, 64.0), false);
+        // 缩小中重复收起：什么也不做
         assert_eq!(p.hide(None, false), Vec::new());
-        settle(&mut p);
-        assert_eq!(p.hide(None, false), vec![Cmd(ViewportCommand::Visible(false))]);
-        // 恢复中重复显示：什么也不做
-        p.show(None);
+        let (steps, _) = p.tick();
+        assert!(steps.contains(&cmd(ViewportCommand::InnerSize(PARKED_SIZE))));
+        frames(&mut p, Vec::new());
+        // 收起后再收起：只隐藏
+        assert_eq!(p.hide(None, false), vec![cmd(ViewportCommand::Visible(false))]);
+        // 恢复中重复显示：什么也不做；恢复的仍是最早记下的大小
+        let first = p.show(None);
         assert_eq!(p.show(None), Vec::new());
-        assert!(settle(&mut p).contains(&Alpha(1.0)));
-        let steps = p.hide(at(10.0, 20.0, 800.0, 600.0), false);
-        assert!(has(&steps, ViewportCommand::InnerSize(PARKED_SIZE)));
-        settle(&mut p);
-        assert!(has(&p.show(None), ViewportCommand::InnerSize(Vec2::new(800.0, 600.0))));
+        let f = frames(&mut p, first);
+        assert!(pos(&f, &cmd(ViewportCommand::InnerSize(size))).is_some());
+        assert!(f.last().unwrap().contains(&Alpha(1.0)));
     }
 }
