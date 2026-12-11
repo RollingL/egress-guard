@@ -2607,7 +2607,15 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
         }
-        let (steps, next) = self.park.tick(std::time::Instant::now());
+        let gone = ctx.input(|i| i.viewport().occluded == Some(true));
+        {
+            // 临时（复测用）：记下「看不见」通知的变化
+            static LAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if LAST.swap(gone, Ordering::SeqCst) != gone && std::env::var_os("EG_EXP_PARK").is_some() {
+                eprintln!("park gone={gone} at {:?}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() % 1000.0));
+            }
+        }
+        let (steps, next) = self.park.tick(std::time::Instant::now(), gone);
         self.do_park_steps(ctx, steps);
         match next {
             park::Next::Frame => ctx.request_repaint(),

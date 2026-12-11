@@ -6,7 +6,8 @@
 //! 隐藏状态下改大小、画图都不会释放旧画布。
 //!
 //! 关窗口时只直接隐藏，屏幕上不做别的：刚隐藏的一小会儿里系统可能还在显示这个窗口，
-//! 这时改大小、画图都会被看到（闪一下）。等 [`PARK_DELAY`] 之后窗口确实撤下了，
+//! 这时改大小、画图都会被看到（闪一下）。等系统告知窗口已经看不见、并且过了 [`PARK_DELAY`]，
+//! 确定窗口撤下了，
 //! 再在看不见的状态下把它变成全透明、缩到很小，然后放到所有窗口后面显示出来（全透明、不接收鼠标，
 //! 看不见也点不到），在 [`GHOST_TIME`] 里画几帧小画面让系统按小尺寸重新分配画布，再隐藏。
 //! 再次显示时先在隐藏状态下恢复大小和位置，再以全透明显示、画好几帧，然后变回不透明，
@@ -23,8 +24,14 @@ pub const DEFAULT_SIZE: Vec2 = Vec2::new(900.0, 620.0);
 pub const MIN_SIZE: Vec2 = Vec2::new(720.0, 480.0);
 /// 收起后的大小：足够小，画布几乎不占内存。
 const PARKED_SIZE: Vec2 = Vec2::new(64.0, 64.0);
-/// 隐藏后等多久再缩小：等系统确实把窗口从屏幕上撤下。
+/// 隐藏后至少等多久再缩小：等系统确实把窗口从屏幕上撤下。
 pub const PARK_DELAY: Duration = Duration::from_secs(1);
+/// 系统告知窗口已经看不见之后，再等这么久。
+const GONE_SETTLE: Duration = Duration::from_millis(300);
+/// 一直没收到「看不见」的通知时，最多等这么久也开始缩小。
+const PARK_MAX_DELAY: Duration = Duration::from_secs(5);
+/// 等待期间多久检查一次。
+const POLL: Duration = Duration::from_millis(200);
 /// 隐藏状态下缩小、变透明之后，等这么久再放到后面显示出来，确保这些变化已经生效。
 const SETTLE: Duration = Duration::from_millis(100);
 /// 全透明地放在后面显示多久：期间每隔 [`GHOST_PAINT_GAP`] 画一帧小画面。只画一两帧、马上隐藏的话，
@@ -67,8 +74,8 @@ pub enum Next {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
     Shown,
-    /// 已直接隐藏，窗口还是原来的大小；等到 `since` 之后 [`PARK_DELAY`] 再缩小。
-    Hidden { restore: Placement, since: Instant },
+    /// 已在 `since` 直接隐藏，窗口还是原来的大小；`gone_at`：第一次看到系统告知窗口已经看不见的时间。
+    Hidden { restore: Placement, since: Instant, gone_at: Option<Instant> },
     /// 隐藏状态下已在 `since` 变成全透明、发出缩小的命令；等 [`SETTLE`] 后放到所有窗口后面显示出来。
     Shrinking { restore: Placement, since: Instant },
     /// 全透明地显示在所有窗口后面，一边画小画面，到 `until` 时隐藏。
@@ -128,12 +135,12 @@ impl Park {
                 let restore = current
                     .filter(|p| p.size.x >= MIN_SIZE.x && p.size.y >= MIN_SIZE.y)
                     .unwrap_or(Placement { size: DEFAULT_SIZE, pos: current.and_then(|p| p.pos) });
-                self.set(State::Hidden { restore, since: now });
+                self.set(State::Hidden { restore, since: now, gone_at: None });
                 hide_now()
             }
             // 正在恢复时又被收起：按原来记下的大小重新开始
             State::Revealing { restore, .. } => {
-                self.set(State::Hidden { restore, since: now });
+                self.set(State::Hidden { restore, since: now, gone_at: None });
                 hide_now()
             }
             // 已经隐藏（全透明地显示在后面时也看不见、点不到）
@@ -162,13 +169,17 @@ impl Park {
     }
 
     /// 继续没做完的步骤：返回现在要做的步骤，以及下一次什么时候再调用。
-    pub fn tick(&mut self, now: Instant) -> (Vec<Step>, Next) {
+    /// `gone`：系统是否已告知窗口看不见了（被遮住或已隐藏）。
+    pub fn tick(&mut self, now: Instant, gone: bool) -> (Vec<Step>, Next) {
         match self.state {
             State::Shown | State::Parked { .. } => (Vec::new(), Next::Idle),
-            State::Hidden { restore, since } => {
+            State::Hidden { restore, since, gone_at } => {
+                let gone_at = gone_at.or(gone.then_some(now));
                 let waited = now.saturating_duration_since(since);
-                if waited < PARK_DELAY {
-                    return (Vec::new(), Next::After(PARK_DELAY - waited));
+                let settled = gone_at.is_some_and(|t| now.saturating_duration_since(t) >= GONE_SETTLE);
+                if !(waited >= PARK_DELAY && settled || waited >= PARK_MAX_DELAY) {
+                    self.set(State::Hidden { restore, since, gone_at });
+                    return (Vec::new(), Next::After(POLL));
                 }
                 self.set(State::Shrinking { restore, since: now });
                 (vec![Alpha(0.0), Cmd(ViewportCommand::MinInnerSize(PARKED_SIZE)), Cmd(ViewportCommand::InnerSize(PARKED_SIZE))], Next::After(SETTLE))
@@ -218,7 +229,7 @@ mod tests {
     fn frames(p: &mut Park, first: Vec<Step>, now: &mut Instant) -> Vec<Vec<Step>> {
         let mut all = vec![first];
         for _ in 0..20 {
-            let (steps, next) = p.tick(*now);
+            let (steps, next) = p.tick(*now, true);
             all.push(steps);
             match next {
                 Next::Idle => return all,
@@ -244,14 +255,38 @@ mod tests {
         let first = p.hide(at(100.0, 50.0, 1000.0, 700.0), false, t0);
         assert_eq!(first, hide_now(), "关窗口的这一帧只隐藏，屏幕上不做别的");
         assert!(p.parked());
-        // 等待期间什么也不做，只要求到时再来
-        let (steps, next) = p.tick(t0 + Duration::from_millis(300));
+        // 等待期间什么也不做，过一会儿再来看
+        let (steps, next) = p.tick(t0 + Duration::from_millis(300), true);
         assert!(steps.is_empty());
-        assert_eq!(next, Next::After(PARK_DELAY - Duration::from_millis(300)));
+        assert_eq!(next, Next::After(POLL));
         // 等待期间显示：窗口没动过，直接显示
         assert_eq!(p.show(None), show_now());
         assert!(!p.parked());
-        assert_eq!(p.tick(t0 + PARK_DELAY), (Vec::new(), Next::Idle));
+        assert_eq!(p.tick(t0 + PARK_DELAY, true), (Vec::new(), Next::Idle));
+    }
+
+    #[test]
+    fn waits_for_the_window_to_be_gone() {
+        let t0 = Instant::now();
+        let shrinks = |steps: &Vec<Step>| steps.contains(&cmd(ViewportCommand::InnerSize(PARKED_SIZE)));
+        // 系统一直没说窗口看不见：等到 PARK_MAX_DELAY 才缩小
+        let mut p = Park::new(true);
+        p.hide(at(0.0, 0.0, 900.0, 620.0), false, t0);
+        assert!(!shrinks(&p.tick(t0 + PARK_DELAY * 2, false).0));
+        assert!(shrinks(&p.tick(t0 + PARK_MAX_DELAY, false).0));
+        // 刚隐藏就说看不见了：仍至少等 PARK_DELAY
+        let mut p = Park::new(true);
+        p.hide(at(0.0, 0.0, 900.0, 620.0), false, t0);
+        assert!(!shrinks(&p.tick(t0, true).0));
+        assert!(!shrinks(&p.tick(t0 + PARK_DELAY - Duration::from_millis(1), true).0));
+        assert!(shrinks(&p.tick(t0 + PARK_DELAY, true).0));
+        // 过了 PARK_DELAY 才说看不见：从那时起再等 GONE_SETTLE
+        let mut p = Park::new(true);
+        p.hide(at(0.0, 0.0, 900.0, 620.0), false, t0);
+        let t1 = t0 + PARK_DELAY * 2;
+        assert!(!shrinks(&p.tick(t1, true).0));
+        assert!(!shrinks(&p.tick(t1 + GONE_SETTLE - Duration::from_millis(1), true).0));
+        assert!(shrinks(&p.tick(t1 + GONE_SETTLE, true).0));
     }
 
     #[test]
@@ -306,12 +341,12 @@ mod tests {
         let now = Instant::now();
         let mut p = Park::new(false);
         assert_eq!(p.hide(at(0.0, 0.0, 900.0, 620.0), false, now), hide_now());
-        assert_eq!(p.tick(now + PARK_DELAY), (Vec::new(), Next::Idle));
+        assert_eq!(p.tick(now + PARK_MAX_DELAY, true), (Vec::new(), Next::Idle));
         assert_eq!(p.show(None), show_now());
 
         let mut p = Park::new(true);
         assert_eq!(p.hide(at(0.0, 0.0, 1920.0, 1080.0), true, now), hide_now());
-        assert_eq!(p.tick(now + PARK_DELAY), (Vec::new(), Next::Idle));
+        assert_eq!(p.tick(now + PARK_MAX_DELAY, true), (Vec::new(), Next::Idle));
         assert_eq!(p.show(None), show_now());
     }
 
@@ -341,15 +376,16 @@ mod tests {
         let mut p = Park::new(true);
         p.hide(at(10.0, 20.0, 800.0, 600.0), false, now);
         // 缩小到一半（已放到后面显示）时要显示：恢复记下的大小
+        p.tick(now, true);
         now += PARK_DELAY;
-        p.tick(now);
+        p.tick(now, true);
         now += SETTLE;
-        assert!(p.tick(now).0.contains(&Ghost(true)));
+        assert!(p.tick(now, true).0.contains(&Ghost(true)));
         assert_eq!(p.hide(None, false, now), Vec::new(), "收起中重复收起：什么也不做");
         let first = p.show(None);
         assert!(first.contains(&cmd(ViewportCommand::InnerSize(size))));
         // 恢复到一半又被收起：直接隐藏，等过之后重新缩小
-        p.tick(now);
+        p.tick(now, true);
         assert_eq!(p.hide(at(10.0, 20.0, 64.0, 64.0), false, now), hide_now());
         let f = frames(&mut p, Vec::new(), &mut now);
         assert!(pos(&f, &cmd(ViewportCommand::InnerSize(PARKED_SIZE))).is_some());
