@@ -200,6 +200,26 @@ update_app v3
 load
 btm "第 4 步后"
 
+# launchd 只在 plist 变了（或登录、开机）时才请后台项目管理重新检查；改一下 plist 的修改时间来触发检查
+say ""
+say "第 5 步：再模拟一次更新，并让系统重新检查两个登录项（对照组应被判为改过，小脚本不应）"
+update_app v4
+T5=$(date '+%Y-%m-%d %H:%M:%S')
+touch "$PL" "$CTRL"
+load
+btm "第 5 步后"
+say "第 5 步的检查结果："
+log show --start "$T5" --info --style compact --predicate 'subsystem == "com.apple.backgroundtaskmanagement"' 2>&1 | grep -i -E "egressguard|egtest" | grep -i -E "modified|updated item|found existing|checking" | cut -c1-260 | tee -a "$RES"
+
+say ""
+say "第 6 步：不更新，只让系统重新检查（校准：只改修改时间算不算改过）"
+T6=$(date '+%Y-%m-%d %H:%M:%S')
+touch "$PL" "$CTRL"
+load
+btm "第 6 步后"
+say "第 6 步的检查结果："
+log show --start "$T6" --info --style compact --predicate 'subsystem == "com.apple.backgroundtaskmanagement"' 2>&1 | grep -i -E "egressguard|egtest" | grep -i -E "modified|updated item|found existing|checking" | cut -c1-260 | tee -a "$RES"
+
 say ""
 say "### 后台项目管理的日志（从 $T0 起，与本程序有关的行）"
 say '```'
