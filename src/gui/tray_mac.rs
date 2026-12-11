@@ -132,16 +132,29 @@ pub fn set_window_alpha(view: usize, alpha: f64) {
     }
 }
 
-/// 临时（复测用）：窗口隐藏时让系统释放它的绘图区。
-pub fn set_window_one_shot(view: usize) {
+/// 让画图的上下文丢掉主窗口的旧画布（窗口隐藏、缩小之后调用，见 [`super::park`]）：
+/// 隐藏的窗口改了大小也不会重新分配画布，最后显示在屏幕上的那两块会一直留着。
+/// 断开后马上重新连上同一个视图，下次显示时按当时的大小重新分配。必须在主线程调用。
+pub fn drop_gl_canvas(view: usize) {
     if MainThreadMarker::new().is_none() {
         return;
     }
-    // SAFETY: 同 set_window_alpha。
-    let view: &NSView = unsafe { &*(view as *const NSView) };
-    if let Some(w) = view.window() {
-        w.setOneShot(true);
-        eprintln!("oneShot = {}", w.isOneShot());
+    let Some(cls) = AnyClass::get(c"NSOpenGLContext") else {
+        return;
+    };
+    // SAFETY: 都是 NSOpenGLContext 的公开方法，在主线程调用；视图由主窗口持有，一直有效。
+    unsafe {
+        let ctx: *mut AnyObject = msg_send![cls, currentContext];
+        if ctx.is_null() {
+            return;
+        }
+        let current: *mut AnyObject = msg_send![ctx, view];
+        // 只处理画在主窗口上的上下文
+        if current.is_null() || current as usize != view {
+            return;
+        }
+        let _: () = msg_send![ctx, clearDrawable];
+        let _: () = msg_send![ctx, setView: current];
     }
 }
 

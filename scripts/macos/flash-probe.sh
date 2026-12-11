@@ -1,6 +1,6 @@
 #!/bin/bash
 # 临时（复测用，不合并）：录下关窗口、再打开窗口的过程，看会不会闪；并测收起后的内存。
-# EG_EXP_PARK=old 不缩小（0.9.12）；alpha 变透明和缩小在同一帧（0.9.13）；delay 先变透明、下一帧再缩小；oneshot 直接隐藏，靠窗口的 oneShot 让系统释放绘图区。
+# EG_EXP_PARK=old 直接隐藏（0.9.12）；drop 直接隐藏，之后在隐藏状态下缩小并丢掉旧画布；nodrop 只缩小不丢画布。
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -80,10 +80,10 @@ click() {
   sleep 2
 }
 
-for v in oneshot delay old; do
+for v in drop nodrop old; do
   hook "hook-$v" "$v"
 done
-for v in oneshot delay; do
+for v in drop old; do
   click "click-$v" "$v"
 done
 exit 0

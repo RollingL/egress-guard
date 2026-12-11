@@ -258,7 +258,7 @@ struct App {
     events_cache: Refreshing<Vec<crate::eventlog::ConnEvent>>,
     autostart: bool,
     hide_on_first_frame: bool,
-    /// macOS：窗口收到菜单栏时缩小画布，见 [`park`]。
+    /// macOS：窗口收到菜单栏后释放画布，见 [`park`]。
     park: park::Park,
     /// macOS：主窗口（设置不透明度用，见 `tray::set_window_alpha`）。
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -347,12 +347,6 @@ pub fn run(opts: Options) -> Result<()> {
             theme::apply_style(&cc.egui_ctx);
             #[cfg(target_os = "macos")]
             let window_view = tray::window_view(cc);
-            #[cfg(target_os = "macos")]
-            if std::env::var("EG_EXP_PARK").as_deref() == Ok("oneshot") {
-                if let Some(v) = window_view {
-                    tray::set_window_one_shot(v);
-                }
-            }
             #[cfg(not(target_os = "macos"))]
             let window_view = None;
             let ctx = cc.egui_ctx.clone();
@@ -439,8 +433,7 @@ pub fn run(opts: Options) -> Result<()> {
                 logs_cache: Default::default(),
                 events_cache: Default::default(),
                 hide_on_first_frame: opts.start_minimized,
-                park: park::Park::new(window_view.is_some() && !matches!(std::env::var("EG_EXP_PARK").as_deref(), Ok("old") | Ok("oneshot")))
-                    .with_delay(std::env::var("EG_EXP_PARK").as_deref() != Ok("alpha")),
+                park: park::Park::new(window_view.is_some() && std::env::var("EG_EXP_PARK").as_deref() != Ok("old")),
                 window_view,
                 started: false,
                 shown_appearance: None,
@@ -2490,7 +2483,7 @@ fn letter_icon(ui: &mut egui::Ui, p: &Palette, name: &str) {
 }
 
 impl App {
-    /// 把窗口收到托盘 / 菜单栏（macOS 上同时缩小画布，见 [`park`]）。
+    /// 把窗口收到托盘 / 菜单栏（macOS 上隐藏后再释放画布，见 [`park`]）。
     fn hide_window(&mut self, ctx: &egui::Context) {
         let (current, fullscreen) = ctx.input(|i| {
             let v = i.viewport();
@@ -2512,8 +2505,17 @@ impl App {
                         tray::set_window_alpha(v, a);
                     }
                 }
+                #[cfg(target_os = "macos")]
+                park::Step::DropCanvas => {
+                    if let Some(v) = self.window_view {
+                        // 临时（复测用）：nodrop 时只在隐藏状态下缩小，不丢掉旧画布
+                        if std::env::var("EG_EXP_PARK").as_deref() != Ok("nodrop") {
+                            tray::drop_gl_canvas(v);
+                        }
+                    }
+                }
                 #[cfg(not(target_os = "macos"))]
-                park::Step::Alpha(_) => {}
+                park::Step::Alpha(_) | park::Step::DropCanvas => {}
             }
         }
     }
