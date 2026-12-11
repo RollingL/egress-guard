@@ -46,7 +46,7 @@ record() {
   sleep 3
   local b
   b=$(winbounds "$pid")
-  say "### $name（$variant，$how）窗口：$b"
+  say "### ${name}（${variant}，${how}）窗口：${b}"
   screencapture -v -V 8 -x "$OUT/$name.mov" > "$OUT/raw/$name.rec.log" 2>&1 &
   local rec=$!
   if [[ "$how" == click ]]; then
