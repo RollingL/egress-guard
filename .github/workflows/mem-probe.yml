@@ -4,7 +4,7 @@ name: 内存测量（临时）
 on:
   push:
     branches: [claude/project-thread-v3qhwr]
-    paths: [".github/workflows/mem-probe.yml", "scripts/macos/mem-probe.sh", "src/**"]
+    paths: [".github/workflows/mem-probe.yml", "scripts/macos/mem-probe.sh", "src/**", "examples/**"]
   workflow_dispatch:
 
 jobs:
@@ -16,7 +16,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: 打包 .app（本机架构）
-        run: scripts/macos/bundle.sh
+        run: |
+          scripts/macos/bundle.sh
+          cargo build --release --example tray_floor
       - name: 测量
         run: bash scripts/macos/mem-probe.sh
       - uses: actions/upload-artifact@v4

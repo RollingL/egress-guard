@@ -115,20 +115,37 @@ say ""
 say "| 进程 / 场景 | vmmap 物理占用 | 峰值 | footprint | RSS |"
 say "| --- | --- | --- | --- | --- |"
 : > "$OUT/atlas.txt"
-for variant in "现状:" "字体只读一次:EG_MEM_FONT=share" "字体映射:EG_MEM_FONT=mmap" "图集2048:EG_MEM_MAXTEX=2048" "映射+图集2048:EG_MEM_FONT=mmap EG_MEM_MAXTEX=2048"; do
+# 第二轮：2 倍缩放（模拟 Retina 的字形图集）浏览全部页面、隐藏 60 秒；自启隐藏 2 分钟后的稳定值
+for variant in "现状:" "字体映射:EG_MEM_FONT=mmap" "映射+图集2048:EG_MEM_FONT=mmap EG_MEM_MAXTEX=2048" "映射+图集1024:EG_MEM_FONT=mmap EG_MEM_MAXTEX=1024"; do
   name="${variant%%:*}"
   # shellcheck disable=SC2206
   vars=(${variant#*:})
   vars+=(EG_MEM_DUMMY=1)
-  run_gui "$name 自启隐藏" 10:从未打开窗口 -- "${vars[@]}" -- --minimized
-  run_gui "$name 打开概览" 10:窗口打开 -- "${vars[@]}" -- --page overview
-  run_gui "$name 浏览全部页面" 20:窗口打开 45:隐藏15秒 90:隐藏60秒 -- "${vars[@]}" EG_MEM_CYCLE=1 EG_MEM_HIDE_AT=30 -- --page overview
+  run_gui "$name 2倍缩放 浏览全部页面" 20:窗口打开 90:隐藏60秒 -- "${vars[@]}" EG_MEM_ZOOM=2 EG_MEM_CYCLE=1 EG_MEM_HIDE_AT=30 -- --page overview
 done
-# Retina 估算：CI 屏幕不是 2 倍时用 2 倍缩放模拟字形图集（窗口缓冲不变）
-run_gui "现状 2倍缩放 浏览全部页面" 20:窗口打开 -- EG_MEM_ZOOM=2 EG_MEM_CYCLE=1 -- --page overview
-run_gui "映射+图集2048 2倍缩放 浏览全部页面" 20:窗口打开 -- EG_MEM_ZOOM=2 EG_MEM_CYCLE=1 EG_MEM_FONT=mmap EG_MEM_MAXTEX=2048 -- --page overview
-# 泄露测试（界面里跑一次 DNS + WebRTC）
-run_gui "现状 泄露测试" 45:测完 -- EG_MEM_DUMMY=1 -- --page leaktest --leak-test
+for variant in "现状:" "映射+图集2048:EG_MEM_FONT=mmap EG_MEM_MAXTEX=2048"; do
+  name="${variant%%:*}"
+  # shellcheck disable=SC2206
+  vars=(${variant#*:})
+  vars+=(EG_MEM_DUMMY=1)
+  run_gui "$name 自启隐藏" 10:从未打开窗口 120:两分钟后 -- "${vars[@]}" -- --minimized
+done
+
+# 只有菜单栏图标的最小进程（没有窗口、没有 OpenGL）：估算「关窗后只留菜单栏小程序」的下限
+FLOOR="$PWD/target/release/examples/tray_floor"
+if [[ -x "$FLOOR" ]]; then
+  for v in "只有菜单栏图标:" "菜单栏+HTTPS:TRAY_FLOOR_HTTP=1" "菜单栏+HTTPS+连接后台服务:TRAY_FLOOR_HTTP=1 TRAY_FLOOR_IPC=1"; do
+    # shellcheck disable=SC2206
+    fv=(${v#*:})
+    fv+=(EG_MEM_DUMMY=1)
+    env "${fv[@]}" "$FLOOR" > "$OUT/raw/floor.log" 2>&1 &
+    fp=$!
+    sleep 10
+    measure "最小菜单栏进程 ${v%%:*}" "$fp"
+    kill "$fp" 2>/dev/null
+    wait "$fp" 2>/dev/null
+  done
+fi
 
 say ""
 say "## 字形图集（最后一次记录）"
@@ -148,10 +165,10 @@ echo "================ 结果 ================"
 cat "$RES"
 echo
 echo "================ vmmap 摘要（现状，浏览全部页面后隐藏 60 秒） ================"
-cat "$OUT/raw/"*现状_浏览全部页面*90s*.vmmap.txt 2>/dev/null | sed -n '/REGION TYPE/,$p' | head -80
+cat "$OUT/raw/"*现状_2倍缩放_浏览全部页面*90s*.vmmap.txt 2>/dev/null | sed -n '/REGION TYPE/,$p' | head -80
 echo
 echo "================ footprint（现状，浏览全部页面后窗口打开） ================"
-cat "$OUT/raw/"*现状_浏览全部页面*20s*.footprint.txt 2>/dev/null | head -60
+cat "$OUT/raw/"*最小菜单栏进程*连接后台服务*.footprint.txt 2>/dev/null | head -60
 echo
 echo "================ footprint（后台服务） ================"
 cat "$OUT/raw/"后台服务_放行后空闲*.footprint.txt 2>/dev/null | head -40
