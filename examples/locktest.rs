@@ -3,7 +3,7 @@
 //! 会短暂切断本机物理网卡上除名单以外的连接（每个阶段几秒到十几秒），结束时全部解除。
 //!
 //! ```text
-//! locktest [--allow-app <exe>]... [--up <cmd> --down <cmd> --tunnel-ip <ip> --tunnel-name <网卡名>] [--dhcp]
+//! locktest [--allow-app <exe>]... [--up <cmd> --down <cmd> --tunnel-ip <ip> --tunnel-name <网卡名>] [--dhcp | --v6]
 //! ```
 //!
 //! - `--allow-app`：验证期间一直放行的程序（例如 CI 的运行器，免得它和服务器断开）。
@@ -11,6 +11,8 @@
 //!   `--tunnel-name` 是隧道网卡的名称。给了这些参数才验证「VPN 网卡不受影响、新建后自动放行」。
 //! - `--dhcp`：只验证锁开着时物理网卡放掉地址后能重新从 DHCP 拿到地址（`ipconfig /release` 再 `/renew`，
 //!   期间这台机器会断网几秒），不做其他验证。
+//! - `--v6`：只验证 IPv6：给物理网卡临时加一个 IPv6 地址和默认路由（对端不存在），看名单外的 IPv6 连接被锁拒绝、
+//!   名单里的不被拒绝，结束时删掉。
 
 #[cfg(not(windows))]
 fn main() {
@@ -25,7 +27,7 @@ fn main() {
 #[cfg(windows)]
 mod win {
     use std::io::{Read, Write};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::{Arc, Mutex};
@@ -166,10 +168,11 @@ mod win {
         tunnel_ip: Option<IpAddr>,
         tunnel_name: Option<String>,
         dhcp: bool,
+        v6: bool,
     }
 
     fn args() -> Args {
-        let mut a = Args { allow_apps: Vec::new(), up: None, down: None, tunnel_ip: None, tunnel_name: None, dhcp: false };
+        let mut a = Args { allow_apps: Vec::new(), up: None, down: None, tunnel_ip: None, tunnel_name: None, dhcp: false, v6: false };
         let mut it = std::env::args().skip(1);
         while let Some(k) = it.next() {
             let mut v = || it.next().unwrap_or_else(|| panic!("{k} 缺少参数"));
@@ -180,6 +183,7 @@ mod win {
                 "--tunnel-ip" => a.tunnel_ip = Some(v().parse().expect("隧道地址")),
                 "--tunnel-name" => a.tunnel_name = Some(v()),
                 "--dhcp" => a.dhcp = true,
+                "--v6" => a.v6 = true,
                 other => panic!("未知参数 {other}"),
             }
         }
@@ -283,6 +287,112 @@ mod win {
         i32::from(r.failed != 0)
     }
 
+    fn netsh(args: &str) -> bool {
+        let out = Command::new("netsh").args(args.split(' ')).output();
+        let (ok, text) = match &out {
+            Ok(o) => (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().replace("\r\n", " ")),
+            Err(e) => (false, e.to_string()),
+        };
+        println!("  netsh {args}：{}{}", if ok { "成功" } else { "失败" }, if text.is_empty() { String::new() } else { format!("（{text}）") });
+        ok
+    }
+
+    /// 网卡的接口序号（IPv6 链路本地地址要带上它才知道走哪块网卡）。
+    fn if_index(name: &str) -> Option<u32> {
+        let cmd = format!("(Get-NetAdapter -Name '{name}').ifIndex");
+        let out = Command::new("powershell").args(["-NoProfile", "-Command", &cmd]).output().ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    }
+
+    /// IPv6：名单外的地址在物理网卡上被锁拒绝，名单里的不被拒绝。
+    ///
+    /// 云端机器没有 IPv6 网络，所以给物理网卡临时加一个全球单播地址和默认路由（下一跳不存在）：
+    /// 这样去外网 IPv6 地址的连接会真的交给这块网卡，轮得到防火墙裁决。不开锁时结果是超时或不可达，
+    /// 被锁拒绝时是立即返回 10013，两者分得清。
+    fn run_v6(args: &Args) -> i32 {
+        let mut r = Report { failed: 0 };
+        let Some(nic) = nics::list().unwrap_or_default().into_iter().find(|n| n.hardware && n.up) else {
+            println!("没有连着的硬件网卡，跳过");
+            return 0;
+        };
+        let Some(idx) = if_index(&nic.name) else {
+            println!("查不到网卡 {} 的接口序号，跳过", nic.name);
+            return 0;
+        };
+        println!("物理网卡 {}（接口序号 {idx}）", nic.name);
+        let added_addr = netsh(&format!("interface ipv6 add address interface={idx} address=2001:db8:99::2/64 store=active"));
+        let added_route = netsh(&format!("interface ipv6 add route prefix=::/0 interface={idx} nexthop=fe80::99 store=active"));
+        std::thread::sleep(Duration::from_secs(4));
+        println!("  这块网卡上的地址：{:?}", ifaces::adapters().into_iter().filter(|a| a.name == nic.name).flat_map(|a| a.addrs).collect::<Vec<_>>());
+
+        let short = Duration::from_secs(3);
+        let a6: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let b6: SocketAddr = "[2001:4860:4860::8888]:443".parse().unwrap();
+        let ll = SocketAddr::V6(SocketAddrV6::new("fe80::99".parse::<Ipv6Addr>().unwrap(), 80, 0, idx));
+        let v6_loopback = || {
+            let l = TcpListener::bind("[::1]:0").unwrap();
+            tcp(l.local_addr().unwrap(), Duration::from_secs(2)).0
+        };
+
+        println!("\n== IPv6：开锁之前 ==");
+        let base_a = tcp(a6, short);
+        let base_b = tcp(b6, short);
+        let base_l = tcp(ll, short);
+        println!("  连 A6（{a6}）：{}", show(&base_a));
+        println!("  连 B6（{b6}）：{}", show(&base_b));
+        println!("  连同一网段的链路本地地址（{ll}）：{}", show(&base_l));
+        // 没有路由时系统直接报「网络不可达」，轮不到防火墙：这种情况下全球地址验证不了
+        let routed = |o: &Outcome| !matches!(o, Outcome::Other(e) if e.contains("10051"));
+        let global_ok = routed(&base_a.0) && routed(&base_b.0);
+        r.check(base_a.0 != Outcome::Denied && base_b.0 != Outcome::Denied && base_l.0 != Outcome::Denied, "开锁之前没有连接被防火墙拒绝", "见上");
+        if !global_ok {
+            println!("  没能配上 IPv6 默认路由，下面只验证链路本地地址");
+        }
+
+        println!("\n== IPv6：开锁（名单：A6；局域网关） ==");
+        let mut fw = wfp::open().expect("打开 WFP（需要管理员）");
+        let mut policy = LeakLockPolicy { allow_remote: vec![ipnet::IpNet::from(a6.ip())], allow_apps: args.allow_apps.clone(), ..Default::default() };
+        let set = fw.set_rules(Rules { leak_lock: Some(policy.clone()), ..Default::default() });
+        r.check(set.is_ok(), "装上锁", format!("{set:?}；{:?}", fw.leak_lock()));
+        if global_ok {
+            let x = tcp(b6, short);
+            r.check(x.0 == Outcome::Denied, "连 B6（名单外的 IPv6 地址）被锁拒绝", show(&x));
+            let x = tcp(a6, short);
+            r.check(x.0 != Outcome::Denied, "连 A6（名单里的 IPv6 地址）没有被锁拒绝（对端不通，所以是超时或不可达）", show(&x));
+        }
+        let x = tcp(ll, short);
+        r.check(x.0 == Outcome::Denied, "连同一网段的链路本地 IPv6 地址被锁拒绝（局域网没开）", show(&x));
+        let x = v6_loopback();
+        r.check(x == Outcome::Connected, "IPv6 本机回环不受影响（::1）", format!("{x:?}"));
+        let x = tcp(resolve_ip("1.1.1.1:80"), CONNECT_TIMEOUT);
+        r.check(x.0 == Outcome::Denied, "同时 IPv4 名单外的地址也被拒绝", show(&x));
+
+        println!("\n== IPv6：开锁（名单：A6；局域网开） ==");
+        policy.allow_lan = true;
+        let set = fw.set_rules(Rules { leak_lock: Some(policy.clone()), ..Default::default() });
+        r.check(set.is_ok(), "更新锁：打开局域网", format!("{set:?}"));
+        let x = tcp(ll, short);
+        r.check(x.0 != Outcome::Denied, "链路本地 IPv6 地址不再被拒绝", show(&x));
+        if global_ok {
+            let x = tcp(b6, short);
+            r.check(x.0 == Outcome::Denied, "B6（外网 IPv6 地址）仍然被拒绝", show(&x));
+        }
+
+        println!("\n== IPv6：关锁 ==");
+        drop(fw);
+        let x = tcp(if global_ok { b6 } else { ll }, short);
+        r.check(x.0 != Outcome::Denied, "关锁之后不再被拒绝", show(&x));
+
+        if added_route {
+            netsh(&format!("interface ipv6 delete route prefix=::/0 interface={idx} nexthop=fe80::99 store=active"));
+        }
+        if added_addr {
+            netsh(&format!("interface ipv6 delete address interface={idx} address=2001:db8:99::2 store=active"));
+        }
+        println!("\n结果：{}", if r.failed == 0 { "全部通过".to_owned() } else { format!("{} 项失败", r.failed) });
+        i32::from(r.failed != 0)
+    }
+
     fn resolve_ip(s: &str) -> SocketAddr {
         s.parse().expect("地址")
     }
@@ -291,6 +401,9 @@ mod win {
         let args = args();
         if args.dhcp {
             return run_dhcp(&args);
+        }
+        if args.v6 {
+            return run_v6(&args);
         }
         let mut r = Report { failed: 0 };
         // A 在名单里，B 不在
