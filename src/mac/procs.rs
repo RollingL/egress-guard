@@ -91,6 +91,67 @@ pub fn list_processes() -> Vec<ProcInfo> {
     out
 }
 
+/// 开着 utun 控制套接字的进程：（虚拟网卡名，进程 ID）。VPN / 代理的内核建了 TUN 虚拟网卡以后会一直开着它，
+/// 所以由此能知道某块 utun 是哪个程序的。要 root 才看得到别的账户的进程；查不到时返回空列表。
+pub fn utun_owners() -> Vec<(String, u32)> {
+    // 逐个进程列出打开的文件，再逐个套接字取信息（struct socket_fdinfo，libc 里没有这个结构）。
+    // 只用其中的内核控制名称 kcsi_name 和紧挨在它前面的 kcsi_unit（utunN 的 unit 是 N+1），
+    // 所以不照抄整个结构，直接在返回的数据里找名称，不依赖各项的偏移。
+    const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+    const NAME: &[u8] = b"com.apple.net.utun_control\0";
+    const FD: usize = std::mem::size_of::<libc::proc_fdinfo>();
+    let mut out: Vec<(String, u32)> = Vec::new();
+    let mut info = vec![0u8; 4096];
+    for pid in all_pids() {
+        // SAFETY: 缓冲区的长度如实传入；返回值是写入的字节数。
+        let size = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if size <= 0 {
+            continue;
+        }
+        // 多留一些：两次调用之间进程可能又打开了文件
+        let empty = libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 };
+        let mut fds = vec![empty; size as usize / FD + 32];
+        let size = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast::<c_void>(), (fds.len() * FD) as libc::c_int)
+        };
+        if size <= 0 {
+            continue;
+        }
+        fds.truncate(size as usize / FD);
+        for f in fds.iter().filter(|f| f.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32) {
+            let fd = f.proc_fd;
+            let n = unsafe {
+                libc::proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, info.as_mut_ptr().cast::<c_void>(), info.len() as libc::c_int)
+            };
+            if n <= 0 {
+                continue;
+            }
+            let data = &info[..(n as usize).min(info.len())];
+            let Some(at) = data.windows(NAME.len()).position(|w| w == NAME).filter(|&at| at >= 4) else {
+                continue;
+            };
+            let unit = u32::from_ne_bytes([data[at - 4], data[at - 3], data[at - 2], data[at - 1]]);
+            if unit > 0 {
+                let name = format!("utun{}", unit - 1);
+                if !out.iter().any(|(n, p)| *n == name && *p == pid as u32) {
+                    out.push((name, pid as u32));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 运行这个进程的账户（有效 uid）。
+pub fn process_uid(pid: u32) -> Option<u32> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size)
+    };
+    (n == size).then_some(info.pbi_uid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +164,15 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         assert_eq!(normalize_path(&e.path), normalize_path(&exe.to_string_lossy()));
         assert!(e.ppid > 0 && e.created > 0);
+    }
+
+    #[test]
+    fn uid_and_utun_owner_scan() {
+        assert_eq!(process_uid(std::process::id()), Some(unsafe { libc::geteuid() }));
+        // 不是 root 时看不到别的进程，结果可能是空的；只要求能跑完，名字都是 utun 加数字
+        for (name, pid) in utun_owners() {
+            assert!(name.strip_prefix("utun").is_some_and(|n| n.parse::<u32>().is_ok()), "{name}");
+            assert!(pid > 0);
+        }
     }
 }

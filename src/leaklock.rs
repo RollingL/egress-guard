@@ -8,7 +8,8 @@
 //!
 //! - 始终放行：DHCP / DHCPv6、IPv6 邻居发现与路由通告（否则网卡拿不到地址）；
 //! - 按设置放行：名单里的远端地址（VPN、代理服务器，解析它们域名用的 DNS 服务器），可选加上局域网；
-//!   能按程序区分的后端（Windows）还可以放行指定的程序（VPN / 代理客户端）；
+//!   还可以放行代理程序本身，让它按分流规则直连的流量出得去：能按程序区分的后端（Windows）按程序放行
+//!   （`allow_apps`）；macOS 的 pf 分不清程序，只分得清程序以哪个账户运行，按账户放行（`allow_users`）；
 //! - 其余一律不放行，包括全局断网的例外（DNS、例外地址、例外程序）和本工具自己的出口 IP 检测：
 //!   VPN 没连上时检测不到出口（按「检测失败时」的设置处理），而不是用真实 IP 去问检测服务。
 //!
@@ -27,7 +28,7 @@ use crate::blockall::lan_nets;
 /// 这个平台的拦截后端有没有实现防泄露锁。没有实现时界面不显示这一页，配置里开了也不生效。
 /// 每个平台各占一行，各自实现后把自己那一行改成 true。
 #[cfg(target_os = "macos")]
-pub const SUPPORTED: bool = false;
+pub const SUPPORTED: bool = true;
 
 /// 同上（Windows）。
 #[cfg(windows)]
@@ -49,6 +50,20 @@ pub struct LeakLockPolicy {
     pub allow_apps: Vec<PathBuf>,
     /// 用户在「要守护的 VPN 网卡」里列出的网卡名（`[vpn] interfaces`）：后端判断哪些网卡不锁时可以参考。
     pub vpn_interfaces: Vec<String>,
+    /// 物理网卡上放行的账户（账户名或 uid）：以这些账户运行的程序发起的 TCP / UDP 连接不受锁限制。
+    /// 给 macOS 用：pf 分不清程序，但分得清套接字属于哪个账户。TUN 模式的代理内核（sing-box、mihomo 等）
+    /// 以 root 运行，放行 root 后它连代理服务器、按分流规则直连的流量才出得去；代价是其他以 root 运行的
+    /// 系统程序也一起放行。Windows 按程序放行（`allow_apps`），忽略这一项。
+    pub allow_users: Vec<String>,
+}
+
+/// 账户名或 uid 的写法是否合法：字母、数字、`_`、`.`、`-`，不以 `-` 开头，最长 64 个字符。
+/// 这些内容会写进 pf 规则，所以只收这几种字符。
+pub fn valid_user(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
 impl LeakLockPolicy {
@@ -78,6 +93,9 @@ impl LeakLockPolicy {
         if !self.allow_apps.is_empty() {
             s.push_str(&format!("，放行程序 {} 个", self.allow_apps.len()));
         }
+        if !self.allow_users.is_empty() {
+            s.push_str(&format!("，放行账户 {}", self.allow_users.join("、")));
+        }
         s
     }
 }
@@ -92,6 +110,29 @@ pub struct LeakLockStatus {
     pub exempt: Vec<String>,
     /// 锁没有生效的原因（规则没装上，后台会重试）；生效时为 None。
     pub error: Option<String>,
+    /// 建了现在连着的 VPN / TUN 虚拟网卡的程序（macOS 后端报告，查不到时为空）：
+    /// 界面用它提示代理内核以哪个账户运行、能不能按账户放行。
+    pub tun_owners: Vec<TunOwner>,
+}
+
+/// 建了 VPN / TUN 虚拟网卡的程序。
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TunOwner {
+    /// 虚拟网卡名，如 utun4。
+    pub iface: String,
+    /// 程序的完整路径（取不到时为空）。
+    pub program: String,
+    /// 运行它的账户名（查不到名字时是 uid 的数字）。
+    pub user: String,
+    pub uid: u32,
+}
+
+impl TunOwner {
+    /// 放行账户的名单里有没有运行它的账户（按账户名或 uid）。
+    pub fn allowed_by(&self, users: &[String]) -> bool {
+        users.iter().any(|u| *u == self.user || u.parse::<u32>() == Ok(self.uid))
+    }
 }
 
 impl LeakLockStatus {
@@ -132,12 +173,31 @@ mod tests {
 
     #[test]
     fn status_reports_whether_the_lock_is_in_effect() {
-        let ok = LeakLockStatus { locked: vec!["en0".into(), "en1".into()], exempt: vec!["utun4".into()], error: None };
+        let ok = LeakLockStatus { locked: vec!["en0".into(), "en1".into()], exempt: vec!["utun4".into()], ..Default::default() };
         assert!(ok.active());
         let bad = LeakLockStatus { error: Some("pfctl 失败".into()), ..Default::default() };
         assert!(!bad.active());
         // 旧版本的服务发来的状态里没有这些项时按默认值读
         let s: LeakLockStatus = serde_json::from_str("{}").unwrap();
         assert_eq!(s, LeakLockStatus::default());
+    }
+
+    #[test]
+    fn user_names_are_restricted_to_safe_characters() {
+        for ok in ["root", "0", "501", "_mdnsresponder", "proxy-user", "a.b"] {
+            assert!(valid_user(ok), "{ok}");
+        }
+        for bad in ["", " root", "root }", "a b", "-x", "root\n", "用户", "{0}", &"a".repeat(65)] {
+            assert!(!valid_user(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn tun_owner_matches_by_name_or_uid() {
+        let o = TunOwner { iface: "utun4".into(), program: "/x/sing-box".into(), user: "root".into(), uid: 0 };
+        assert!(o.allowed_by(&["root".into()]));
+        assert!(o.allowed_by(&["501".into(), "0".into()]));
+        assert!(!o.allowed_by(&["501".into(), "nobody".into()]));
+        assert!(!o.allowed_by(&[]));
     }
 }

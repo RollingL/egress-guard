@@ -14,6 +14,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::controller::{Firewall, Rules};
+use crate::leaklock::LeakLockStatus;
 
 /// 推送给网络扩展的规则。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -369,6 +370,15 @@ impl Firewall for FeedFirewall {
 
     fn extension(&self) -> Option<String> {
         self.hub.connected()
+    }
+
+    /// 防泄露锁由 pf 负责，与网络扩展无关。
+    fn network_changed(&mut self) -> Result<()> {
+        self.inner.network_changed()
+    }
+
+    fn leak_lock(&self) -> Option<LeakLockStatus> {
+        self.inner.leak_lock()
     }
 }
 
