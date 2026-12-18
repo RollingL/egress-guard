@@ -66,6 +66,10 @@ pub struct LeakLockConfig {
     pub allow_remote: Vec<String>,
     /// 物理网卡上放行的程序（exe 完整路径），如 VPN / 代理客户端。只有 Windows 生效（macOS 的 pf 分不清程序）。
     pub allow_apps: Vec<PathBuf>,
+    /// 物理网卡上放行的账户（账户名或 uid），如运行代理内核的 root。只有 macOS 生效（Windows 按程序放行）。
+    /// 没填时不写出来：这一项是后加的，不认识它的后台服务（0.9.15）收到会拒收整份配置。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow_users: Vec<String>,
 }
 
 impl LeakLockConfig {
@@ -631,6 +635,16 @@ impl Config {
             }
         }
         leak_lock.allow_remote = allow;
+        let mut users: Vec<String> = Vec::new();
+        for u in leak_lock.allow_users.iter().map(|u| u.trim()).filter(|u| !u.is_empty()) {
+            if !crate::leaklock::valid_user(u) {
+                bail!("防泄露锁的放行账户有误（应为账户名或 uid）: {u:?}");
+            }
+            if !users.iter().any(|x| x == u) {
+                users.push(u.to_owned());
+            }
+        }
+        leak_lock.allow_users = users;
         Ok(Self {
             whitelist,
             apps: raw.apps,
@@ -673,6 +687,7 @@ impl Config {
             allow_remote: l.allow_remote.iter().filter_map(|s| parse_net(s).ok()).collect(),
             allow_apps: l.allow_apps.clone(),
             vpn_interfaces: self.vpn.interfaces.clone(),
+            allow_users: l.allow_users.clone(),
         })
     }
 
@@ -1101,6 +1116,17 @@ apps = ['C:\Program Files\App\app.exe']
         assert!(Config::parse(&format!("{SAMPLE}\n[leak_lock]\nallow_remote=[\"vpn.example.com\"]")).is_err());
         assert!(Config::parse(&format!("{SAMPLE}\n[leak_lock]\nallow_apps=['vpn.exe']")).is_err());
         assert!(Config::parse(&format!("{SAMPLE}\n[leak_lock]\nallow_dns=true")).is_err());
+
+        // 放行账户（macOS）：账户名或 uid，去掉空白和重复的；会写进 pf 规则，带别的字符的不接受
+        assert!(p.allow_users.is_empty());
+        assert!(!text.contains("allow_users"), "没填时不写出来：{text}");
+        let cfg = Config::parse(&format!("{SAMPLE}\n[leak_lock]\nenabled=true\nallow_users=[\"root\", \" root \", \"\", \"501\"]")).unwrap();
+        assert_eq!(cfg.leak_lock.allow_users, vec!["root", "501"]);
+        assert_eq!(cfg.leak_lock_policy().unwrap().allow_users, vec!["root", "501"]);
+        let raw = cfg.to_raw();
+        assert_eq!(Config::parse(&toml::to_string_pretty(&raw).unwrap()).unwrap().to_raw(), raw);
+        assert!(Config::parse(&format!("{SAMPLE}\n[leak_lock]\nallow_users=[\"root }} pass all\"]")).is_err());
+        assert!(Config::parse(&format!("{SAMPLE}\n[leak_lock]\nallow_users=[\"a b\"]")).is_err());
     }
 
     #[test]

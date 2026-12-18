@@ -2,7 +2,8 @@
 # 在 GitHub 的 macOS 虚拟机上做端到端测试（需要免密 sudo）：
 # 界面与系统剪贴板互通（复制、⌘V 粘贴）→
 # 安装后台服务 → 按应用断网的规则推送（用测试客户端代替网络扩展）→ 全局断网生效（检测仍可用、例外地址可达）
-# → 出口进入白名单后放行 → 退出 → 卸载。中间启动界面截图，保存到 target/macos/shots/。
+# → 出口进入白名单后放行 → 防泄露锁（物理网卡只放行名单里的地址，虚拟网卡不受影响）→ 退出 → 卸载。
+# 中间启动界面截图，保存到 target/macos/shots/。
 #
 # 网络扩展本身（NEFilterDataProvider）需要 Developer ID 签名才能被系统加载，CI 里测不到；
 # 这里测的是它与后台服务之间的协议，用的是扩展里同一份 Swift 代码（macos/Shared）。
@@ -235,6 +236,92 @@ LOG="/Library/Application Support/EgressGuard/connection-log.jsonl"
 sudo tail -5 "$LOG"
 sudo grep -q '"kind":"block"' "$LOG" && echo "OK：有阻断记录" || fail "连接记录里没有阻断"
 sudo grep -q '"kind":"restore"' "$LOG" && echo "OK：有恢复记录" || fail "连接记录里没有恢复"
+
+step "防泄露锁：物理网卡上只放行名单里的地址，VPN 虚拟网卡不受影响"
+# 锁住期间 runner 自己也连不上 GitHub：检查结果先存进变量，解锁后再统一打印和判断，锁住的时间尽量短
+NIC=$(route -n get default | awk '/interface:/{print $2}')
+PROBE="$PWD/scripts/macos/utun-probe.py"
+# 连接测试：输出「curl 退出码 耗时秒」
+timed() { local s e; s=$(date +%s); curl -sS -m 8 -o /dev/null "$1" 2>/dev/null; e=$?; echo "$e $(( $(date +%s) - s ))"; }
+lock_field() { status_json | python3 -c "import json,sys; l=json.load(sys.stdin)['status'].get('leak_lock') or {}; print(' '.join(l.get('$1') or []) if '$1' != 'error' else (l.get('error') or ''))"; }
+echo "默认路由走 $NIC；开锁前虚拟网卡：$(sudo "$PROBE")"
+cat > /tmp/eg.toml <<TOML
+whitelist = ["$IP"]
+[detect]
+interval_secs = 10
+[ui]
+appearance = "light"
+[leak_lock]
+enabled = true
+allow_remote = ["1.1.1.1"]
+TOML
+"$CLI" apply /tmp/eg.toml || fail "apply 失败"
+wait_for "(s.get('leak_lock') or {}).get('locked') and not s['leak_lock'].get('error')" 20 || fail "防泄露锁没有生效"
+L_IN=$(timed https://1.1.1.1)
+L_OUT=$(timed https://1.0.0.1)
+L_TUN=$(sudo "$PROBE")
+L_RULES=$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)
+L_LOCKED=$(lock_field locked)
+L_EXEMPT=$(lock_field exempt)
+# 出口 IP 检测在物理网卡上同样不放行：这台机器没有 VPN，检测应该失败
+"$CLI" check-now
+wait_for "s.get('detect_error')" 30; L_DETECT=$?
+shot 18-leaklock-light leaklock 5
+# 同时开全局断网：物理网卡仍然只归锁管（全局断网的例外地址 1.0.0.1、DNS 在物理网卡上不生效），
+# 虚拟网卡上的流量由全局断网决定（断网时被拦）
+cat > /tmp/eg.toml <<TOML
+whitelist = []
+[detect]
+interval_secs = 10
+[ui]
+appearance = "light"
+[block_all]
+enabled = true
+allow_lan = true
+allow_dns = true
+allow_remote = ["1.0.0.1"]
+[leak_lock]
+enabled = true
+allow_remote = ["1.1.1.1"]
+TOML
+"$CLI" apply /tmp/eg.toml || fail "apply 失败"
+wait_for "s.get('blocked') and s.get('block_all')" 30; B_STATE=$?
+B_IN=$(timed https://1.1.1.1)
+B_OUT=$(timed https://1.0.0.1)
+B_DNS=$(dig +short +time=2 +tries=1 example.com @8.8.8.8 2>/dev/null | grep -E '^[0-9.]+$' | head -1)
+B_TUN=$(sudo "$PROBE")
+B_RULES=$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)
+# 关掉锁和全局断网：规则全部撤掉（只剩默认的「始终阻断 IPv6」不涉及，这里没开全局断网）
+cat > /tmp/eg.toml <<TOML
+whitelist = ["$IP"]
+[detect]
+interval_secs = 10
+[ui]
+appearance = "light"
+TOML
+"$CLI" apply /tmp/eg.toml || fail "apply 失败"
+wait_for "not s.get('leak_lock') and not s.get('blocked')" 40 || fail "关掉防泄露锁后没有恢复"
+can_reach https://example.com && echo "OK：关掉锁后网络恢复" || fail "关掉锁后仍不能联网"
+[[ -z "$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)" ]] && echo "OK：关掉锁后锚点里没有规则" || fail "关掉锁后锚点里仍有规则"
+echo "$L_RULES"
+echo "被锁的网卡：${L_LOCKED}；不受影响的网卡：${L_EXEMPT}"
+echo "只开锁：名单内 1.1.1.1（退出码 耗时）$L_IN；名单外 1.0.0.1 $L_OUT；虚拟网卡 $L_TUN"
+[[ " $L_LOCKED " == *" $NIC "* ]] && echo "OK：默认路由所在的网卡 $NIC 被锁住" || fail "状态里被锁的网卡没有 $NIC"
+[[ "$L_IN" == 0\ * ]] && echo "OK：名单内的地址可以连" || fail "开锁后名单内的地址 1.1.1.1 连不上"
+[[ "$L_OUT" != 0\ * ]] && echo "OK：名单外的地址连不上" || fail "开锁后名单外的地址 1.0.0.1 仍能连上"
+# block return：程序立刻得到「连不上」，而不是一直等到超时（curl 的超时是 8 秒）
+[[ "${L_OUT#* }" -le 3 ]] && echo "OK：被拦的连接立即失败" || fail "被拦的连接等了 ${L_OUT#* } 秒才失败"
+[[ "$L_TUN" == passed* ]] && echo "OK：VPN 虚拟网卡上的流量不受锁影响" || fail "开锁后虚拟网卡上的流量被拦了：$L_TUN"
+echo "$L_RULES" | grep -q ' on en15 ' && echo "OK：还没插上的网卡（en15）也预先锁住" || fail "规则里没有预先锁住 en15"
+echo "$L_RULES" | grep -v ' on en[0-9]' | grep -q . && fail "只开锁时锚点里有不限定在物理网卡上的规则" || echo "OK：锁的规则全部限定在物理网卡上"
+[[ "$L_DETECT" == 0 ]] && echo "OK：开锁后出口 IP 检测不从物理网卡出去（检测失败）" || fail "开锁后出口 IP 检测仍然成功"
+echo "锁 + 全局断网：名单内 1.1.1.1 $B_IN；全局断网的例外 1.0.0.1 $B_OUT；DNS ${B_DNS:-不通}；虚拟网卡 $B_TUN"
+[[ "$B_STATE" == 0 ]] || fail "锁 + 全局断网：没有进入阻断"
+[[ "$B_IN" == 0\ * ]] && echo "OK：断网时锁名单里的地址仍可以连（VPN 能重连）" || fail "锁 + 全局断网：锁名单里的地址连不上"
+[[ "$B_OUT" != 0\ * ]] && echo "OK：全局断网的例外地址在物理网卡上不生效" || fail "锁 + 全局断网：全局断网的例外地址在物理网卡上仍能连"
+[[ -z "$B_DNS" ]] && echo "OK：全局断网放行的 DNS 在物理网卡上不生效" || fail "锁 + 全局断网：DNS 查询仍从物理网卡出去了"
+[[ "$B_TUN" == blocked* ]] && echo "OK：断网时虚拟网卡上的流量由全局断网拦住" || fail "锁 + 全局断网：虚拟网卡上的流量没有被拦：$B_TUN"
+echo "$B_RULES" | grep -q '^block drop out quick all' || fail "锁 + 全局断网：锚点里没有全局断网的规则"
 
 step "新功能截图：连接记录、VPN 守护、IPv6、检查更新、自动泄露测试、系统通知"
 shot 13-events-light events 5

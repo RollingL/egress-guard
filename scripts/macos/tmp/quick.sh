@@ -20,7 +20,7 @@ sudo pfctl -s info 2>/dev/null | head -3
 sudo pfctl -s rules 2>/dev/null
 
 echo "==== 语法检查（只解析，不装入）===="
-for f in lock.conf lock-blocked.conf lock-empty.conf lock-lan.conf; do
+for f in lock.conf lock-blocked.conf lock-empty.conf lock-lan.conf lock-root.conf lock-daemon.conf; do
   if sudo pfctl -n -a $A -f $f 2>/tmp/pf.err; then echo "OK $f"; else fail "$f 解析失败"; cat /tmp/pf.err; fi
 done
 
@@ -84,6 +84,41 @@ load lock-lan.conf || fail "装入 lock-lan.conf 失败"
 P=$(ping -c 1 -t 2 "$GW" >/dev/null 2>&1; echo $?); R1=$(try https://1.1.1.1)
 flush
 echo "网关 $GW ping: $P；1.1.1.1: $R1"
+
+echo "==== 放行 root 账户（名单为空）===="
+id; id daemon
+as() { local u=$1; shift; sudo -u "$u" curl -sS -m 6 -o /dev/null "$@" 2>&1 | head -c 100; echo " exit ${PIPESTATUS[0]}"; }
+load lock-root.conf || fail "装入 lock-root.conf 失败"
+RR=$(as root https://1.0.0.1); RU=$(try https://1.0.0.1); RN=$(as nobody https://1.0.0.1)
+DR=$(sudo dig +short +time=2 +tries=1 example.com @8.8.8.8 2>&1 | head -1)
+DU=$(dig +short +time=2 +tries=1 example.com @8.8.8.8 2>&1 | head -1)
+U=$(sudo ../utun-probe.py)
+RULES=$(sudo pfctl -a $A -s rules 2>/dev/null | grep user)
+STATES=$(sudo pfctl -s states 2>/dev/null | grep -E '1\.0\.0\.1|8\.8\.8\.8' | head -5)
+flush
+echo "root: $RR"; echo "普通用户: $RU"; echo "nobody: $RN"; echo "root 的 DNS(UDP): $DR"; echo "普通用户的 DNS(UDP): $DU"; echo "utun: $U"
+echo "$RULES"; echo "状态: $STATES"
+[[ "$RR" == *"exit 0" ]] || fail "放行 root 后 root 的连接仍被拦"
+[[ "$RU" != 0\ * ]] || fail "放行 root 后普通用户的连接也出去了"
+[[ "$RN" != *"exit 0" ]] || fail "放行 root 后 nobody 的连接也出去了"
+[[ "$DR" =~ ^[0-9]+\. ]] || fail "放行 root 后 root 的 UDP 仍被拦"
+[[ ! "$DU" =~ ^[0-9]+\. ]] || fail "放行 root 后普通用户的 UDP 也出去了"
+
+echo "==== 放行 daemon 账户（uid 1）===="
+load lock-daemon.conf || fail "装入 lock-daemon.conf 失败"
+RD=$(as daemon https://1.0.0.1); RR=$(as root https://1.0.0.1); RU=$(try https://1.0.0.1)
+flush
+echo "daemon: $RD"; echo "root: $RR"; echo "普通用户: $RU"
+[[ "$RD" == *"exit 0" ]] || fail "放行 daemon 后它的连接仍被拦"
+[[ "$RR" != *"exit 0" ]] || fail "只放行 daemon 时 root 的连接也出去了"
+[[ "$RU" != 0\ * ]] || fail "只放行 daemon 时普通用户的连接也出去了"
+
+echo "==== 识别建了 utun 的程序 ===="
+sudo ../utun-probe.py 198.18.0.1 6 &
+sleep 2
+ifconfig -l
+sudo ./utun-owners.py || fail "utun-owners 运行失败"
+wait
 
 [[ -n "$TOKEN" ]] && sudo pfctl -X "$TOKEN" 2>&1 | grep -v ALTQ
 echo "结束后: example.com $(try https://example.com)"
