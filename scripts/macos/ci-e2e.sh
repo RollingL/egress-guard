@@ -248,9 +248,12 @@ lock_field() { status_json | python3 -c "import json,sys; l=json.load(sys.stdin)
 # 被 pf 拦下的包到不了网卡，抓不到。$1 为 sudo 时以 root 发，为空时以当前用户发。输出 passed / blocked。
 v6out() {
   local cap=/tmp/eg-v6.cap tp
-  sudo tcpdump -i "$NIC" -n -l -c 1 'ip6 and udp dst port 39999' >"$cap" 2>/dev/null &
+  # tcpdump 最多抓 4 秒，到点自己结束（alarm 在 exec 之后仍然有效）：
+  # 脚本里用 sudo kill 去结束 sudo 启动的程序并不可靠（同一进程组发来的信号 sudo 不转发）
+  sudo python3 -c 'import os, signal, sys; signal.alarm(4); os.execvp(sys.argv[1], sys.argv[1:])' \
+    tcpdump -i "$NIC" -n -l -c 1 'ip6 and udp dst port 39999' >"$cap" 2>/dev/null &
   tp=$!
-  sleep 1
+  sleep 1.5
   $1 python3 - "$NIC" <<'PY' 2>/dev/null
 import socket, sys, time
 s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
@@ -262,15 +265,13 @@ for _ in range(3):
         pass
     time.sleep(0.2)
 PY
-  sleep 1
-  sudo kill "$tp" 2>/dev/null
   wait "$tp" 2>/dev/null
   grep -q 39999 "$cap" && echo passed || echo blocked
 }
 # 以指定账户连接，输出 curl 的退出码
 as_user() { sudo -u "$1" curl -sS -m 8 -o /dev/null "$2" 2>/dev/null; echo $?; }
 V6_BASE=$(v6out sudo)
-echo "默认路由走 $NIC；开锁前虚拟网卡：$(sudo "$PROBE")；开锁前 IPv6 出站：$V6_BASE"
+echo "默认路由走 ${NIC}；开锁前虚拟网卡：$(sudo "$PROBE")；开锁前 IPv6 出站：$V6_BASE"
 cat > /tmp/eg.toml <<TOML
 whitelist = ["$IP"]
 [detect]
@@ -364,9 +365,11 @@ TOML
 wait_for "not s.get('leak_lock') and not s.get('blocked')" 40 || fail "关掉防泄露锁后没有恢复"
 can_reach https://example.com && echo "OK：关掉锁后网络恢复" || fail "关掉锁后仍不能联网"
 [[ -z "$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)" ]] && echo "OK：关掉锁后锚点里没有规则" || fail "关掉锁后锚点里仍有规则"
-echo "$L_RULES"
+# 每块网卡一段规则，内容一样：只打印 en0 那一段
+echo "$L_RULES" | grep ' on en0 '
+echo "规则共 $(echo "$L_RULES" | wc -l | tr -d ' ') 条"
 echo "被锁的网卡：${L_LOCKED}；不受影响的网卡：${L_EXEMPT}"
-echo "只开锁：名单内 1.1.1.1（退出码 耗时）$L_IN；名单外 1.0.0.1 $L_OUT；虚拟网卡 $L_TUN"
+echo "只开锁：名单内 1.1.1.1（退出码 耗时）${L_IN}；名单外 1.0.0.1 ${L_OUT}；虚拟网卡 $L_TUN"
 [[ " $L_LOCKED " == *" $NIC "* ]] && echo "OK：默认路由所在的网卡 $NIC 被锁住" || fail "状态里被锁的网卡没有 $NIC"
 [[ "$L_IN" == 0\ * ]] && echo "OK：名单内的地址可以连" || fail "开锁后名单内的地址 1.1.1.1 连不上"
 [[ "$L_OUT" != 0\ * ]] && echo "OK：名单外的地址连不上" || fail "开锁后名单外的地址 1.0.0.1 仍能连上"
@@ -382,7 +385,7 @@ if [[ "$V6_BASE" == passed ]]; then
 else
   echo "跳过 IPv6 出站检查：开锁前就抓不到这块网卡上的 IPv6 包（网卡没有 IPv6 地址）"
 fi
-echo "放行 root：root $U_ROOT；当前用户 $U_USER；nobody $U_NOBODY；root 的 DNS ${U_DNS_ROOT:-不通}；当前用户的 DNS ${U_DNS_USER:-不通}；root 的 IPv6 $U_V6_ROOT"
+echo "放行 root：root ${U_ROOT}；当前用户 ${U_USER}；nobody ${U_NOBODY}；root 的 DNS ${U_DNS_ROOT:-不通}；当前用户的 DNS ${U_DNS_USER:-不通}；root 的 IPv6 $U_V6_ROOT"
 echo "$U_RULES" | head -4
 [[ "$U_ROOT" == 0 ]] && echo "OK：放行 root 后 root 的连接出得去（代理的直连）" || fail "放行 root 后 root 的连接仍被拦"
 [[ "$U_USER" != 0\ * ]] && echo "OK：放行 root 后当前用户的连接仍被锁住" || fail "放行 root 后当前用户也能连上名单外的地址"
@@ -390,10 +393,10 @@ echo "$U_RULES" | head -4
 [[ -n "$U_DNS_ROOT" ]] && echo "OK：放行 root 后 root 的 UDP 出得去" || fail "放行 root 后 root 的 UDP 仍被拦"
 [[ -z "$U_DNS_USER" ]] && echo "OK：放行 root 后当前用户的 UDP 仍被锁住" || fail "放行 root 后当前用户的 UDP 也出去了"
 echo "$U_RULES" | grep -q 'pass in' && fail "按账户放行的规则里有放行进来的" || echo "OK：按账户只放行往外发起的连接"
-echo "建了虚拟网卡的程序：$U_OWNERS；$(cat /tmp/eg-probe.out 2>/dev/null)"
+echo "建了虚拟网卡的程序：${U_OWNERS}；$(cat /tmp/eg-probe.out 2>/dev/null)"
 [[ "$U_OWNER" == 0 ]] && echo "OK：认出了建虚拟网卡的程序和它的账户（root）" || fail "没有认出建虚拟网卡的程序"
 [[ "$L_DETECT" == 0 ]] && echo "OK：开锁后出口 IP 检测不从物理网卡出去（检测失败）" || fail "开锁后出口 IP 检测仍然成功"
-echo "锁 + 全局断网：名单内 1.1.1.1 $B_IN；全局断网的例外 1.0.0.1 $B_OUT；DNS ${B_DNS:-不通}；虚拟网卡 $B_TUN"
+echo "锁 + 全局断网：名单内 1.1.1.1 ${B_IN}；全局断网的例外 1.0.0.1 ${B_OUT}；DNS ${B_DNS:-不通}；虚拟网卡 $B_TUN"
 [[ "$B_STATE" == 0 ]] || fail "锁 + 全局断网：没有进入阻断"
 [[ "$B_IN" == 0\ * ]] && echo "OK：断网时锁名单里的地址仍可以连（VPN 能重连）" || fail "锁 + 全局断网：锁名单里的地址连不上"
 [[ "$B_OUT" != 0\ * ]] && echo "OK：全局断网的例外地址在物理网卡上不生效" || fail "锁 + 全局断网：全局断网的例外地址在物理网卡上仍能连"
