@@ -1109,12 +1109,11 @@ impl<A: Api> Firewall for Wfp<A> {
             Some(l) => LeakLockStatus {
                 locked: l.view.locked_names.clone(),
                 exempt: l.view.exempt_names.clone(),
-                error: None,
+                ..Default::default()
             },
             None => LeakLockStatus {
-                locked: Vec::new(),
-                exempt: Vec::new(),
                 error: Some(self.lock_error.clone().unwrap_or_else(|| "防泄露锁还没有生效".to_owned())),
+                ..Default::default()
             },
         })
     }
