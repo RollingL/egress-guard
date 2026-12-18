@@ -68,7 +68,7 @@ pub fn looks_like_vpn(a: &Adapter) -> bool {
 }
 
 /// 用户列出的名称是否指这块网卡（名称或描述，不区分大小写）。
-fn named(a: &Adapter, names: &[String]) -> bool {
+pub fn named(a: &Adapter, names: &[String]) -> bool {
     names.iter().any(|n| n.eq_ignore_ascii_case(&a.name) || (!a.description.is_empty() && n.eq_ignore_ascii_case(&a.description)))
 }
 

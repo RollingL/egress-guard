@@ -18,6 +18,7 @@ pub mod leaktest;
 pub mod gui;
 #[cfg(unix)]
 pub mod ipc;
+pub mod leaklock;
 pub mod logbuf;
 #[cfg(target_os = "macos")]
 pub mod mac;

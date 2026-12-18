@@ -458,7 +458,7 @@ fn resolve_config_path(arg: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 fn run(cfg: Config, dry_run: bool, learned_file: PathBuf) -> Result<()> {
-    if cfg.apps.is_empty() && !cfg.block_all.enabled {
+    if cfg.apps.is_empty() && !cfg.block_all.enabled && !cfg.leak_lock.enabled {
         log::warn!("配置中没有受控应用，也没有开启全局断网，不会阻断任何连接");
     }
     let handle = Arc::new(engine::spawn(cfg, dry_run, true, Some(learned_file), Arc::new(|_| {})));

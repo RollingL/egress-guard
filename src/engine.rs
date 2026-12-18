@@ -15,6 +15,7 @@ use crate::config::Config;
 use crate::controller::{Controller, DryRunFirewall, Egress, Firewall};
 use crate::discovery::{self, ExtraApp, Found, PendingChild, WatchSettings};
 use crate::egress::Detectors;
+use crate::leaklock::LeakLockStatus;
 use crate::leaktest::ifaces::Adapter;
 use crate::netstate::{self, Snapshot};
 use crate::{logbuf, vpn};
@@ -114,6 +115,9 @@ pub struct Status {
     pub config_version: u64,
     /// 应用这个版本的配置时出错（配置已保存，但规则没有按它更新）。
     pub config_apply_error: Option<String>,
+    /// 防泄露锁现在的情况：被锁的网卡、不受影响的网卡、没生效的原因。
+    /// 设置里没开锁、拦截后端不支持或没有打开（模拟模式）、以及旧版本的服务都没有这一项。
+    pub leak_lock: Option<LeakLockStatus>,
 }
 
 pub type Reporter = Arc<dyn Fn(&Status) + Send + Sync>;
@@ -268,13 +272,17 @@ fn run(
     };
 
     log::info!(
-        "引擎启动：受控应用 {} 个，白名单 {} 条，检测间隔 {}s{}{}",
+        "引擎启动：受控应用 {} 个，白名单 {} 条，检测间隔 {}s{}{}{}",
         cfg.apps.len(),
         cfg.whitelist.len(),
         cfg.detect.interval_secs,
         if cfg.block_all.enabled { "，不在白名单时切断全部网络" } else { "" },
+        if cfg.leak_lock.enabled { "，防泄露锁" } else { "" },
         if status.simulated { "（模拟模式）" } else { "" }
     );
+    if cfg.leak_lock.enabled && !crate::leaklock::SUPPORTED {
+        log::warn!("这个平台的拦截后端还不支持防泄露锁，设置里开了也不会生效");
+    }
 
     let mut ctrl = Controller::new(cfg.clone(), fw);
     if let Err(e) = ctrl.apply_rules() {
@@ -387,6 +395,8 @@ fn run(
                 if let Some(a) = &scanned {
                     adapters = a.clone();
                 }
+                // 不管下面算不算「网络变化」，先让后端按现在的网卡核对规则（防泄露锁要覆盖新出现的网卡）
+                backend_network_changed(&mut ctrl);
                 let vpn_blocked = check_vpn!();
                 // 系统的通知里有很多什么都没变的（有效期刷新、跃点数调整、只带 fe80:: 的接口等）：
                 // 和上一次的网络状态比较，网卡地址、路由、去公网的源地址都没变就忽略，不阻断也不重新检测
@@ -483,6 +493,7 @@ fn run(
             }
             Ok(Event::Adapters(a)) => {
                 adapters = a;
+                backend_network_changed(&mut ctrl);
                 let before = vpn_links.clone();
                 // VPN 网卡有增减、被重建或换了地址时（包括阻断期间），正在进行的检测可能是在旧网络上测的，一律作废；
                 // 之前的出口也作废（还没生效的放行取消），但不先行阻断：是否先阻断仍由「网络变化时先阻断」和系统的网络变化通知决定
@@ -639,9 +650,16 @@ fn later(d: Duration) -> Instant {
     now.checked_add(d).or_else(|| now.checked_add(Duration::from_secs(10 * 365 * 86400))).unwrap_or(now)
 }
 
-/// 既没有受控应用、也没开全局断网：阻断不拦任何连接，VPN 守护没有意义。
+/// 网卡可能有增减：让拦截后端按现在的网卡核对规则。失败时后端记下，引擎每 5 秒重试（见 `needs_retry`）。
+fn backend_network_changed(ctrl: &mut Controller) {
+    if let Err(e) = ctrl.network_changed() {
+        log::error!("按新的网卡更新规则失败，稍后重试: {e:#}");
+    }
+}
+
+/// 既没有受控应用、也没开全局断网和防泄露锁：阻断不拦任何连接，VPN 守护没有意义，也不必定时检查网卡。
 fn nothing_to_protect(cfg: &Config) -> bool {
-    cfg.apps.is_empty() && !cfg.block_all.enabled
+    cfg.apps.is_empty() && !cfg.block_all.enabled && !cfg.leak_lock.enabled
 }
 
 /// 放行时要守护的 VPN 网卡：已经放行、开了 VPN 守护、有要保护的对象时，现在连着的 VPN 网卡；否则为空。
@@ -713,6 +731,7 @@ fn update_status(s: &mut Status, ctrl: &Controller, checking: bool) {
     s.apply_error = ctrl.apply_error().map(str::to_owned);
     s.degraded = ctrl.degraded();
     s.limitation = ctrl.limitation();
+    s.leak_lock = ctrl.leak_lock();
 }
 
 /// 网卡/地址/路由变化监听；返回值需保持存活。
@@ -802,6 +821,10 @@ mod tests {
         assert!(!nothing_to_protect(&cfg(&[app], false)));
         assert!(!nothing_to_protect(&cfg(&[], true)));
         assert!(!nothing_to_protect(&cfg(&[app], true)));
+        // 只开了防泄露锁：有要保护的对象（要定时检查网卡，新网卡才会被锁住）
+        let mut raw = crate::config::RawConfig::default();
+        raw.leak_lock.enabled = true;
+        assert!(!nothing_to_protect(&Config::from_raw(raw).unwrap()));
     }
 
     #[test]
