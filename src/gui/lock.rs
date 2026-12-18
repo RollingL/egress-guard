@@ -28,14 +28,16 @@ mod text {
 /// Windows 的说明文字（WFP）。其他平台只用来预览界面，也用这一份。
 #[cfg(not(target_os = "macos"))]
 mod text {
-    pub const TOGGLE_SUB: &str = "有线、无线、USB 网卡等全部一起锁，之后出现的网卡也会自动锁住";
+    pub const TOGGLE_SUB: &str = "有线、无线、USB 网卡、手机共享等全部一起锁，之后出现的网卡也会自动锁住";
     pub const FOOTNOTE: &str = "VPN 断开、流量改走物理网卡的那一刻就出不去，不用等出口 IP 检测。\
         锁开着时，全局断网的例外和出口 IP 检测在物理网卡上都不放行：VPN 没连上时概览会显示检测失败，这是正常的。\
         只在 Egress Guard 运行期间生效，退出程序即解除。";
-    pub const LOCKED_SUB: &str = "物理网卡：只放行下面列出的连接";
-    pub const EXEMPT_SUB: &str = "VPN / TUN 等虚拟网卡：不受锁影响";
-    pub const NICS_HINT: &str = "除了识别为 VPN / TUN 的虚拟网卡以外，其余网卡都会上锁。";
-    pub const ADDR_HINT: &str = "填 VPN 或代理服务器的 IP。服务器是域名时，还要把用来解析它的 DNS 服务器的 IP 也加进来；也可以把 VPN / 代理客户端加为上面的放行程序。";
+    pub const LOCKED_SUB: &str = "已上锁：只放行下面列出的连接";
+    pub const EXEMPT_SUB: &str = "识别为 VPN / TUN 的虚拟网卡：不受锁影响";
+    pub const NICS_HINT: &str = "硬件网卡（有线、无线、USB 网卡、手机共享、移动宽带）一定上锁。虚拟网卡里只有识别为 VPN / TUN 的不上锁，\
+        其余的（例如虚拟机的网卡、宽带拨号）也会上锁。VPN 网卡被误锁时，把它的名称填到「设置 → VPN 守护 → 守护的网卡」。";
+    pub const ADDR_HINT: &str = "填 VPN 或代理服务器的 IP。服务器是域名时，还要把用来解析它的 DNS 服务器的 IP 也加进来。\
+        用 TUN 模式的代理软件时，改为把它的内核程序（如 mihomo、sing-box）加为上面的放行程序：节点的 IP 不用一个个填，分流规则里的直连（direct）也才能通。";
 }
 
 /// 能不能按账户放行（macOS 的 pf 分不清程序，只分得清程序以哪个账户运行）。

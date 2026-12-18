@@ -32,7 +32,7 @@ pub const SUPPORTED: bool = true;
 
 /// 同上（Windows）。
 #[cfg(windows)]
-pub const SUPPORTED: bool = false;
+pub const SUPPORTED: bool = true;
 
 /// 其他平台只用来开发时预览界面：显示这一页，规则不会生效。
 #[cfg(not(any(windows, target_os = "macos")))]
