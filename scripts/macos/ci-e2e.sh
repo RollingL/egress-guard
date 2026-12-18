@@ -136,7 +136,12 @@ echo "服务程序：$SVC_OWNER"
 ls -le@ "$SVC_BIN"
 wait_for "s.get('running') and s.get('egress_ip')" 60 || fail "服务没有检测到出口 IP"
 IP=$(field egress_ip)
-echo "出口 IP：$IP"
+# GitHub 的虚拟机出网有时在相邻的几个地址之间轮换（同一次运行里先后检测到 13.105.220.4 和 13.105.220.5），
+# 只把第一次检测到的地址加进白名单的话，后面的「放行」阶段全都等不到放行。
+# 白名单按出口所在的 /24 网段写，换了地址也仍在白名单内。
+WL=$(echo "$IP" | awk -F. 'NF == 4 { print $1 "." $2 "." $3 ".0/24" }')
+[[ -n "$WL" ]] || WL="$IP"
+echo "出口 IP：${IP}（白名单按 ${WL} 写）"
 "$CLI" status
 can_reach https://example.com || fail "默认配置（未开启全局断网）不应断网"
 [[ -e "$MARKER" ]] && echo "OK：运行标记 $MARKER 存在" || fail "服务运行时没有 $MARKER"
@@ -166,7 +171,7 @@ shot 8-perapp-blocked-light overview 6
 shot 9-apps-connected-light apps 5
 write_cfg_apps_ok() {
   cat > /tmp/eg.toml <<TOML
-whitelist = ["$IP"]
+whitelist = ["$WL"]
 apps = ["/Applications/Safari.app", "/System/Applications/Calculator.app"]
 [detect]
 interval_secs = 10
@@ -198,7 +203,7 @@ shot 1-blocked-light overview
 shot 2-network-light network 4
 
 step "出口 IP 加入白名单 → 放行"
-write_cfg "\"$IP\"" dark
+write_cfg "\"$WL\"" dark
 "$CLI" apply /tmp/eg.toml || fail "apply 失败"
 wait_for "not s.get('blocked')" 30 || fail "没有放行"
 can_reach https://example.com && echo "OK：已放行" || fail "放行后仍不能访问"
@@ -226,7 +231,7 @@ assert w["report"]["paths"], "WebRTC 没有测试任何路径"
 assert "summary" in d or "error" in d
 PY
 shot 11-leaktest-dark leaktest 35 --leak-test
-write_cfg "\"$IP\"" light
+write_cfg "\"$WL\"" light
 "$CLI" apply /tmp/eg.toml || fail "apply 失败"
 shot 12-leaktest-light leaktest 35 --leak-test
 
