@@ -951,6 +951,7 @@ mod tests {
             kill_existing_tcp: false,
             block_ipv6: true,
             v6_probe: false,
+            leak_lock: None,
         }
     }
 

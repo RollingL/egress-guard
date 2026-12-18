@@ -637,6 +637,8 @@ pub enum Glyph {
     Drop,
     /// 时钟（连接记录）。
     Clock,
+    /// 挂锁（防泄露锁）。
+    Lock,
 }
 
 /// 盾牌轮廓的多边形（凸多边形，坐标归一化到 0..1）。
@@ -721,6 +723,22 @@ pub fn paint_glyph(painter: &egui::Painter, rect: Rect, glyph: Glyph, color: Col
             painter.circle_stroke(c, s * 0.32, st);
             painter.line_segment([c, at(0.5, 0.30)], st);
             painter.line_segment([c, at(0.64, 0.58)], st);
+        }
+        Glyph::Lock => {
+            // 锁梁：两条竖线加上面的半圆；锁身：圆角矩形
+            let st = Stroke::new(s * 0.10, color);
+            let (l, r, top, bottom) = (0.34, 0.66, 0.30, 0.50);
+            painter.line_segment([at(l, top), at(l, bottom)], st);
+            painter.line_segment([at(r, top), at(r, bottom)], st);
+            let pts: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let a = std::f32::consts::PI * (1.0 + i as f32 / 16.0);
+                    at(0.5 + (r - l) / 2.0 * a.cos(), top + (r - l) / 2.0 * a.sin())
+                })
+                .collect();
+            painter.add(Shape::line(pts, st));
+            let body = Rect::from_min_max(at(0.22, 0.46), at(0.78, 0.86));
+            painter.rect_filled(body, CornerRadius::same((s * 0.08) as u8), color);
         }
         Glyph::Lines => {
             for (i, w) in [0.56, 0.44, 0.56].iter().enumerate() {

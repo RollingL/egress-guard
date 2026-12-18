@@ -8,6 +8,7 @@ use anyhow::Result;
 use crate::blockall::BlockAllPolicy;
 use crate::config::{Config, FailMode, Ipv6Mode};
 use crate::eventlog::{self, ConnEvent, Kind};
+use crate::leaklock::{LeakLockPolicy, LeakLockStatus};
 
 /// 一次出口 IP 检测的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,8 @@ pub struct Rules {
     /// 「始终阻断 IPv6」只是改为「检测 IPv6 出口」后的过渡保留：本工具自己的出口检测要能走 IPv6，
     /// 否则 IPv6 永远验证不了（macOS 全局断网时 pf 的 IPv6 规则会挡住检测子进程）。
     pub v6_probe: bool,
+    /// 防泄露锁：与阻断 / 放行无关，开着就一直生效；None 表示没有开启。后端不支持时忽略。
+    pub leak_lock: Option<LeakLockPolicy>,
 }
 
 /// 防火墙后端抽象。Windows 上由 WFP 实现，macOS 上由 pf 实现，--dry-run 时只打日志。
@@ -88,6 +91,17 @@ pub trait Firewall {
     /// 保护范围的已知限制（不是故障，不影响自动诊断）：例如 macOS 没有网络扩展时，
     /// 受控应用只由 pf 全局断网覆盖，全局断网的例外对它们同样放行。
     fn limitation(&self) -> Option<String> {
+        None
+    }
+    /// 系统发来网络变化通知、或者网卡列表变了时调用：后端自己重新列网卡，按现在的网卡更新规则
+    /// （防泄露锁要覆盖新出现的物理网卡）。规则不需要变时什么也不做。
+    /// 失败时返回错误，并通过 `has_pending` 让引擎定时调用 `set_rules` 重试。
+    fn network_changed(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// 防泄露锁现在的情况。规则里有锁（[`Rules::leak_lock`]）、后端也支持时返回 Some
+    /// （没生效时 `error` 里是原因）；没开锁、或者后端不支持时返回 None。
+    fn leak_lock(&self) -> Option<LeakLockStatus> {
         None
     }
 }
@@ -282,6 +296,17 @@ impl Controller {
         self.fw.limitation()
     }
 
+    /// 防泄露锁现在的情况（没开锁、或者后端不支持时为 None）。
+    pub fn leak_lock(&self) -> Option<LeakLockStatus> {
+        self.fw.leak_lock()
+    }
+
+    /// 系统发来网络变化通知、或者网卡列表变了：让后端按现在的网卡核对规则（见 [`Firewall::network_changed`]）。
+    /// 与出口是否作废、要不要先阻断无关，那些由 [`Controller::on_network_change`] 决定。
+    pub fn network_changed(&mut self) -> Result<()> {
+        self.fw.network_changed()
+    }
+
     /// 阻断范围的描述，用于日志。
     fn scope(&self) -> &'static str {
         if self.cfg.block_all.enabled { "全部网络" } else { "受控应用" }
@@ -357,6 +382,7 @@ impl Controller {
             kill_existing_tcp: self.cfg.behavior.kill_existing_tcp,
             block_ipv6: self.cfg.ipv6.mode == Ipv6Mode::Block || self.hold_v6_block,
             v6_probe: self.hold_v6_block,
+            leak_lock: self.cfg.leak_lock_policy(),
         }
     }
 
@@ -596,9 +622,10 @@ impl Firewall for DryRunFirewall {
     }
     fn set_rules(&mut self, rules: Rules) -> Result<()> {
         log::info!(
-            "[dry-run] 规则更新：受控应用 {} 个{}",
+            "[dry-run] 规则更新：受控应用 {} 个{}{}",
             rules.apps.len(),
-            if rules.block_all.is_some() { "，全局断网" } else { "" }
+            if rules.block_all.is_some() { "，全局断网" } else { "" },
+            if rules.leak_lock.is_some() { "，防泄露锁" } else { "" }
         );
         Ok(())
     }
@@ -827,6 +854,40 @@ mod tests {
     fn rec(blocked: bool) -> (std::rc::Rc<std::cell::RefCell<Rec>>, Box<RecFirewall>) {
         let r = std::rc::Rc::new(std::cell::RefCell::new(Rec { blocked, ..Default::default() }));
         (r.clone(), Box::new(RecFirewall(r)))
+    }
+
+    #[test]
+    fn leak_lock_follows_config_not_block_state() {
+        // 没开锁：规则里没有锁
+        let (r, fw) = rec(false);
+        let mut c = Controller::new(cfg(""), fw);
+        c.apply_rules().unwrap();
+        assert!(r.borrow().rules.leak_lock.is_none());
+
+        // 开了锁：从启动起规则里就带着它，阻断、放行都不影响
+        let on = "[leak_lock]\nenabled=true\nallow_remote=[\"198.51.100.7\"]";
+        let (r, fw) = rec(false);
+        let mut c = Controller::new(cfg(on), fw);
+        c.apply_rules().unwrap();
+        let lock = r.borrow().rules.leak_lock.clone().expect("规则里应该有锁");
+        assert_eq!(lock.allow_remote, vec!["198.51.100.7/32".parse().unwrap()]);
+        assert!(!lock.allow_lan);
+        c.on_detection(Ok(eg("198.51.100.1", None))).unwrap();
+        assert!(c.is_blocked() && c.rules().leak_lock.is_some());
+        c.on_detection(Ok(eg("203.0.113.9", None))).unwrap();
+        assert!(!c.is_blocked() && c.rules().leak_lock.is_some());
+
+        // 改名单：新规则立即推给后端；关掉：规则里不再有锁
+        let n = r.borrow().calls.iter().filter(|x| x.starts_with("rules")).count();
+        c.reconfigure(cfg("[leak_lock]\nenabled=true\nallow_lan=true\nallow_remote=[\"198.51.100.7\", \"1.1.1.1\"]")).unwrap();
+        assert_eq!(r.borrow().calls.iter().filter(|x| x.starts_with("rules")).count(), n + 1);
+        let lock = r.borrow().rules.leak_lock.clone().unwrap();
+        assert!(lock.allow_lan && lock.allow_remote.len() == 2);
+        c.reconfigure(cfg("")).unwrap();
+        assert!(r.borrow().rules.leak_lock.is_none());
+        // 后端不报告锁的情况时（不支持、模拟模式），状态里没有这一项
+        assert!(c.leak_lock().is_none());
+        assert!(c.network_changed().is_ok());
     }
 
     #[test]

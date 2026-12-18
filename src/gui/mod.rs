@@ -5,6 +5,7 @@ mod auto;
 pub mod backend;
 pub mod icons;
 mod leak;
+mod lock;
 mod notify;
 mod park;
 mod platform;
@@ -102,7 +103,7 @@ type Job = Arc<Mutex<Option<Result<(), String>>>>;
 pub struct Options {
     pub config_path: PathBuf,
     pub start_minimized: bool,
-    /// 打开时显示的页面（overview / whitelist / apps / network / leaktest / events / settings / log），用于截图。
+    /// 打开时显示的页面（overview / whitelist / apps / network / leaklock / leaktest / events / settings / log），用于截图。
     pub start_page: Option<String>,
     /// 打开后立即开始泄露测试（截图、CI 用）。
     pub run_leak_test: bool,
@@ -116,6 +117,8 @@ enum Page {
     Whitelist,
     Apps,
     Network,
+    /// 防泄露锁（物理网卡锁）。
+    LeakLock,
     Leak,
     Events,
     Settings,
@@ -129,6 +132,7 @@ impl Page {
             "whitelist" => Page::Whitelist,
             "apps" => Page::Apps,
             "network" => Page::Network,
+            "leaklock" => Page::LeakLock,
             "leaktest" => Page::Leak,
             "events" => Page::Events,
             "settings" => Page::Settings,
@@ -138,7 +142,7 @@ impl Page {
     }
 
     fn editable(self) -> bool {
-        matches!(self, Page::Whitelist | Page::Apps | Page::Network | Page::Leak | Page::Settings)
+        matches!(self, Page::Whitelist | Page::Apps | Page::Network | Page::LeakLock | Page::Leak | Page::Settings)
     }
 }
 
@@ -149,6 +153,8 @@ enum PickFor {
     Apps,
     /// 全局断网的例外程序。
     AllowApps,
+    /// 防泄露锁的放行程序。
+    LockApps,
 }
 
 struct ProcPicker {
@@ -248,6 +254,8 @@ struct App {
     /// 全局断网例外地址的输入框。
     new_remote: String,
     remote_error: Option<String>,
+    /// 「防泄露锁」页的输入状态。
+    lock: lock::LockUi,
     /// (是否成功, 文本, 时间)
     message: Option<(bool, String, Instant)>,
     /// 刚保存、还没确认规则已按它更新的配置版本。
@@ -426,6 +434,7 @@ pub fn run(opts: Options) -> Result<()> {
                 entry_error: None,
                 new_remote: String::new(),
                 remote_error: None,
+                lock: lock::LockUi::default(),
                 message: None,
                 applying: None,
                 load_error,
@@ -725,6 +734,7 @@ impl App {
         self.message = None;
         self.entry_error = None;
         self.remote_error = None;
+        self.lock.clear_error();
     }
 
     /// 让 draft 与文本框（VPN 守护的网卡名称）一致。
@@ -1349,17 +1359,21 @@ impl App {
         let wl = self.draft.whitelist.len().to_string();
         let apps = self.draft.apps.len().to_string();
         let scope = if self.draft.block_all.enabled { "开" } else { "关" };
+        let lock = if self.draft.leak_lock.enabled { "开" } else { "关" };
         let all = [
             (Page::Overview, theme::NavItem { glyph: Glyph::Shield, icon_bg: p.green, text: "概览", badge: None }),
             (Page::Whitelist, theme::NavItem { glyph: Glyph::Check, icon_bg: p.accent, text: "出口 IP 白名单", badge: Some(&wl) }),
             (Page::Apps, theme::NavItem { glyph: Glyph::Grid, icon_bg: p.orange, text: "受控应用", badge: Some(&apps) }),
             (Page::Network, theme::NavItem { glyph: Glyph::Globe, icon_bg: p.red, text: "全局断网", badge: Some(scope) }),
+            (Page::LeakLock, theme::NavItem { glyph: Glyph::Lock, icon_bg: p.indigo, text: "防泄露锁", badge: Some(lock) }),
             (Page::Leak, theme::NavItem { glyph: Glyph::Drop, icon_bg: p.teal, text: "泄露测试", badge: None }),
             (Page::Events, theme::NavItem { glyph: Glyph::Clock, icon_bg: p.purple, text: "连接记录", badge: None }),
             (Page::Settings, theme::NavItem { glyph: Glyph::Gear, icon_bg: p.gray, text: "设置", badge: None }),
             (Page::Log, theme::NavItem { glyph: Glyph::Lines, icon_bg: p.indigo, text: "日志", badge: None }),
         ];
-        let (pages, items): (Vec<Page>, Vec<theme::NavItem>) = all.into_iter().unzip();
+        // 这个平台的拦截后端还没有实现防泄露锁时不显示这一页
+        let (pages, items): (Vec<Page>, Vec<theme::NavItem>) =
+            all.into_iter().filter(|(pg, _)| *pg != Page::LeakLock || crate::leaklock::SUPPORTED).unzip();
         let selected = pages.iter().position(|x| *x == self.page).unwrap_or(0);
         if let Some(i) = theme::nav_list(ui, p, &items, selected) {
             self.page = pages[i];
@@ -1591,6 +1605,12 @@ impl App {
                 }
             });
             theme::hairline(ui, p);
+            if crate::leaklock::SUPPORTED {
+                if self.leak_lock_overview_row(ui, p, &s) {
+                    goto = Some(Page::LeakLock);
+                }
+                theme::hairline(ui, p);
+            }
             theme::row(ui, p, "VPN 守护", Some("VPN 一断开就立即断网，不等下一次检测"), |ui| {
                 let (color, text) = if !self.applied.vpn.guard {
                     (p.gray, "已关闭".to_owned())
@@ -2001,6 +2021,7 @@ impl App {
             match target {
                 PickFor::Apps => self.add_app(path),
                 PickFor::AllowApps => self.add_allow_app(path),
+                PickFor::LockApps => self.add_lock_app(path),
             }
             self.notify(true, "已添加，记得保存");
         }
@@ -2649,6 +2670,7 @@ impl eframe::App for App {
                         Page::Whitelist => self.whitelist(ui, &p),
                         Page::Apps => self.apps(ui, &p),
                         Page::Network => self.network(ui, &p),
+                        Page::LeakLock => self.leak_lock_page(ui, &p),
                         Page::Leak => self.leak_page(ui, &p),
                         Page::Events => self.events_page(ui, &p),
                         Page::Settings => self.settings(ui, &p),

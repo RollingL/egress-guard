@@ -8,6 +8,7 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
 use crate::blockall::BlockAllPolicy;
+use crate::leaklock::LeakLockPolicy;
 
 /// 出口 IP 检测失败时的处理方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -49,6 +50,29 @@ pub struct RawConfig {
     pub ipv6: Ipv6Config,
     #[serde(default)]
     pub update: UpdateConfig,
+    /// 没有用到这一节时不写出来：旧版本的后台服务不认识它，写了会拒收整份配置。
+    #[serde(default, skip_serializing_if = "LeakLockConfig::is_unset")]
+    pub leak_lock: LeakLockConfig,
+}
+
+/// 防泄露锁（物理网卡锁）：不管出口 IP 在不在白名单，物理网卡上始终只放行名单里的地址（见 `leaklock`）。
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LeakLockConfig {
+    pub enabled: bool,
+    /// 物理网卡上放行局域网（私有网段、链路本地、组播）。
+    pub allow_lan: bool,
+    /// 物理网卡上放行的远端地址/网段：VPN 或代理服务器、解析它们域名用的 DNS 服务器等。
+    pub allow_remote: Vec<String>,
+    /// 物理网卡上放行的程序（exe 完整路径），如 VPN / 代理客户端。只有 Windows 生效（macOS 的 pf 分不清程序）。
+    pub allow_apps: Vec<PathBuf>,
+}
+
+impl LeakLockConfig {
+    /// 这一节完全是默认值（没有开启，也没有填过任何内容）。
+    pub fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// VPN 守护：放行时记下正在使用的 VPN 网卡，它一断开就立即阻断，不等下一次出口 IP 检测。
@@ -315,6 +339,7 @@ pub struct Config {
     pub vpn: VpnConfig,
     pub ipv6: Ipv6Config,
     pub update: UpdateConfig,
+    pub leak_lock: LeakLockConfig,
 }
 
 /// 把一节配置从第二个参数复制到第一个参数。
@@ -592,6 +617,20 @@ impl Config {
         if update.check && !crate::update::valid_repo(&update.repo) {
             bail!("检查更新的仓库应为 owner/name 的形式: {:?}", update.repo);
         }
+        for app in &raw.leak_lock.allow_apps {
+            if !is_absolute_app_path(&app.to_string_lossy()) {
+                bail!("防泄露锁的放行程序路径必须是完整路径: {}", app.display());
+            }
+        }
+        let mut leak_lock = raw.leak_lock;
+        let mut allow: Vec<String> = Vec::new();
+        for s in leak_lock.allow_remote.iter().filter(|s| !s.trim().is_empty()) {
+            let net = format_net(&parse_net(s).with_context(|| "防泄露锁的放行地址有误")?);
+            if !allow.contains(&net) {
+                allow.push(net);
+            }
+        }
+        leak_lock.allow_remote = allow;
         Ok(Self {
             whitelist,
             apps: raw.apps,
@@ -604,6 +643,7 @@ impl Config {
             vpn,
             ipv6,
             update,
+            leak_lock,
         })
     }
 
@@ -621,7 +661,19 @@ impl Config {
             vpn: self.vpn.clone(),
             ipv6: self.ipv6.clone(),
             update: self.update.clone(),
+            leak_lock: self.leak_lock.clone(),
         }
+    }
+
+    /// 防泄露锁开启时返回它的策略。
+    pub fn leak_lock_policy(&self) -> Option<LeakLockPolicy> {
+        let l = &self.leak_lock;
+        l.enabled.then(|| LeakLockPolicy {
+            allow_lan: l.allow_lan,
+            allow_remote: l.allow_remote.iter().filter_map(|s| parse_net(s).ok()).collect(),
+            allow_apps: l.allow_apps.clone(),
+            vpn_interfaces: self.vpn.interfaces.clone(),
+        })
     }
 
     /// 全局断网开启时返回其例外规则。
@@ -1013,6 +1065,42 @@ apps = ['C:\Program Files\App\app.exe']
         assert_eq!(cfg.block_all.allow_remote, vec!["198.51.100.7", "203.0.113.0/24"]);
         assert!(Config::parse(&format!("{SAMPLE}\n[block_all]\nallow_remote=[\"x\"]")).is_err());
         assert!(Config::parse(&format!("{SAMPLE}\n[block_all]\nallow_apps=['vpn.exe']")).is_err());
+    }
+
+    #[test]
+    fn leak_lock_section() {
+        let cfg = Config::parse(SAMPLE).unwrap();
+        assert!(cfg.leak_lock_policy().is_none());
+        // 没用到这一节时不写进文件，也不发给后台服务：旧版本的服务不认识它，写了会拒收整份配置
+        let text = toml::to_string_pretty(&cfg.to_raw()).unwrap();
+        assert!(!text.contains("leak_lock"), "{text}");
+        assert!(!serde_json::to_string(&cfg.to_raw()).unwrap().contains("leak_lock"));
+
+        let cfg = Config::parse(&format!(
+            "{SAMPLE}\n[vpn]\ninterfaces=[\"utun9\"]\n[leak_lock]\nenabled=true\nallow_apps=['C:\\vpn\\vpn.exe']\n\
+             allow_remote=[\"198.51.100.7\", \" 203.0.113.9/24 \", \"\", \"198.51.100.7/32\", \"2001:db8::1\"]"
+        ))
+        .unwrap();
+        // 条目规范化、去重，空条目忽略
+        assert_eq!(cfg.leak_lock.allow_remote, vec!["198.51.100.7", "203.0.113.0/24", "2001:db8::1"]);
+        let p = cfg.leak_lock_policy().unwrap();
+        assert!(!p.allow_lan, "局域网默认不放行");
+        assert_eq!(p.allow_remote.len(), 3);
+        assert_eq!(p.allow_apps, vec![PathBuf::from("C:\\vpn\\vpn.exe")]);
+        assert_eq!(p.vpn_interfaces, vec!["utun9"]);
+        // 保存再读回来内容不变
+        let raw = cfg.to_raw();
+        let text = toml::to_string_pretty(&raw).unwrap();
+        assert!(text.contains("[leak_lock]"));
+        assert_eq!(Config::parse(&text).unwrap().to_raw(), raw);
+        // 关着但填过名单：名单照样保存（下次打开不用重填），只是不生效
+        let off = Config::parse(&format!("{SAMPLE}\n[leak_lock]\nallow_remote=[\"198.51.100.7\"]")).unwrap();
+        assert!(off.leak_lock_policy().is_none());
+        assert!(toml::to_string_pretty(&off.to_raw()).unwrap().contains("198.51.100.7"));
+        // 写错的地址、不完整的程序路径、不认识的项都不接受（与保护有关，不能悄悄忽略）
+        assert!(Config::parse(&format!("{SAMPLE}\n[leak_lock]\nallow_remote=[\"vpn.example.com\"]")).is_err());
+        assert!(Config::parse(&format!("{SAMPLE}\n[leak_lock]\nallow_apps=['vpn.exe']")).is_err());
+        assert!(Config::parse(&format!("{SAMPLE}\n[leak_lock]\nallow_dns=true")).is_err());
     }
 
     #[test]
