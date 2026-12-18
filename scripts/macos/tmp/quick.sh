@@ -113,6 +113,48 @@ echo "daemon: $RD"; echo "root: $RR"; echo "普通用户: $RU"
 [[ "$RR" != *"exit 0" ]] || fail "只放行 daemon 时 root 的连接也出去了"
 [[ "$RU" != 0\ * ]] || fail "只放行 daemon 时普通用户的连接也出去了"
 
+echo "==== IPv6 出站（tcpdump 看包有没有从网卡出去）===="
+NIC=$(route -n get default | awk '/interface:/{print $2}')
+ifconfig "$NIC" | grep inet6
+v6out() { # $1 = 以哪个账户发
+  local cap=/tmp/eg-v6.cap tp
+  sudo tcpdump -i "$NIC" -n -l -c 1 'ip6 and udp dst port 39999' >"$cap" 2>/dev/null &
+  tp=$!
+  sleep 1
+  sudo -u "$1" python3 - "$NIC" <<'PY' 2>&1
+import socket, sys, time
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+idx = socket.if_nametoindex(sys.argv[1])
+for _ in range(3):
+    try:
+        s.sendto(b"egress-guard-v6", ("ff02::1", 39999, 0, idx))
+    except OSError as e:
+        print("发送报错", e, end=" ")
+    time.sleep(0.2)
+PY
+  sleep 1
+  sudo kill "$tp" 2>/dev/null
+  wait "$tp" 2>/dev/null
+  grep -q 39999 "$cap" && echo passed || echo blocked
+}
+V0=$(v6out root)
+load lock-empty.conf || fail "装入 lock-empty.conf 失败"
+V1=$(v6out root)
+load lock-root.conf || fail "装入 lock-root.conf 失败"
+V2=$(v6out root); V2U=$(v6out runner)
+load lock-daemon.conf || fail "装入 lock-daemon.conf 失败"
+V3=$(v6out daemon); V3R=$(v6out root)
+flush
+echo "开锁前 root: $V0"; echo "名单为空 root: $V1"; echo "放行 root（只放行 IPv4）root: $V2；普通用户: $V2U"; echo "放行 daemon（含 IPv6）daemon: $V3；root: $V3R"
+if [[ "$V0" == *passed ]]; then
+  [[ "$V1" == *blocked ]] || fail "锁住后 IPv6 的包仍出去了"
+  [[ "$V2" == *blocked ]] || fail "只放行 IPv4 时 root 的 IPv6 包出去了"
+  [[ "$V3" == *passed ]] || fail "放行 daemon（含 IPv6）后它的 IPv6 包没出去"
+  [[ "$V3R" == *blocked ]] || fail "只放行 daemon 时 root 的 IPv6 包出去了"
+else
+  echo "这块网卡上抓不到 IPv6 包，跳过"
+fi
+
 echo "==== 识别建了 utun 的程序 ===="
 sudo ../utun-probe.py 198.18.0.1 6 &
 sleep 2

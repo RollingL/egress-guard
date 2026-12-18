@@ -12,7 +12,8 @@
 //!   网卡有增减时按现在的网卡核对一次。与其他规则一样，退出时清空，异常退出后规则留在 pf 里（继续锁着），
 //!   服务重启后原子替换。
 //! - pf 只能按地址/端口/用户过滤，**不能按应用**区分：受控应用由网络扩展负责（见 `mac::firewall`），
-//!   例外程序在这里不生效。
+//!   例外程序在这里不生效。防泄露锁要放行代理程序时按账户放行（`allow_users`，通常是 root）；
+//!   为了让用户知道代理内核以哪个账户运行，这里会查出是哪个程序建了现在连着的 utun 虚拟网卡。
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -21,7 +22,7 @@ use anyhow::{bail, Context, Result};
 
 use super::paths::PF_LOCK;
 use crate::controller::{Firewall, Rules};
-use crate::leaklock::LeakLockStatus;
+use crate::leaklock::{LeakLockStatus, TunOwner};
 use crate::pfrules::{self, ANCHOR};
 
 const PFCTL: &str = "/sbin/pfctl";
@@ -46,6 +47,9 @@ pub struct PfFirewall {
     lock_error: Option<String>,
     /// 现在连着的网卡：被锁住的、不受影响的（界面显示用，每次同步规则、网卡变化时更新）。
     lock_nics: (Vec<String>, Vec<String>),
+    /// 建了现在连着的 utun 虚拟网卡的程序（界面用来提示代理内核以哪个账户运行），以及是按哪些 utun 查的：
+    /// 系统的网络通知很频繁，utun 没有增减时不重新查（要把所有进程打开的套接字看一遍）。
+    tun_owners: (Vec<String>, Vec<TunOwner>),
     /// 锚点的所有权锁，随本对象（进程）存在。
     _lock: std::fs::File,
 }
@@ -155,6 +159,7 @@ impl PfFirewall {
             lock_ifaces: Vec::new(),
             lock_error: None,
             lock_nics: Default::default(),
+            tun_owners: Default::default(),
             _lock: lock,
         })
     }
@@ -164,7 +169,7 @@ impl PfFirewall {
             || self.rules.leak_lock.as_ref().is_some_and(|l| !l.allow_apps.is_empty());
         if apps && !self.warned_allow_apps {
             self.warned_allow_apps = true;
-            log::warn!("macOS pf 不能按程序放行：例外程序、防泄露锁的放行程序不生效，请改用地址（如 VPN 服务器 IP）");
+            log::warn!("macOS pf 不能按程序放行：例外程序、防泄露锁的放行程序不生效，请改用地址（如 VPN 服务器 IP），防泄露锁还可以按账户放行");
         }
     }
 
@@ -196,6 +201,8 @@ impl PfFirewall {
             (Err(e), true) => Some(format!("pf 规则没有装上：{e:#}")),
             _ => None,
         };
+        // 规则变了（例如刚开锁）：建了虚拟网卡的程序重新查一遍
+        self.tun_owners = Default::default();
         self.refresh_nics();
         r
     }
@@ -228,6 +235,11 @@ impl PfFirewall {
             locked.sort();
             exempt.sort();
         }
+        let utuns: Vec<String> = exempt.iter().filter(|n| n.starts_with("utun")).cloned().collect();
+        if utuns != self.tun_owners.0 {
+            let owners = if utuns.is_empty() { Vec::new() } else { tun_owners(&utuns) };
+            self.tun_owners = (utuns, owners);
+        }
         self.lock_nics = (locked, exempt);
     }
 
@@ -237,7 +249,8 @@ impl PfFirewall {
         let mut text = String::new();
         let mut what: Vec<String> = Vec::new();
         if let Some(l) = &self.rules.leak_lock {
-            text = pfrules::render_lock(l, &ifaces);
+            // 「始终阻断 IPv6」时放行的账户只放行 IPv4
+            text = pfrules::render_lock(l, &ifaces, &resolve_users(&l.allow_users), !self.rules.block_ipv6);
             what.push(format!("防泄露锁（{}）", l.summary()));
         }
         match (self.rules.block_all.as_ref(), self.blocked) {
@@ -282,6 +295,69 @@ impl PfFirewall {
         log::info!("pf 规则已生效：{}", what.join("；"));
         Ok(())
     }
+}
+
+/// 把放行账户（账户名或 uid）查成 uid，去重。系统里没有的账户名跳过并记到日志里：
+/// 规则照样装上（其余的照常放行），而不是因为一个写错的名字让整把锁装不上。
+fn resolve_users(users: &[String]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for u in users {
+        let uid = match u.parse::<u32>() {
+            Ok(n) => Some(n),
+            Err(_) => uid_of(u),
+        };
+        match uid {
+            Some(n) if !out.contains(&n) => out.push(n),
+            Some(_) => {}
+            None => log::warn!("防泄露锁：系统里没有账户 {u:?}，没有放行它"),
+        }
+    }
+    out
+}
+
+fn uid_of(name: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(name).ok()?;
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 4096];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: 缓冲区的长度如实传入；只读取返回的 pw_uid。
+    let rc = unsafe { libc::getpwnam_r(name.as_ptr(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut found) };
+    (rc == 0 && !found.is_null()).then_some(pw.pw_uid)
+}
+
+fn user_name(uid: u32) -> String {
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 4096];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: 同上；pw_name 指向 buf，在 buf 释放前复制出来。
+    unsafe {
+        if libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut found) == 0 && !found.is_null() && !pw.pw_name.is_null() {
+            return std::ffi::CStr::from_ptr(pw.pw_name).to_string_lossy().into_owned();
+        }
+    }
+    uid.to_string()
+}
+
+/// 建了这些 utun 虚拟网卡的程序和运行它们的账户（按网卡名排序、去重）。
+fn tun_owners(utuns: &[String]) -> Vec<TunOwner> {
+    let mut out: Vec<TunOwner> = Vec::new();
+    for (iface, pid) in super::procs::utun_owners() {
+        if !utuns.contains(&iface) {
+            continue;
+        }
+        let Some(uid) = super::procs::process_uid(pid) else { continue };
+        let owner = TunOwner {
+            iface,
+            program: super::procs::process_image_path(pid).unwrap_or_default(),
+            user: user_name(uid),
+            uid,
+        };
+        if !out.contains(&owner) {
+            out.push(owner);
+        }
+    }
+    out.sort_by(|a, b| (&a.iface, &a.program).cmp(&(&b.iface, &b.program)));
+    out
 }
 
 /// 地址能不能承载流量（不是链路本地、未指定地址）：只有 fe80:: 的系统网卡不算连着。
@@ -415,7 +491,8 @@ impl Firewall for PfFirewall {
             None => None,
         };
         let (locked, exempt) = if error.is_none() { self.lock_nics.clone() } else { Default::default() };
-        Some(LeakLockStatus { locked, exempt, error })
+        let tun_owners = if error.is_none() { self.tun_owners.1.clone() } else { Vec::new() };
+        Some(LeakLockStatus { locked, exempt, error, tun_owners })
     }
 
     fn per_app(&self) -> bool {

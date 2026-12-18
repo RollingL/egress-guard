@@ -108,6 +108,13 @@ allow_remote = [
 allow_apps = [
     # 'C:\Program Files\OpenVPN\bin\openvpn.exe',
 ]
+# 物理网卡上放行的账户（账户名或 uid），只有 macOS 生效：pf 分不清程序，只分得清程序以哪个账户运行。
+# TUN 模式的代理内核（sing-box、mihomo 等）以 root 运行，填 "root" 后它连代理服务器、按分流规则直连都不受锁限制；
+# 代价是其他以 root 运行的系统后台程序在 VPN 断开时也能直接联网。只放行往外发起的 TCP / UDP 连接；
+# ipv6.mode 为 block（默认）时只放行 IPv4
+allow_users = [
+    # "root",
+]
 
 [ui]
 # 界面外观：system（跟随系统）/ light（浅色）/ dark（深色）。命令行版本忽略此项

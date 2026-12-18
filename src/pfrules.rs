@@ -96,7 +96,8 @@ pub fn lock_interfaces(present: &[String], exclude: &[String]) -> Vec<String> {
 }
 
 /// 生成防泄露锁的规则文本。`ifaces` 是要锁的网卡名（见 [`lock_interfaces`]）；为空时返回空文本。
-/// `uids` 是放行账户（`allow_users`）查出来的 uid。
+/// `uids` 是放行账户（`allow_users`）查出来的 uid；`users_v6` 为 false 时这些账户只放行 IPv4
+/// （设置里「始终阻断 IPv6」时：代理的直连也不该用真实的 IPv6 地址出去）。
 ///
 /// 在这些网卡上：
 ///
@@ -111,7 +112,7 @@ pub fn lock_interfaces(present: &[String], exclude: &[String]) -> Vec<String> {
 ///
 /// 本工具的出口 IP 检测（以 `nobody` 运行）在这些网卡上同样不放行：VPN 没连上时检测不到出口，
 /// 而不是用真实 IP 去问检测服务。pf 不能按程序区分，`allow_apps` 在这里不生效。
-pub fn render_lock(policy: &LeakLockPolicy, ifaces: &[String], uids: &[u32]) -> String {
+pub fn render_lock(policy: &LeakLockPolicy, ifaces: &[String], uids: &[u32], users_v6: bool) -> String {
     if ifaces.is_empty() {
         return String::new();
     }
@@ -125,6 +126,7 @@ pub fn render_lock(policy: &LeakLockPolicy, ifaces: &[String], uids: &[u32]) -> 
         line(&format!("table <{LOCK_TABLE}> {{ {} }}", nets.join(", ")));
     }
     let users = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+    let af = if users_v6 { "" } else { "inet " };
     // 每块网卡一段，同一块网卡的规则挨在一起：pf 遇到网卡不符的规则会直接跳到下一段，
     // 别的网卡（VPN / TUN）上的包每段只比一次，不用把全部规则挨条比一遍
     for on in ifaces {
@@ -150,8 +152,8 @@ pub fn render_lock(policy: &LeakLockPolicy, ifaces: &[String], uids: &[u32]) -> 
             line(&format!("pass in quick on {on} from <{LOCK_TABLE}> to any no state"));
         }
         if !uids.is_empty() {
-            line(&format!("pass out quick on {on} proto tcp from any to any user {{ {users} }} flags S/SA keep state"));
-            line(&format!("pass out quick on {on} proto udp from any to any user {{ {users} }} keep state"));
+            line(&format!("pass out quick on {on} {af}proto tcp from any to any user {{ {users} }} flags S/SA keep state"));
+            line(&format!("pass out quick on {on} {af}proto udp from any to any user {{ {users} }} keep state"));
         }
         line(&format!("block return out quick on {on} all"));
         line(&format!("block drop in quick on {on} all"));
@@ -354,7 +356,7 @@ mod tests {
             allow_remote: vec!["198.51.100.7/32".parse().unwrap(), "2001:db8::1/128".parse().unwrap()],
             ..Default::default()
         };
-        let text = render_lock(&p, &ifaces, &[]);
+        let text = render_lock(&p, &ifaces, &[], true);
         let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
         assert_eq!(lines[0], "table <egress_guard_lock> { 198.51.100.7/32, 2001:db8::1/128 }");
         // 每条规则都带 quick，并且限定在某一块被锁的网卡上：VPN / TUN、回环上的流量一条也不匹配
@@ -390,7 +392,7 @@ mod tests {
     fn lock_passes_listed_accounts_outbound_only() {
         let ifaces = names(&["en0", "en1"]);
         // 放行 root（代理内核）：名单可以是空的，代理自己连服务器、按分流规则直连都靠这两条
-        let text = render_lock(&LeakLockPolicy::default(), &ifaces, &[0]);
+        let text = render_lock(&LeakLockPolicy::default(), &ifaces, &[0], true);
         for iface in ["en0", "en1"] {
             let rules = block_of(&text, iface);
             let n = rules.len();
@@ -402,29 +404,35 @@ mod tests {
             assert!(!rules.iter().any(|l| l.starts_with("pass in") && l.contains("user")), "{text}");
         }
         // 多个账户写在同一条里
-        let two = render_lock(&LeakLockPolicy::default(), &ifaces, &[0, 501]);
+        let two = render_lock(&LeakLockPolicy::default(), &ifaces, &[0, 501], true);
         assert!(two.contains("user { 0, 501 } flags S/SA keep state"), "{two}");
+        // 「始终阻断 IPv6」时这些账户只放行 IPv4：两条都限定 inet，IPv6 落到后面的兜底拦截
+        let v4 = render_lock(&LeakLockPolicy::default(), &ifaces, &[0], false);
+        let users: Vec<&str> = v4.lines().filter(|l| l.contains("user")).collect();
+        assert_eq!(users.len(), 4);
+        assert!(users.iter().all(|l| l.contains(" inet proto ")), "{v4}");
+        assert!(text.lines().filter(|l| l.contains("user")).all(|l| !l.contains("inet")));
     }
 
     #[test]
     fn lock_rules_with_lan_and_empty_list() {
         let ifaces = names(&["en0"]);
         // 开了局域网：私有网段进表
-        let lan = render_lock(&LeakLockPolicy { allow_lan: true, ..Default::default() }, &ifaces, &[]);
+        let lan = render_lock(&LeakLockPolicy { allow_lan: true, ..Default::default() }, &ifaces, &[], true);
         assert!(lan.contains("table <egress_guard_lock> { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"), "{lan}");
         assert!(lan.contains("fe80::/10"));
         // 名单是空的：没有表，也没有按地址放行的规则，只剩 DHCP、邻居发现和兜底阻断
-        let empty = render_lock(&LeakLockPolicy::default(), &ifaces, &[]);
+        let empty = render_lock(&LeakLockPolicy::default(), &ifaces, &[], true);
         assert!(!empty.contains("table") && !empty.contains(LOCK_TABLE), "{empty}");
         assert!(empty.ends_with("block return out quick on en0 all\nblock drop in quick on en0 all\n"));
         // 没有可锁的网卡时不生成规则
-        assert!(render_lock(&LeakLockPolicy::default(), &[], &[0]).is_empty());
+        assert!(render_lock(&LeakLockPolicy::default(), &[], &[0], true).is_empty());
     }
 
     #[test]
     fn lock_goes_before_block_all() {
         // 锁在前、全局断网在后：物理网卡上的流量由锁决定，全局断网对检测进程、DNS 的放行轮不到它们
-        let lock = render_lock(&LeakLockPolicy::default(), &names(&["en0"]), &[]);
+        let lock = render_lock(&LeakLockPolicy::default(), &names(&["en0"]), &[], true);
         let all = render(&BlockAllPolicy { allow_dns: true, ..Default::default() });
         let text = format!("{lock}{all}");
         let pos = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("缺少 {needle}"));

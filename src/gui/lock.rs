@@ -21,7 +21,8 @@ mod text {
     pub const LOCKED_SUB: &str = "物理网卡：只放行下面列出的连接";
     pub const EXEMPT_SUB: &str = "VPN / TUN 等虚拟网卡：不受锁影响";
     pub const NICS_HINT: &str = "名字是 en 加数字的网卡（en0、en1 …）都算物理网卡：Wi-Fi、网线、USB 或雷雳网卡、iPhone USB 共享网络。";
-    pub const ADDR_HINT: &str = "填 VPN 或代理服务器的 IP。服务器是域名时，还要把用来解析它的 DNS 服务器的 IP 也加进来，否则连不上。";
+    pub const ADDR_HINT: &str = "填 VPN 或代理服务器的 IP。服务器是域名时，还要把用来解析它的 DNS 服务器的 IP 也加进来，否则连不上。\
+        用 TUN 模式的代理软件（节点多、IP 常变）时，更省事的做法是打开上面的「放行以 root 运行的程序」，不用逐个填服务器地址。";
 }
 
 /// Windows 的说明文字（WFP）。其他平台只用来预览界面，也用这一份。
@@ -35,6 +36,27 @@ mod text {
     pub const EXEMPT_SUB: &str = "VPN / TUN 等虚拟网卡：不受锁影响";
     pub const NICS_HINT: &str = "除了识别为 VPN / TUN 的虚拟网卡以外，其余网卡都会上锁。";
     pub const ADDR_HINT: &str = "填 VPN 或代理服务器的 IP。服务器是域名时，还要把用来解析它的 DNS 服务器的 IP 也加进来；也可以把 VPN / 代理客户端加为上面的放行程序。";
+}
+
+/// 能不能按账户放行（macOS 的 pf 分不清程序，只分得清程序以哪个账户运行）。
+/// Windows 按程序放行，不显示这一节；其他平台只用来预览界面。
+const ALLOW_USERS: bool = !cfg!(windows);
+
+/// 运行本界面的账户（登录账户）：以它运行的代理程序和用户自己的应用分不开，不能单独放行。
+#[cfg(unix)]
+fn my_uid() -> Option<u32> {
+    // SAFETY: getuid 没有参数，也不会失败。
+    Some(unsafe { libc::getuid() })
+}
+
+#[cfg(not(unix))]
+fn my_uid() -> Option<u32> {
+    None
+}
+
+/// 放行账户里的 root（账户名或 uid 0）。
+fn is_root(user: &str) -> bool {
+    user == "root" || user == "0"
 }
 
 /// 这一页的输入状态。
@@ -144,7 +166,8 @@ impl App {
             });
         });
         let l = &self.draft.leak_lock;
-        if l.enabled && l.allow_remote.is_empty() && !(ALLOW_APPS && !l.allow_apps.is_empty()) {
+        let by_program = (ALLOW_APPS && !l.allow_apps.is_empty()) || (ALLOW_USERS && !l.allow_users.is_empty());
+        if l.enabled && l.allow_remote.is_empty() && !by_program {
             ui.add_space(4.0);
             let body = if l.allow_lan {
                 "保存后物理网卡上只能连局域网，VPN 也连不上它的服务器。请先在下面添加 VPN 或代理服务器的地址。"
@@ -213,6 +236,9 @@ impl App {
         if ALLOW_APPS {
             self.lock_apps(ui, p);
         }
+        if ALLOW_USERS {
+            self.lock_users(ui, p, &s);
+        }
 
         theme::section(ui, p, &format!("放行地址 {} 条", self.draft.leak_lock.allow_remote.len()));
         // 全局断网的例外地址里还没加进来的：多数人两边填的是同一批 VPN 服务器，给一个一键导入
@@ -268,6 +294,94 @@ impl App {
             }
         }
         theme::footnote(ui, p, text::ADDR_HINT);
+    }
+
+    /// 放行代理程序（macOS）：按账户放行，并列出建了 VPN / TUN 虚拟网卡的程序，让用户知道该放行哪个账户。
+    fn lock_users(&mut self, ui: &mut egui::Ui, p: &Palette, s: &Status) {
+        theme::section(ui, p, "放行代理程序");
+        let mut root = self.draft.leak_lock.allow_users.iter().any(|u| is_root(u));
+        let was_root = root;
+        let mut remove = None;
+        theme::card(ui, p, |ui| {
+            theme::row(
+                ui,
+                p,
+                "放行以 root 运行的程序",
+                Some("TUN 模式的代理内核（sing-box、mihomo 等）以 root 运行。打开后它连代理服务器、按分流规则直连都不受锁限制"),
+                |ui| {
+                    theme::toggle(ui, p, &mut root);
+                },
+            );
+            for (i, user) in self.draft.leak_lock.allow_users.iter().enumerate().filter(|(_, u)| !is_root(u)) {
+                theme::hairline(ui, p);
+                theme::row(ui, p, &format!("账户 {user}"), Some("以这个账户运行的程序不受锁限制"), |ui| {
+                    if theme::minus_button(ui, p).on_hover_text("移除").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+        });
+        if let Some(i) = remove {
+            self.draft.leak_lock.allow_users.remove(i);
+        }
+        if root != was_root {
+            let list = &mut self.draft.leak_lock.allow_users;
+            list.retain(|u| !is_root(u));
+            if root {
+                list.insert(0, "root".to_owned());
+            }
+        }
+
+        // 建了 VPN / TUN 虚拟网卡的程序（锁生效时由后台报告）：以哪个账户运行、放行了没有
+        let owners = match s.leak_lock.as_ref().filter(|st| self.applied.leak_lock.enabled && st.active()) {
+            Some(st) => st.tun_owners.clone(),
+            None => Vec::new(),
+        };
+        let me = my_uid();
+        let mut add = None;
+        if !owners.is_empty() {
+            ui.add_space(6.0);
+            theme::card(ui, p, |ui| {
+                for (i, o) in owners.iter().enumerate() {
+                    if i > 0 {
+                        theme::hairline(ui, p);
+                    }
+                    let name = if o.program.is_empty() { "未知程序".to_owned() } else { exe_name(&o.program) };
+                    let sub = format!("建了虚拟网卡 {}，以账户 {} 运行", o.iface, o.user);
+                    theme::row(ui, p, &shorten(&name, 40), Some(&sub), |ui| {
+                        if o.allowed_by(&self.applied.leak_lock.allow_users) && o.allowed_by(&self.draft.leak_lock.allow_users) {
+                            theme::chip(ui, p.green, "已放行");
+                        } else if o.allowed_by(&self.draft.leak_lock.allow_users) {
+                            theme::chip(ui, p.accent, "保存后放行");
+                        } else if Some(o.uid) == me {
+                            theme::chip(ui, p.orange, "无法单独放行").on_hover_text(
+                                "它和你平时用的应用是同一个账户，防火墙分不开它们：放行这个账户就等于不锁。",
+                            );
+                        } else if theme::text_button(ui, p.accent, "放行这个账户").on_hover_text(&o.program).clicked() {
+                            add = Some(if crate::leaklock::valid_user(&o.user) { o.user.clone() } else { o.uid.to_string() });
+                        }
+                    });
+                }
+            });
+        }
+        if let Some(user) = add {
+            let list = &mut self.draft.leak_lock.allow_users;
+            if !list.contains(&user) {
+                list.push(user);
+            }
+        }
+        let mut note = String::from(
+            "macOS 的防火墙只认得程序是用哪个账户运行的，分不清具体是哪个程序。放行 root 以后，其他以 root 运行的系统后台程序\
+             （如苹果推送、系统更新）在 VPN 断开时也能直接联网；你自己打开的应用（浏览器、聊天、下载软件）用的是登录账户，仍然被锁住。\
+             只放行往外发起的连接，别人从物理网卡连进来的照样拦。IPv6 设置为「始终阻断」时（默认），这些账户也只放行 IPv4。",
+        );
+        if owners.iter().any(|o| Some(o.uid) == me && !is_root(&o.user)) {
+            note.push_str(
+                "上面标着「无法单独放行」的程序和你的应用是同一个账户，它按分流规则直连的流量会被锁拦住：\
+                 可以换用内核以 root 运行的版本（带系统扩展或后台服务的版本），或者把要直连的地址填到放行地址里。",
+            );
+        }
+        theme::footnote(ui, p, &note);
     }
 
     /// 放行程序（只有能按程序区分的平台显示）。
@@ -351,5 +465,11 @@ mod tests {
         assert_eq!(summary(true, &ok), ("已锁住 en0、en1".to_owned(), false));
         let none = Status { running: true, leak_lock: Some(LeakLockStatus::default()), ..Default::default() };
         assert_eq!(summary(true, &none), ("已开启，现在没有连着的物理网卡".to_owned(), false));
+    }
+
+    #[test]
+    fn root_account_by_name_or_uid() {
+        assert!(is_root("root") && is_root("0"));
+        assert!(!is_root("501") && !is_root("nobody") && !is_root("Root"));
     }
 }
