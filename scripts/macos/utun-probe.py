@@ -45,7 +45,7 @@ def main():
     tun.connect("com.apple.net.utun_control")
     name = tun.getsockopt(socket.SYSPROTO_CONTROL, UTUN_OPT_IFNAME, 16).rstrip(b"\0").decode()
     subprocess.check_call(["ifconfig", name, "inet", "10.203.0.1", "10.203.0.2", "up"])
-    subprocess.check_call(["route", "-q", "-n", "add", "-host", TARGET, "-interface", name])
+    subprocess.check_call(["route", "-q", "-n", "add", "-host", TARGET, "-interface", name], stdout=subprocess.DEVNULL)
     try:
         print(probe(tun, name), flush=True)
         time.sleep(HOLD)

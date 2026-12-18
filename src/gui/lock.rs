@@ -345,7 +345,7 @@ mod tests {
         // 生效：列出锁住的网卡（同时连着 Wi-Fi 和网线时两块都在）
         let ok = Status {
             running: true,
-            leak_lock: Some(LeakLockStatus { locked: vec!["en0".into(), "en1".into()], exempt: vec!["utun4".into()], error: None }),
+            leak_lock: Some(LeakLockStatus { locked: vec!["en0".into(), "en1".into()], exempt: vec!["utun4".into()], ..Default::default() }),
             ..Default::default()
         };
         assert_eq!(summary(true, &ok), ("已锁住 en0、en1".to_owned(), false));

@@ -50,14 +50,14 @@ RULES=$(sudo pfctl -a $A -s rules 2>/dev/null)
 TABLE=$(sudo pfctl -a $A -t egress_guard_lock -T show 2>/dev/null)
 flush
 echo "名单内 1.1.1.1: $R1"; echo "名单外 1.0.0.1: $R2"; echo "名单外 93.184.215.14: $R3"; echo "utun: $U"; echo "回环: $LO"; echo "DNS 8.8.8.8: $DNS"
-echo "$RULES" | head -60; echo "规则 $(echo "$RULES" | wc -l) 条"; echo "表: $TABLE"
+echo "$RULES" | head -40; echo "规则 $(echo "$RULES" | wc -l) 条"; echo "表: $TABLE"
 [[ "$R1" == 0\ * ]] || fail "名单内的地址连不上"
 [[ "$R2" != 0\ * ]] || fail "名单外的地址仍能连上"
 [[ "$U" == passed* ]] || fail "utun 上的流量被拦了"
 [[ "$LO" == ok ]] || fail "回环被拦了"
 echo "$RULES" | grep -q 'on en15 ' || fail "规则里没有预先锁住 en15"
 echo "$RULES" | grep -q 'on en17 ' || fail "规则里没有 en17"
-echo "清空后: 1.0.0.1 $(try https://1.0.0.1)；表 $(sudo pfctl -a $A -s Tables 2>/dev/null | tr '\n' ' ')"
+echo "清空后: 1.0.0.1 $(try https://1.0.0.1); 表 $(sudo pfctl -a $A -s Tables 2>/dev/null | tr '\n' ' ')"
 
 echo "==== 锁 + 全局断网 ===="
 load lock-blocked.conf || fail "装入 lock-blocked.conf 失败"
@@ -83,7 +83,7 @@ GW=$(route -n get default | awk '/gateway/{print $2}')
 load lock-lan.conf || fail "装入 lock-lan.conf 失败"
 P=$(ping -c 1 -t 2 "$GW" >/dev/null 2>&1; echo $?); R1=$(try https://1.1.1.1)
 flush
-echo "网关 $GW ping: $P；1.1.1.1: $R1"
+echo "网关 ${GW} ping: ${P}; 1.1.1.1: ${R1}"
 
 echo "==== 放行 root 账户（名单为空）===="
 id; id daemon

@@ -73,9 +73,6 @@ pub const LOCK_STATIC: u32 = 16;
 /// 防泄露锁的放行地址表（锚点内的表；规则清空后没有规则引用它，内核会自动删掉）。
 pub const LOCK_TABLE: &str = "egress_guard_lock";
 
-/// 规则里代表「被锁住的网卡」的宏。
-const LOCK_IF: &str = "eg_lock_if";
-
 /// 是不是物理网卡的名字：`en` 加数字。macOS 上 Wi-Fi、有线网、USB / 雷雳网卡、iPhone USB 共享网络、
 /// 蓝牙共享网络都是这一类；VPN / TUN（utun、ipsec、ppp）、AirDrop（awdl、llw）、虚拟机网桥（bridge、vmenet）
 /// 和回环（lo0）不是。
@@ -118,45 +115,47 @@ pub fn render_lock(policy: &LeakLockPolicy, ifaces: &[String], uids: &[u32]) -> 
     if ifaces.is_empty() {
         return String::new();
     }
-    let on = format!("${LOCK_IF}");
     let mut s = String::from("# egress-guard：防泄露锁，这些网卡上只放行名单里的地址\n");
     let mut line = |l: &str| {
         s.push_str(l);
         s.push('\n');
     };
-    line(&format!("{LOCK_IF} = \"{{ {} }}\"", ifaces.join(", ")));
     let nets: Vec<String> = policy.nets().iter().map(|n| n.to_string()).collect();
     if !nets.is_empty() {
         line(&format!("table <{LOCK_TABLE}> {{ {} }}", nets.join(", ")));
     }
-    line(&format!(
-        "pass out quick on {on} inet proto udp from any port {DHCP_V4_CLIENT_PORT} to any port {DHCP_V4_SERVER_PORT} no state"
-    ));
-    line(&format!(
-        "pass in quick on {on} inet proto udp from any port {DHCP_V4_SERVER_PORT} to any port {DHCP_V4_CLIENT_PORT} no state"
-    ));
-    line(&format!(
-        "pass out quick on {on} inet6 proto udp from any port {DHCP_V6_CLIENT_PORT} to any port {DHCP_V6_SERVER_PORT} no state"
-    ));
-    line(&format!(
-        "pass in quick on {on} inet6 proto udp from any port {DHCP_V6_SERVER_PORT} to any port {DHCP_V6_CLIENT_PORT} no state"
-    ));
-    line(&format!(
-        "pass quick on {on} inet6 proto ipv6-icmp all icmp6-type {{ routersol, routeradv, neighbrsol, neighbradv }} no state"
-    ));
-    line(&format!("pass in quick on {on} inet proto icmp all icmp-type unreach no state"));
-    line(&format!("pass in quick on {on} inet6 proto ipv6-icmp all icmp6-type {{ unreach, toobig }} no state"));
-    if !nets.is_empty() {
-        line(&format!("pass out quick on {on} from any to <{LOCK_TABLE}> no state"));
-        line(&format!("pass in quick on {on} from <{LOCK_TABLE}> to any no state"));
+    let users = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+    // 每块网卡一段，同一块网卡的规则挨在一起：pf 遇到网卡不符的规则会直接跳到下一段，
+    // 别的网卡（VPN / TUN）上的包每段只比一次，不用把全部规则挨条比一遍
+    for on in ifaces {
+        line(&format!(
+            "pass out quick on {on} inet proto udp from any port {DHCP_V4_CLIENT_PORT} to any port {DHCP_V4_SERVER_PORT} no state"
+        ));
+        line(&format!(
+            "pass in quick on {on} inet proto udp from any port {DHCP_V4_SERVER_PORT} to any port {DHCP_V4_CLIENT_PORT} no state"
+        ));
+        line(&format!(
+            "pass out quick on {on} inet6 proto udp from any port {DHCP_V6_CLIENT_PORT} to any port {DHCP_V6_SERVER_PORT} no state"
+        ));
+        line(&format!(
+            "pass in quick on {on} inet6 proto udp from any port {DHCP_V6_SERVER_PORT} to any port {DHCP_V6_CLIENT_PORT} no state"
+        ));
+        line(&format!(
+            "pass quick on {on} inet6 proto ipv6-icmp all icmp6-type {{ routersol, routeradv, neighbrsol, neighbradv }} no state"
+        ));
+        line(&format!("pass in quick on {on} inet proto icmp all icmp-type unreach no state"));
+        line(&format!("pass in quick on {on} inet6 proto ipv6-icmp all icmp6-type {{ unreach, toobig }} no state"));
+        if !nets.is_empty() {
+            line(&format!("pass out quick on {on} from any to <{LOCK_TABLE}> no state"));
+            line(&format!("pass in quick on {on} from <{LOCK_TABLE}> to any no state"));
+        }
+        if !uids.is_empty() {
+            line(&format!("pass out quick on {on} proto tcp from any to any user {{ {users} }} flags S/SA keep state"));
+            line(&format!("pass out quick on {on} proto udp from any to any user {{ {users} }} keep state"));
+        }
+        line(&format!("block return out quick on {on} all"));
+        line(&format!("block drop in quick on {on} all"));
     }
-    if !uids.is_empty() {
-        let users = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
-        line(&format!("pass out quick on {on} proto tcp from any to any user {{ {users} }} flags S/SA keep state"));
-        line(&format!("pass out quick on {on} proto udp from any to any user {{ {users} }} keep state"));
-    }
-    line(&format!("block return out quick on {on} all"));
-    line(&format!("block drop in quick on {on} all"));
     s
 }
 
@@ -342,6 +341,12 @@ mod tests {
         assert_eq!(list.len(), LOCK_STATIC as usize);
     }
 
+    /// 规则文本里某块网卡那一段的规则（pass / block 开头的行）。
+    fn block_of<'a>(text: &'a str, iface: &str) -> Vec<&'a str> {
+        let on = format!(" quick on {iface} ");
+        text.lines().filter(|l| (l.starts_with("pass") || l.starts_with("block")) && l.contains(&on)).collect()
+    }
+
     #[test]
     fn lock_rules_only_touch_locked_interfaces() {
         let ifaces = names(&["en0", "en1"]);
@@ -351,24 +356,31 @@ mod tests {
         };
         let text = render_lock(&p, &ifaces, &[]);
         let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
-        assert_eq!(lines[0], "eg_lock_if = \"{ en0, en1 }\"");
-        assert_eq!(lines[1], "table <egress_guard_lock> { 198.51.100.7/32, 2001:db8::1/128 }");
-        // 每条规则都带 quick，并且限定在被锁的网卡上：VPN / TUN、回环上的流量一条也不匹配
-        let rules = &lines[2..];
-        assert!(rules.iter().all(|l| l.contains(" quick on $eg_lock_if ")), "{text}");
+        assert_eq!(lines[0], "table <egress_guard_lock> { 198.51.100.7/32, 2001:db8::1/128 }");
+        // 每条规则都带 quick，并且限定在某一块被锁的网卡上：VPN / TUN、回环上的流量一条也不匹配
+        let rules = &lines[1..];
+        assert!(rules.iter().all(|l| l.contains(" quick on en0 ") || l.contains(" quick on en1 ")), "{text}");
         assert!(!text.contains("lo0") && !text.contains("utun"));
+        // 每块网卡一段，段内的规则一样；同一块网卡的规则挨在一起（pf 才能按网卡整段跳过）
+        let (en0, en1) = (block_of(&text, "en0"), block_of(&text, "en1"));
+        assert_eq!(en0.len() + en1.len(), rules.len());
+        assert_eq!(&rules[..en0.len()], &en0[..]);
+        assert_eq!(en0.iter().map(|l| l.replace(" on en0 ", " on en1 ")).collect::<Vec<_>>(), en1);
         // 名单里的地址双向放行，不建立状态（开锁前就连着的 VPN 连接不会断）
-        assert!(text.contains("pass out quick on $eg_lock_if from any to <egress_guard_lock> no state"));
-        assert!(text.contains("pass in quick on $eg_lock_if from <egress_guard_lock> to any no state"));
+        assert!(en0.contains(&"pass out quick on en0 from any to <egress_guard_lock> no state"));
+        assert!(en0.contains(&"pass in quick on en0 from <egress_guard_lock> to any no state"));
         // DHCP、邻居发现始终放行
-        assert!(text.contains("pass out quick on $eg_lock_if inet proto udp from any port 68 to any port 67 no state"));
-        assert!(text.contains("pass in quick on $eg_lock_if inet6 proto udp from any port 547 to any port 546 no state"));
+        assert!(en0.contains(&"pass out quick on en0 inet proto udp from any port 68 to any port 67 no state"));
+        assert!(en0.contains(&"pass in quick on en0 inet6 proto udp from any port 547 to any port 546 no state"));
         assert!(text.contains("neighbrsol"));
-        // 其余：出去的立即拒绝，进来的丢弃，排在最后
-        assert_eq!(rules[rules.len() - 2], "block return out quick on $eg_lock_if all");
-        assert_eq!(rules[rules.len() - 1], "block drop in quick on $eg_lock_if all");
+        // 其余：出去的立即拒绝，进来的丢弃，排在每一段的最后
+        for b in [&en0, &en1] {
+            assert!(b[b.len() - 2].starts_with("block return out quick on en") && b[b.len() - 2].ends_with(" all"));
+            assert!(b[b.len() - 1].starts_with("block drop in quick on en") && b[b.len() - 1].ends_with(" all"));
+            assert_eq!(b.iter().filter(|l| l.starts_with("block")).count(), 2);
+        }
         // 本工具的出口检测、DNS 都不放行；没开局域网时不放行私有网段
-        assert!(!text.contains("user nobody") && !text.contains("port 53") && !text.contains("192.168.0.0/16"));
+        assert!(!text.contains("port 53") && !text.contains("192.168.0.0/16"));
         assert!(rules.iter().filter(|l| l.starts_with("pass out")).all(|l| l.contains("port 67") || l.contains("port 547") || l.contains(LOCK_TABLE)));
         // 没有放行账户时，没有按账户放行的规则，也没有带状态的规则
         assert!(!text.contains("user") && !text.contains("keep state"));
@@ -379,16 +391,16 @@ mod tests {
         let ifaces = names(&["en0", "en1"]);
         // 放行 root（代理内核）：名单可以是空的，代理自己连服务器、按分流规则直连都靠这两条
         let text = render_lock(&LeakLockPolicy::default(), &ifaces, &[0]);
-        let rules: Vec<&str> = text.lines().filter(|l| l.starts_with("pass") || l.starts_with("block")).collect();
-        let n = rules.len();
-        assert_eq!(rules[n - 4], "pass out quick on $eg_lock_if proto tcp from any to any user { 0 } flags S/SA keep state");
-        assert_eq!(rules[n - 3], "pass out quick on $eg_lock_if proto udp from any to any user { 0 } keep state");
-        assert_eq!(rules[n - 2], "block return out quick on $eg_lock_if all");
-        assert_eq!(rules[n - 1], "block drop in quick on $eg_lock_if all");
-        // 只放行往外发起的：没有按账户放行进来的规则，别人连不进这些账户的程序
-        assert!(!rules.iter().any(|l| l.starts_with("pass in") && l.contains("user")), "{text}");
-        // 仍然限定在被锁的网卡上
-        assert!(rules.iter().all(|l| l.contains(" quick on $eg_lock_if ")));
+        for iface in ["en0", "en1"] {
+            let rules = block_of(&text, iface);
+            let n = rules.len();
+            assert_eq!(rules[n - 4], format!("pass out quick on {iface} proto tcp from any to any user {{ 0 }} flags S/SA keep state"));
+            assert_eq!(rules[n - 3], format!("pass out quick on {iface} proto udp from any to any user {{ 0 }} keep state"));
+            assert_eq!(rules[n - 2], format!("block return out quick on {iface} all"));
+            assert_eq!(rules[n - 1], format!("block drop in quick on {iface} all"));
+            // 只放行往外发起的：没有按账户放行进来的规则，别人连不进这些账户的程序
+            assert!(!rules.iter().any(|l| l.starts_with("pass in") && l.contains("user")), "{text}");
+        }
         // 多个账户写在同一条里
         let two = render_lock(&LeakLockPolicy::default(), &ifaces, &[0, 501]);
         assert!(two.contains("user { 0, 501 } flags S/SA keep state"), "{two}");
@@ -404,8 +416,8 @@ mod tests {
         // 名单是空的：没有表，也没有按地址放行的规则，只剩 DHCP、邻居发现和兜底阻断
         let empty = render_lock(&LeakLockPolicy::default(), &ifaces, &[]);
         assert!(!empty.contains("table") && !empty.contains(LOCK_TABLE), "{empty}");
-        assert!(empty.ends_with("block return out quick on $eg_lock_if all\nblock drop in quick on $eg_lock_if all\n"));
-        // 没有可锁的网卡时不生成规则（不会出现空的网卡列表）
+        assert!(empty.ends_with("block return out quick on en0 all\nblock drop in quick on en0 all\n"));
+        // 没有可锁的网卡时不生成规则
         assert!(render_lock(&LeakLockPolicy::default(), &[], &[0]).is_empty());
     }
 
@@ -416,9 +428,9 @@ mod tests {
         let all = render(&BlockAllPolicy { allow_dns: true, ..Default::default() });
         let text = format!("{lock}{all}");
         let pos = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("缺少 {needle}"));
-        assert!(pos("block return out quick on $eg_lock_if all") < pos("pass quick on lo0 all no state"));
-        assert!(pos("block drop in quick on $eg_lock_if all") < pos("user nobody"));
-        assert!(pos("block drop in quick on $eg_lock_if all") < pos("port 53"));
+        assert!(pos("block return out quick on en0 all") < pos("pass quick on lo0 all no state"));
+        assert!(pos("block drop in quick on en0 all") < pos("user nobody"));
+        assert!(pos("block drop in quick on en0 all") < pos("port 53"));
         assert!(text.ends_with("block drop out quick all\nblock drop in quick all\n"));
     }
 
