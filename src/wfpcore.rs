@@ -11,6 +11,13 @@
 //!
 //! 同一子层内按权重裁决：受控应用阻断（15）> 例外放行（8）> 兜底阻断（0），
 //! 因此受控应用在全局断网时也不享受局域网等例外。
+//!
+//! 防泄露锁（[`Sub::Lock`]）放在另一个子层里，与阻断/放行状态无关，开着就一直生效：
+//! 兜底阻断全部连接，只放行回环、DHCP、IPv6 邻居发现、名单里的地址和程序，以及识别为 VPN/TUN 的网卡
+//! （按网卡 LUID 放行）。WFP 里每个子层各自裁决，任何一个子层阻断，连接就被阻断：
+//! 主子层的例外（局域网、DNS、本工具自身）穿不过锁，锁的放行也解除不了受控应用的阻断。
+//! 没被识别为 VPN 的网卡（包括之后新出现的）默认都在锁里；网卡有变化时只重装锁的这一组过滤器，
+//! 新旧两组在同一个事务里替换，中间没有空档。
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -24,6 +31,8 @@ use crate::blockall::{
 };
 use crate::controller::{Firewall, Rules};
 use crate::discovery::normalize_path;
+use crate::leaklock::{LeakLockPolicy, LeakLockStatus};
+use crate::leaktest::ifaces::Adapter;
 
 /// 一个 ALE 层。`index` 对应 Windows 上的层 GUID（见 `win::wfp`）。
 #[derive(Debug)]
@@ -71,6 +80,10 @@ pub enum Filter<'a> {
     BlockAll,
     /// 按程序阻断或放行。
     App { path: &'a Path, permit: bool },
+    /// 放行 IPv6 邻居发现（ICMPv6 类型 133–137：路由器请求/通告、邻居请求/通告、重定向），只用在 IPv6 层。
+    Ndp,
+    /// 放行本地接口是这些网卡（LUID）的连接（不为空）。
+    Interfaces(&'a [u64]),
 }
 
 impl Filter<'_> {
@@ -95,7 +108,102 @@ impl Filter<'_> {
             Filter::BlockAll => "block all",
             Filter::App { permit: true, .. } => "allow app",
             Filter::App { permit: false, .. } => "block app",
+            Filter::Ndp => "allow ndp",
+            Filter::Interfaces(_) => "allow interfaces",
         }
+    }
+}
+
+/// 过滤器所在的子层。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sub {
+    /// 按出口 IP 阻断：受控应用、全局断网和它们的例外。
+    Main,
+    /// 防泄露锁。
+    Lock,
+}
+
+/// ICMPv6 邻居发现的消息类型。
+pub const NDP_TYPES: [u16; 5] = [133, 134, 135, 136, 137];
+
+/// Windows 接口类型：拨号/PPP（内置 VPN 和 PPPoE 宽带拨号都是这个类型）。
+pub const IF_TYPE_PPP: u32 = 23;
+
+/// 本机的一块网卡（防泄露锁用；包括没连上的，不含回环）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Nic {
+    /// 接口 LUID（WFP 按它匹配本地接口）。
+    pub luid: u64,
+    /// 友好名称（「以太网」「WLAN」「Meta」）。
+    pub name: String,
+    /// 网卡描述（「Intel(R) Ethernet…」「WireGuard Tunnel」）。
+    pub description: String,
+    /// 接口类型（IF_TYPE_*）。
+    pub if_type: u32,
+    /// 系统认定的硬件网卡（有线、Wi-Fi、USB/手机共享、移动宽带、蓝牙等）。查不到时也按硬件处理。
+    pub hardware: bool,
+    /// PPP 类型的网卡是不是系统的 VPN 连接（PPTP、L2TP、SSTP、IKEv2）。不是、或者查不到时为 false：
+    /// 按宽带拨号（PPPoE、调制解调器）处理，那是直接上网的线路。
+    pub ras_vpn: bool,
+    /// 已连接。
+    pub up: bool,
+}
+
+/// 这块网卡不在防泄露锁里：识别为 VPN/TUN 的虚拟网卡，或者用户在「要守护的 VPN 网卡」里列出的虚拟网卡。
+///
+/// 硬件网卡永远上锁；其余没认出来的虚拟网卡也上锁（Hyper-V 外部交换机、网桥、网卡组合这类
+/// 「虚拟但实际走物理线路」的网卡无法和 VPN 区分，宁可多锁）。
+pub fn lock_exempt(n: &Nic, vpn_names: &[String]) -> bool {
+    if n.hardware {
+        return false;
+    }
+    let a = Adapter {
+        name: n.name.clone(),
+        id: String::new(),
+        description: n.description.clone(),
+        if_type: n.if_type,
+        addrs: Vec::new(),
+    };
+    if crate::vpn::named(&a, vpn_names) {
+        return true;
+    }
+    // 宽带拨号（PPPoE）和系统自带的 VPN 都是 PPP 类型：只有确认是 VPN 连接的才不锁
+    if n.if_type == IF_TYPE_PPP && !n.ras_vpn {
+        return false;
+    }
+    crate::vpn::looks_like_vpn(&a)
+}
+
+/// 按当前网卡算出的锁的范围。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct NicView {
+    /// 不上锁的网卡 LUID（排序去重；包括没连上的，连上的那一刻不用等规则更新）。
+    exempt: Vec<u64>,
+    /// 已连接、在锁里的网卡名称（界面显示）。
+    locked_names: Vec<String>,
+    /// 已连接、不在锁里的网卡名称。
+    exempt_names: Vec<String>,
+}
+
+impl NicView {
+    fn of(nics: &[Nic], vpn_names: &[String]) -> Self {
+        let mut v = NicView::default();
+        for n in nics {
+            let exempt = lock_exempt(n, vpn_names);
+            if exempt {
+                v.exempt.push(n.luid);
+            }
+            if n.up {
+                if exempt { &mut v.exempt_names } else { &mut v.locked_names }.push(n.name.clone());
+            }
+        }
+        v.exempt.sort_unstable();
+        v.exempt.dedup();
+        v.locked_names.sort();
+        v.locked_names.dedup();
+        v.exempt_names.sort();
+        v.exempt_names.dedup();
+        v
     }
 }
 
@@ -133,8 +241,10 @@ pub trait Api {
     fn begin(&mut self) -> Result<()>;
     fn commit(&mut self) -> Result<()>;
     fn abort(&mut self);
-    fn add(&mut self, layer: &Layer, filter: &Filter<'_>) -> Result<u64>;
+    fn add(&mut self, sub: Sub, layer: &Layer, filter: &Filter<'_>) -> Result<u64>;
     fn delete(&mut self, id: u64) -> Result<()>;
+    /// 本机的网卡（防泄露锁用）；列不出来时为 None（「不知道」，不是「没有网卡」）。
+    fn nics(&self) -> Option<Vec<Nic>>;
     /// 文件可能存在：只有确认「不存在」才算不存在。权限不足等其他错误照常尝试加规则
     /// （加不上记为失败并重试），而不是当作文件不存在悄悄跳过。
     fn may_exist(&self, p: &Path) -> bool {
@@ -148,6 +258,11 @@ pub trait Api {
 pub struct Fid {
     pub v6: bool,
     pub id: u64,
+}
+
+/// 网卡名称列表，用于日志。
+fn show(names: &[String]) -> String {
+    if names.is_empty() { "（无）".to_owned() } else { names.join("、") }
 }
 
 fn ids(v: &[Fid]) -> impl Iterator<Item = u64> + '_ {
@@ -212,6 +327,26 @@ struct Synced {
     global_applied: bool,
 }
 
+/// 已生效的防泄露锁。
+struct Lock {
+    policy: LeakLockPolicy,
+    view: NicView,
+    ids: Vec<u64>,
+    /// 暂不存在、没有加上放行的程序：出现之后重装。
+    missing: Vec<PathBuf>,
+    /// 有程序的放行添加失败：定时重试。
+    failed: bool,
+    /// 最近一次没能列出网卡：沿用之前的网卡范围（第一次就列不出时没有任何网卡例外），定时重试。
+    nics_unknown: bool,
+}
+
+/// 新加上的防泄露锁过滤器。
+struct LockAdded {
+    ids: Vec<u64>,
+    missing: Vec<PathBuf>,
+    failed: bool,
+}
+
 pub struct Wfp<A: Api> {
     api: A,
     rules: Rules,
@@ -231,6 +366,10 @@ pub struct Wfp<A: Api> {
     retained: HashMap<String, Vec<u64>>,
     /// 同上，全局断网的 IPv6 部分：全局 IPv6 兜底规则没能加上时，留着原全局阻断里 IPv6 层的过滤器。
     retained_global: Option<Vec<u64>>,
+    /// 防泄露锁（已生效时）。
+    lock: Option<Lock>,
+    /// 最近一次装上、更新或解除防泄露锁失败的原因（定时重试）。
+    lock_error: Option<String>,
 }
 
 impl<A: Api> Wfp<A> {
@@ -247,6 +386,8 @@ impl<A: Api> Wfp<A> {
             v6guard: None,
             retained: HashMap::new(),
             retained_global: None,
+            lock: None,
+            lock_error: None,
         }
     }
 
@@ -278,10 +419,10 @@ impl<A: Api> Wfp<A> {
     /// 为单个程序在给定的层上添加过滤器（阻断或放行）。
     /// 任一层失败时删掉已加上的部分，不留半套规则：这时返回 `Ok(Err(..))`，调用方可以跳过这个程序继续；
     /// 清理本身失败时返回外层的 `Err`，调用方必须中止整个事务（否则会提交半套规则）。
-    fn add_app_filters(&mut self, app: &Path, permit: bool, layers: &[&Layer]) -> Result<Result<Vec<Fid>>> {
+    fn add_app_filters(&mut self, sub: Sub, app: &Path, permit: bool, layers: &[&Layer]) -> Result<Result<Vec<Fid>>> {
         let mut added = Vec::with_capacity(layers.len());
         for layer in layers {
-            match self.api.add(layer, &Filter::App { path: app, permit }) {
+            match self.api.add(sub, layer, &Filter::App { path: app, permit }) {
                 Ok(id) => added.push(Fid { v6: layer.v6, id }),
                 Err(e) => {
                     for f in &added {
@@ -310,7 +451,7 @@ impl<A: Api> Wfp<A> {
         remote.extend(policy.allow_remote.iter().copied());
         for layer in layers {
             let mut add = |api: &mut A, f: Filter<'_>| -> Result<()> {
-                added.push(Fid { v6: layer.v6, id: api.add(layer, &f)? });
+                added.push(Fid { v6: layer.v6, id: api.add(Sub::Main, layer, &f)? });
                 Ok(())
             };
             add(&mut self.api, Filter::Loopback)?;
@@ -342,7 +483,7 @@ impl<A: Api> Wfp<A> {
                 missing.push(app);
                 continue;
             }
-            match self.add_app_filters(&app, true, layers)? {
+            match self.add_app_filters(Sub::Main, &app, true, layers)? {
                 Ok(mut v) => {
                     added.append(&mut v);
                     ok_keys.push(key);
@@ -419,7 +560,7 @@ impl<A: Api> Wfp<A> {
                     warnings.push((k.clone(), format!("程序不存在，暂时跳过: {}", app.display())));
                     continue;
                 }
-                match fw.add_app_filters(app, false, &all_layers())? {
+                match fw.add_app_filters(Sub::Main, app, false, &all_layers())? {
                     Ok(v) => {
                         // 整套阻断已经覆盖 IPv6：放行期间保留的那部分在同一个事务里撤掉
                         if let Some(old) = fw.retained.get(k).cloned() {
@@ -558,7 +699,7 @@ impl<A: Api> Wfp<A> {
                     warnings.push((format!("v6:{k}"), format!("程序不存在，暂时跳过: {}", app.display())));
                     continue;
                 }
-                match fw.add_app_filters(app, false, &layers)? {
+                match fw.add_app_filters(Sub::Main, app, false, &layers)? {
                     Ok(v) => {
                         ok_keys.push(format!("v6:{k}"));
                         added.push((k.clone(), ids(&v).collect()));
@@ -688,6 +829,165 @@ impl<A: Api> Wfp<A> {
         Ok(())
     }
 
+    /// 添加防泄露锁的整组过滤器：每一层放行回环、DHCP、（IPv6 层）邻居发现、名单地址、不上锁的网卡，
+    /// 最后兜底阻断；再按程序放行名单里的程序。基础规则失败时返回错误（整个事务回滚）；
+    /// 单个程序失败只跳过它：不存在的记进 missing（等它出现），添加失败的把 failed 记为 true（定时重试）。
+    fn add_lock_filters(
+        &mut self,
+        policy: &LeakLockPolicy,
+        exempt: &[u64],
+        warnings: &mut Vec<(String, String)>,
+        ok_keys: &mut Vec<String>,
+    ) -> Result<LockAdded> {
+        let mut added = Vec::new();
+        let remote = policy.nets();
+        for layer in &LAYERS {
+            let mut add = |api: &mut A, f: Filter<'_>| -> Result<()> {
+                added.push(api.add(Sub::Lock, layer, &f)?);
+                Ok(())
+            };
+            add(&mut self.api, Filter::Loopback)?;
+            let (client, server) = if layer.v6 {
+                (DHCP_V6_CLIENT_PORT, DHCP_V6_SERVER_PORT)
+            } else {
+                (DHCP_V4_CLIENT_PORT, DHCP_V4_SERVER_PORT)
+            };
+            add(&mut self.api, Filter::Dhcp { client, server })?;
+            if layer.v6 {
+                // 没有邻居发现，名单里的 IPv6 地址也连不上
+                add(&mut self.api, Filter::Ndp)?;
+            }
+            let nets: Vec<IpNet> = remote.iter().filter(|n| matches!(n, IpNet::V6(_)) == layer.v6).copied().collect();
+            if !nets.is_empty() {
+                add(&mut self.api, Filter::Remote(&nets))?;
+            }
+            if !exempt.is_empty() {
+                add(&mut self.api, Filter::Interfaces(exempt))?;
+            }
+            add(&mut self.api, Filter::BlockAll)?;
+        }
+
+        let mut missing = Vec::new();
+        let mut failed = false;
+        for app in &policy.allow_apps {
+            let key = format!("lock-allow:{}", normalize_path(app));
+            if !self.api.may_exist(app) {
+                warnings.push((key, format!("防泄露锁允许的程序不存在，暂时跳过: {}", app.display())));
+                missing.push(app.clone());
+                continue;
+            }
+            match self.add_app_filters(Sub::Lock, app, true, &all_layers())? {
+                Ok(v) => {
+                    added.extend(ids(&v));
+                    ok_keys.push(key);
+                }
+                Err(e) => {
+                    failed = true;
+                    warnings.push((key, format!("防泄露锁无法放行程序 {}，稍后重试: {e:#}", app.display())));
+                }
+            }
+        }
+        Ok(LockAdded { ids: added, missing, failed })
+    }
+
+    /// 让防泄露锁与规则、当前的网卡一致（与阻断状态无关）。
+    ///
+    /// 规则或不上锁的网卡变了时，在一个事务里删掉旧的一组、加上新的一组：失败就回滚，原来的锁保持不变。
+    /// 列不出网卡时沿用之前的网卡范围；第一次就列不出时先不给任何网卡例外（全部锁住），定时重试。
+    fn sync_lock(&mut self) -> Result<()> {
+        let Some(policy) = self.rules.leak_lock.clone() else {
+            let Some(old) = self.lock.as_ref().map(|l| l.ids.clone()) else {
+                self.lock_error = None;
+                return Ok(());
+            };
+            return match self.in_transaction(|fw| fw.delete_all(&old)) {
+                Ok(()) => {
+                    log::info!("防泄露锁已解除（移除 {} 个过滤器）", old.len());
+                    self.lock = None;
+                    self.lock_error = None;
+                    Ok(())
+                }
+                Err(e) => {
+                    self.lock_error = Some(format!("防泄露锁没能解除，仍然生效：{e:#}"));
+                    Err(e.context("解除防泄露锁失败"))
+                }
+            };
+        };
+
+        let nics = self.api.nics();
+        let view = match (&nics, &self.lock) {
+            (Some(list), _) => NicView::of(list, &policy.vpn_interfaces),
+            (None, Some(l)) => l.view.clone(),
+            (None, None) => NicView::default(),
+        };
+        let nics_unknown = nics.is_none();
+        let api = &self.api;
+        let stale = match &self.lock {
+            None => true,
+            Some(l) => {
+                l.policy != policy
+                    || l.view.exempt != view.exempt
+                    || l.failed
+                    || l.missing.iter().any(|a| api.may_exist(a))
+            }
+        };
+        if !stale {
+            let l = self.lock.as_mut().expect("上面判断过");
+            if l.view != view {
+                log::info!("防泄露锁：锁住 {}；不受影响 {}", show(&view.locked_names), show(&view.exempt_names));
+                l.view = view;
+            }
+            if nics_unknown && !l.nics_unknown {
+                log::warn!("无法列出网卡，防泄露锁按之前的网卡继续生效");
+            }
+            l.nics_unknown = nics_unknown;
+            self.lock_error = None;
+            return Ok(());
+        }
+
+        let old: Vec<u64> = self.lock.as_ref().map(|l| l.ids.clone()).unwrap_or_default();
+        let mut warnings = Vec::new();
+        let mut ok_keys = Vec::new();
+        let r = self.in_transaction(|fw| {
+            fw.delete_all(&old)?;
+            fw.add_lock_filters(&policy, &view.exempt, &mut warnings, &mut ok_keys)
+        });
+        let added = match r {
+            Ok(a) => a,
+            Err(e) => {
+                self.lock_error = Some(if self.lock.is_some() {
+                    format!("防泄露锁没能按新的设置或网卡更新，仍按之前的规则生效：{e:#}")
+                } else {
+                    format!("防泄露锁没能生效：{e:#}")
+                });
+                return Err(e.context("防泄露锁规则同步失败"));
+            }
+        };
+        self.report(&ok_keys, warnings);
+        if nics_unknown {
+            log::warn!("无法列出网卡：防泄露锁暂时锁住全部网卡（包括 VPN 网卡），稍后重试");
+        }
+        log::info!(
+            "防泄露锁已{}：{} 个过滤器；锁住 {}；不受影响 {}（{}）",
+            if self.lock.is_some() { "更新" } else { "生效" },
+            added.ids.len(),
+            show(&view.locked_names),
+            show(&view.exempt_names),
+            policy.summary()
+        );
+        self.lock = Some(Lock { policy, view, ids: added.ids, missing: added.missing, failed: added.failed, nics_unknown });
+        self.lock_error = None;
+        Ok(())
+    }
+
+    fn lock_needs_retry(&self) -> bool {
+        self.lock_error.is_some()
+            || self.rules.leak_lock.is_some() != self.lock.is_some()
+            || self.lock.as_ref().is_some_and(|l| {
+                l.failed || l.nics_unknown || l.missing.iter().any(|p| self.api.may_exist(p))
+            })
+    }
+
     /// 主动断开现有 IPv4 TCP 连接。全局断网刚生效时断开所有非例外连接，
     /// 否则只断开新加入阻断的受控程序。
     fn kill_connections(&self, s: &Synced, entering_block: bool) {
@@ -778,11 +1078,13 @@ impl<A: Api> Firewall for Wfp<A> {
             || self.v6guard_needs_retry()
             || !self.retained.is_empty()
             || self.retained_global.is_some()
+            || self.lock_needs_retry()
     }
 
     fn set_rules(&mut self, rules: Rules) -> Result<()> {
         self.rules = rules;
-        // 「始终阻断 IPv6」失败不影响主规则的同步，错误最后再返回
+        // 防泄露锁、「始终阻断 IPv6」失败不影响主规则的同步，错误最后再返回
+        let lock = self.sync_lock();
         let v6 = self.sync_v6guard();
         if self.blocked {
             let s = self.sync_filters()?;
@@ -790,7 +1092,31 @@ impl<A: Api> Firewall for Wfp<A> {
         }
         // IPv6 阻断补上之后才撤掉保留的过滤器
         self.release_retained()?;
-        v6
+        lock.and(v6)
+    }
+
+    fn network_changed(&mut self) -> Result<()> {
+        // 只有锁和网卡有关：VPN 网卡新建、被删掉重建时换了 LUID，要重新放行
+        if self.rules.leak_lock.is_none() && self.lock.is_none() {
+            return Ok(());
+        }
+        self.sync_lock()
+    }
+
+    fn leak_lock(&self) -> Option<LeakLockStatus> {
+        self.rules.leak_lock.as_ref()?;
+        Some(match &self.lock {
+            Some(l) => LeakLockStatus {
+                locked: l.view.locked_names.clone(),
+                exempt: l.view.exempt_names.clone(),
+                error: None,
+            },
+            None => LeakLockStatus {
+                locked: Vec::new(),
+                exempt: Vec::new(),
+                error: Some(self.lock_error.clone().unwrap_or_else(|| "防泄露锁还没有生效".to_owned())),
+            },
+        })
     }
 
     fn degraded(&self) -> Option<String> {
@@ -824,6 +1150,22 @@ impl<A: Api> Firewall for Wfp<A> {
         if exceptions {
             parts.push("有例外程序的放行规则没能加上（阻断照常生效，这些程序暂时也被阻断）".to_owned());
         }
+        // 锁完全没生效时由 leak_lock() 报告；这里是已经生效的锁没能更新、没能解除，或者只生效了一部分
+        if let Some(l) = &self.lock {
+            if let Some(e) = &self.lock_error {
+                parts.push(e.clone());
+            }
+            if l.nics_unknown {
+                parts.push(if l.view.exempt.is_empty() {
+                    "无法列出网卡，防泄露锁暂时锁住全部网卡（包括 VPN 网卡）".to_owned()
+                } else {
+                    "无法列出网卡，防泄露锁按之前的网卡继续生效".to_owned()
+                });
+            }
+            if l.failed {
+                parts.push("防泄露锁有允许的程序没能放行（锁照常生效，这些程序暂时也被锁住）".to_owned());
+            }
+        }
         (!parts.is_empty()).then(|| format!("{}，每 5 秒重试一次", parts.join("；")))
     }
 }
@@ -841,6 +1183,8 @@ pub mod fake {
     pub struct Entry {
         pub layer: &'static str,
         pub v6: bool,
+        /// 防泄露锁子层里的过滤器（描述以 "lock " 开头，带上地址、网卡 LUID）。
+        pub lock: bool,
         pub what: String,
     }
 
@@ -852,6 +1196,10 @@ pub mod fake {
         staged: Option<(BTreeMap<u64, Entry>, Vec<u64>)>,
         next: u64,
         pub fail_add: Option<FailFn>,
+        /// 防泄露锁子层的添加失败条件（`fail_add` 只管主子层）。
+        pub fail_lock_add: Option<FailFn>,
+        /// 本机的网卡；None 表示列不出来。
+        pub nics: Option<Vec<Nic>>,
         pub fail_commit: bool,
         pub missing: HashSet<PathBuf>,
         pub commits: u32,
@@ -897,20 +1245,32 @@ pub mod fake {
         fn abort(&mut self) {
             self.0.borrow_mut().staged = None;
         }
-        fn add(&mut self, layer: &Layer, f: &Filter<'_>) -> Result<u64> {
+        fn add(&mut self, sub: Sub, layer: &Layer, f: &Filter<'_>) -> Result<u64> {
             let mut s = self.0.borrow_mut();
-            if s.fail_add.as_ref().is_some_and(|fail| fail(layer, f)) {
+            let lock = sub == Sub::Lock;
+            let fail = if lock { &s.fail_lock_add } else { &s.fail_add };
+            if fail.as_ref().is_some_and(|fail| fail(layer, f)) {
                 anyhow::bail!("FwpmFilterAdd0({}, {}) 失败", f.describe(), layer.name);
             }
             s.next += 1;
             let id = s.next;
-            let what = match f {
+            let mut what = match f {
                 Filter::App { path, .. } => format!("{} {}", f.describe(), path.display()),
+                Filter::Remote(nets) if lock => {
+                    format!("{} {}", f.describe(), nets.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","))
+                }
+                Filter::Interfaces(luids) => format!("{} {luids:?}", f.describe()),
                 _ => f.describe().to_owned(),
             };
+            if lock {
+                what.insert_str(0, "lock ");
+            }
             let (adds, _) = s.staged.as_mut().expect("事务外添加");
-            adds.insert(id, Entry { layer: layer.name, v6: layer.v6, what });
+            adds.insert(id, Entry { layer: layer.name, v6: layer.v6, lock, what });
             Ok(id)
+        }
+        fn nics(&self) -> Option<Vec<Nic>> {
+            self.0.borrow().nics.clone()
         }
         fn delete(&mut self, id: u64) -> Result<()> {
             let mut s = self.0.borrow_mut();
@@ -1151,6 +1511,323 @@ mod tests {
         heal(&api);
         w.unblock().unwrap();
         assert_eq!(api.0.borrow().count(|e| !e.v6), 0);
+    }
+
+    fn nic(luid: u64, name: &str, desc: &str, if_type: u32, hardware: bool) -> Nic {
+        Nic { luid, name: name.into(), description: desc.into(), if_type, hardware, ras_vpn: false, up: true }
+    }
+
+    /// Wi-Fi 和有线同时连着，再加一块 TUN 网卡和一块虚拟机网卡。
+    fn two_physical_and_tun() -> Vec<Nic> {
+        vec![
+            nic(1, "WLAN", "Intel(R) Wi-Fi 6 AX201", 71, true),
+            nic(2, "以太网", "Realtek PCIe GbE Family Controller", 6, true),
+            nic(9, "Meta", "Meta Tunnel", 53, false),
+            nic(5, "vEthernet (Default Switch)", "Hyper-V Virtual Ethernet Adapter", 6, false),
+        ]
+    }
+
+    fn lock_policy(remote: &[&str]) -> LeakLockPolicy {
+        LeakLockPolicy { allow_remote: remote.iter().map(|s| s.parse().unwrap()).collect(), ..Default::default() }
+    }
+
+    fn lock_rules(policy: Option<LeakLockPolicy>) -> Rules {
+        Rules { leak_lock: policy, ..Default::default() }
+    }
+
+    fn set_nics(api: &FakeApi, nics: Option<Vec<Nic>>) {
+        api.0.borrow_mut().nics = nics;
+    }
+
+    fn lock_entries(api: &FakeApi) -> Vec<String> {
+        let s = api.0.borrow();
+        let mut v: Vec<String> = s.committed.values().filter(|e| e.lock).map(|e| format!("{}:{}", e.layer, e.what)).collect();
+        v.sort();
+        v
+    }
+
+    /// 哪些网卡不上锁：只有识别为 VPN/TUN 的虚拟网卡；硬件网卡、宽带拨号、虚拟机网卡都上锁。
+    #[test]
+    fn lock_exempts_only_recognised_vpn_adapters() {
+        let none: [String; 0] = [];
+        let named = ["以太网".to_owned(), "vEthernet (WSL)".to_owned(), "宽带连接".to_owned()];
+        // 硬件网卡：即使名字像 VPN、即使用户把它列为 VPN 网卡也上锁
+        assert!(!lock_exempt(&nic(1, "WLAN", "Intel(R) Wi-Fi 6 AX201", 71, true), &none));
+        assert!(!lock_exempt(&nic(2, "以太网", "Realtek PCIe GbE Family Controller", 6, true), &named));
+        assert!(!lock_exempt(&nic(3, "VPN 专线", "USB Ethernet (tunnel)", 6, true), &none));
+        assert!(!lock_exempt(&nic(4, "手机", "Remote NDIS based Internet Sharing Device", 6, true), &none));
+        // TUN / TAP / WireGuard：不上锁
+        assert!(lock_exempt(&nic(9, "Meta", "Meta Tunnel", 53, false), &none));
+        assert!(lock_exempt(&nic(10, "以太网 2", "TAP-Windows Adapter V9", 6, false), &none));
+        assert!(lock_exempt(&nic(11, "wg0", "WireGuard Tunnel", 53, false), &none));
+        // 虚拟机网卡、网桥、IPv6 过渡隧道：认不出是 VPN，上锁（外部虚拟交换机其实走物理线路）
+        assert!(!lock_exempt(&nic(5, "vEthernet (External)", "Hyper-V Virtual Ethernet Adapter", 6, false), &none));
+        assert!(!lock_exempt(&nic(6, "网桥", "MAC Bridge Miniport", 6, false), &none));
+        assert!(!lock_exempt(&nic(7, "Teredo Tunneling Pseudo-Interface", "Teredo Tunneling Pseudo-Interface", 131, false), &none));
+        // 用户列为 VPN 网卡的虚拟网卡：不上锁
+        assert!(lock_exempt(&nic(8, "vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", 6, false), &named));
+        // PPP：系统的 VPN 连接不上锁；宽带拨号（PPPoE）是直接上网的线路，上锁（除非用户列出）
+        let mut ppp = nic(20, "公司 VPN", "公司 VPN", IF_TYPE_PPP, false);
+        assert!(!lock_exempt(&ppp, &none));
+        ppp.ras_vpn = true;
+        assert!(lock_exempt(&ppp, &none));
+        let pppoe = nic(21, "宽带连接", "宽带连接", IF_TYPE_PPP, false);
+        assert!(!lock_exempt(&pppoe, &none));
+        assert!(lock_exempt(&pppoe, &named));
+    }
+
+    /// 两块物理网卡同时连着：锁覆盖它们（以及没认出来的虚拟网卡），只有 TUN 网卡按 LUID 放行；
+    /// VPN 网卡新建、被删掉重建（换了 LUID）时跟着更新，没有变化的通知不提交事务。
+    #[test]
+    fn lock_covers_all_physical_nics_and_follows_changes() {
+        let (api, mut w) = wfp();
+        set_nics(&api, Some(two_physical_and_tun()));
+        let mut policy = lock_policy(&["198.51.100.7/32", "2001:db8::1/128"]);
+        w.set_rules(lock_rules(Some(policy.clone()))).unwrap();
+        assert_eq!(
+            lock_entries(&api),
+            vec![
+                "accept-v4:lock allow dhcp",
+                "accept-v4:lock allow interfaces [9]",
+                "accept-v4:lock allow loopback",
+                "accept-v4:lock allow remote 198.51.100.7/32",
+                "accept-v4:lock block all",
+                "accept-v6:lock allow dhcp",
+                "accept-v6:lock allow interfaces [9]",
+                "accept-v6:lock allow loopback",
+                "accept-v6:lock allow ndp",
+                "accept-v6:lock allow remote 2001:db8::1/128",
+                "accept-v6:lock block all",
+                "connect-v4:lock allow dhcp",
+                "connect-v4:lock allow interfaces [9]",
+                "connect-v4:lock allow loopback",
+                "connect-v4:lock allow remote 198.51.100.7/32",
+                "connect-v4:lock block all",
+                "connect-v6:lock allow dhcp",
+                "connect-v6:lock allow interfaces [9]",
+                "connect-v6:lock allow loopback",
+                "connect-v6:lock allow ndp",
+                "connect-v6:lock allow remote 2001:db8::1/128",
+                "connect-v6:lock block all",
+            ]
+        );
+        // 锁在自己的子层里，主子层没有任何过滤器（没有阻断）
+        assert_eq!(api.0.borrow().count(|e| !e.lock), 0);
+        let st = w.leak_lock().unwrap();
+        assert_eq!(st.locked, vec!["WLAN", "vEthernet (Default Switch)", "以太网"]);
+        assert_eq!(st.exempt, vec!["Meta"]);
+        assert!(st.error.is_none() && w.degraded().is_none() && !w.has_pending());
+
+        // 没有实际变化的网络通知：不开事务
+        let commits = api.0.borrow().commits;
+        w.network_changed().unwrap();
+        w.set_rules(lock_rules(Some(policy.clone()))).unwrap();
+        assert_eq!(api.0.borrow().commits, commits);
+
+        // 又连上一个 WireGuard：一个事务里换成新的一组，两块 VPN 网卡都放行
+        let mut nics = two_physical_and_tun();
+        nics.push(nic(12, "wg0", "WireGuard Tunnel", 53, false));
+        set_nics(&api, Some(nics.clone()));
+        w.network_changed().unwrap();
+        assert_eq!(api.0.borrow().commits, commits + 1);
+        assert_eq!(api.0.borrow().count(|e| e.what == "lock allow interfaces [9, 12]"), 4);
+        assert_eq!(api.0.borrow().count(|e| e.what == "lock block all"), 4);
+        assert_eq!(w.leak_lock().unwrap().exempt, vec!["Meta", "wg0"]);
+
+        // TUN 网卡被删掉重建（LUID 变了）：旧的不再放行，新的放行
+        nics.retain(|n| n.luid != 9);
+        nics.push(nic(30, "Meta", "Meta Tunnel", 53, false));
+        set_nics(&api, Some(nics.clone()));
+        w.network_changed().unwrap();
+        assert_eq!(api.0.borrow().count(|e| e.what == "lock allow interfaces [12, 30]"), 4);
+        assert_eq!(api.0.borrow().count(|e| e.what.contains("interfaces")), 4);
+
+        // VPN 全断：没有任何网卡例外，兜底阻断还在
+        nics.retain(|n| n.hardware);
+        set_nics(&api, Some(nics.clone()));
+        w.network_changed().unwrap();
+        assert_eq!(api.0.borrow().count(|e| e.what.contains("interfaces")), 0);
+        assert_eq!(api.0.borrow().count(|e| e.what == "lock block all"), 4);
+        assert_eq!(w.leak_lock().unwrap().locked, vec!["WLAN", "以太网"]);
+        assert!(w.leak_lock().unwrap().exempt.is_empty());
+
+        // 新插上一块 USB 网卡：不用改规则就在锁里（默认全锁），只是显示的名单变了
+        let commits = api.0.borrow().commits;
+        nics.push(nic(40, "以太网 3", "ASIX USB to Gigabit Ethernet", 6, true));
+        set_nics(&api, Some(nics));
+        w.network_changed().unwrap();
+        assert_eq!(api.0.borrow().commits, commits);
+        assert_eq!(w.leak_lock().unwrap().locked, vec!["WLAN", "以太网", "以太网 3"]);
+
+        // 改名单：放行局域网、换地址
+        policy.allow_lan = true;
+        policy.allow_remote = vec!["203.0.113.0/24".parse().unwrap()];
+        w.set_rules(lock_rules(Some(policy))).unwrap();
+        let s = api.0.borrow();
+        assert_eq!(s.count(|e| e.what.contains("198.51.100.7")), 0);
+        assert_eq!(s.count(|e| !e.v6 && e.what.starts_with("lock allow remote 10.0.0.0/8,") && e.what.ends_with("203.0.113.0/24")), 2, "{:?}", s.active());
+        assert_eq!(s.count(|e| e.v6 && e.what == "lock allow remote fe80::/10,fc00::/7,ff00::/8"), 2, "{:?}", s.active());
+    }
+
+    /// 没连上的 VPN 网卡也提前放行（连上的那一刻不用等规则更新），但不显示在名单里。
+    #[test]
+    fn lock_pre_permits_disconnected_vpn_adapters() {
+        let (api, mut w) = wfp();
+        let mut tap = nic(10, "以太网 2", "TAP-Windows Adapter V9", 6, false);
+        tap.up = false;
+        let mut wifi_off = nic(3, "WLAN 2", "USB Wi-Fi", 71, true);
+        wifi_off.up = false;
+        set_nics(&api, Some(vec![nic(1, "WLAN", "Intel(R) Wi-Fi 6 AX201", 71, true), tap, wifi_off]));
+        w.set_rules(lock_rules(Some(lock_policy(&[])))).unwrap();
+        assert_eq!(api.0.borrow().count(|e| e.what == "lock allow interfaces [10]"), 4);
+        let st = w.leak_lock().unwrap();
+        assert_eq!((st.locked, st.exempt), (vec!["WLAN".to_owned()], Vec::<String>::new()));
+        // 名单为空：没有地址放行
+        assert_eq!(api.0.borrow().count(|e| e.what.contains("remote")), 0);
+    }
+
+    /// 锁和阻断/放行互不影响：阻断、放行、换受控应用都不动锁的过滤器；关掉锁只删锁的过滤器。
+    #[test]
+    fn lock_is_independent_of_blocking() {
+        let (api, mut w) = wfp();
+        set_nics(&api, Some(two_physical_and_tun()));
+        let mut r = rules(&["C:\\a.exe"], true);
+        r.leak_lock = Some(lock_policy(&["198.51.100.7/32"]));
+        w.set_rules(r.clone()).unwrap();
+        let lock = lock_entries(&api);
+        assert_eq!(lock.len(), 4 * 5, "{lock:?}");
+        w.block().unwrap();
+        assert_eq!(lock_entries(&api), lock);
+        assert!(api.0.borrow().count(|e| !e.lock && e.what == "block all") > 0);
+        // 主子层的例外（本工具自身）不在锁的子层里：穿不过锁
+        assert_eq!(api.0.borrow().count(|e| e.lock && e.what.contains("egress-guard.exe")), 0);
+        w.unblock().unwrap();
+        assert_eq!(lock_entries(&api), lock);
+        // 关掉锁：只删锁的过滤器，「始终阻断 IPv6」等主子层的过滤器不动
+        let main = api.0.borrow().count(|e| !e.lock);
+        assert!(main > 0);
+        r.leak_lock = None;
+        w.set_rules(r).unwrap();
+        assert!(lock_entries(&api).is_empty());
+        assert_eq!(api.0.borrow().count(|e| !e.lock), main);
+        assert!(w.leak_lock().is_none() && !w.has_pending());
+    }
+
+    /// 第一次装锁失败：报告没生效并重试；之后更新失败：原来的锁保持不变，继续重试。
+    #[test]
+    fn lock_failures_keep_previous_state_and_retry() {
+        let (api, mut w) = wfp();
+        set_nics(&api, Some(two_physical_and_tun()));
+        let r = lock_rules(Some(lock_policy(&["198.51.100.7/32"])));
+        api.0.borrow_mut().fail_lock_add = Some(Box::new(|l, f| l.v6 && matches!(f, Filter::BlockAll)));
+        assert!(w.set_rules(r.clone()).is_err());
+        assert!(lock_entries(&api).is_empty(), "装了一半的锁要整体回滚");
+        let st = w.leak_lock().unwrap();
+        assert!(st.error.unwrap().contains("没能生效") && st.locked.is_empty());
+        assert!(w.has_pending());
+        api.0.borrow_mut().fail_lock_add = None;
+        w.set_rules(r.clone()).unwrap();
+        assert!(w.leak_lock().unwrap().error.is_none() && !w.has_pending() && w.degraded().is_none());
+        let before = lock_entries(&api);
+
+        // VPN 网卡变了，但更新失败：旧的一组原样留着（旧 VPN 网卡仍放行，兜底阻断仍在）
+        let mut nics = two_physical_and_tun();
+        nics.push(nic(12, "wg0", "WireGuard Tunnel", 53, false));
+        set_nics(&api, Some(nics));
+        api.0.borrow_mut().fail_lock_add = Some(Box::new(|_, f| matches!(f, Filter::Interfaces(_))));
+        assert!(w.network_changed().is_err());
+        assert_eq!(lock_entries(&api), before);
+        assert!(w.has_pending());
+        assert!(w.degraded().unwrap().contains("仍按之前的规则生效"), "{:?}", w.degraded());
+        assert!(w.leak_lock().unwrap().error.is_none(), "锁本身仍然生效");
+        // 提交失败同样回滚
+        api.0.borrow_mut().fail_lock_add = None;
+        api.0.borrow_mut().fail_commit = true;
+        assert!(w.set_rules(r.clone()).is_err());
+        assert_eq!(lock_entries(&api), before);
+        // 修好后的重试补上
+        heal(&api);
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(api.0.borrow().count(|e| e.what == "lock allow interfaces [9, 12]"), 4);
+        assert!(!w.has_pending() && w.degraded().is_none());
+
+        // 解除失败：锁仍然生效并报告，重试后解除
+        api.0.borrow_mut().fail_commit = true;
+        assert!(w.set_rules(lock_rules(None)).is_err());
+        assert_eq!(lock_entries(&api).len(), before.len());
+        assert!(w.has_pending());
+        assert!(w.degraded().unwrap().contains("没能解除"), "{:?}", w.degraded());
+        heal(&api);
+        w.set_rules(lock_rules(None)).unwrap();
+        assert!(lock_entries(&api).is_empty() && !w.has_pending() && w.degraded().is_none());
+    }
+
+    /// 列不出网卡：第一次先全部锁住（不给任何网卡例外），之后沿用上一次的范围；能列出后补上。
+    #[test]
+    fn lock_without_nic_list_fails_closed() {
+        let (api, mut w) = wfp();
+        set_nics(&api, None);
+        let r = lock_rules(Some(lock_policy(&[])));
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(api.0.borrow().count(|e| e.what == "lock block all"), 4);
+        assert_eq!(api.0.borrow().count(|e| e.what.contains("interfaces")), 0);
+        assert!(w.has_pending());
+        assert!(w.degraded().unwrap().contains("锁住全部网卡"), "{:?}", w.degraded());
+        set_nics(&api, Some(two_physical_and_tun()));
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(api.0.borrow().count(|e| e.what == "lock allow interfaces [9]"), 4);
+        assert!(!w.has_pending() && w.degraded().is_none());
+        // 之后又列不出：不动规则，VPN 网卡照样放行
+        let commits = api.0.borrow().commits;
+        set_nics(&api, None);
+        w.network_changed().unwrap();
+        assert_eq!(api.0.borrow().commits, commits);
+        assert_eq!(api.0.borrow().count(|e| e.what == "lock allow interfaces [9]"), 4);
+        assert!(w.has_pending());
+        assert!(w.degraded().unwrap().contains("按之前的网卡继续生效"), "{:?}", w.degraded());
+        assert_eq!(w.leak_lock().unwrap().exempt, vec!["Meta"]);
+    }
+
+    /// 允许的程序：按程序放行（在锁的子层里）；不存在的等它出现，加不上的单独报告，锁照常生效。
+    #[test]
+    fn lock_allows_listed_programs() {
+        let (api, mut w) = wfp();
+        set_nics(&api, Some(two_physical_and_tun()));
+        let core = PathBuf::from("C:\\proxy\\mihomo.exe");
+        let later = PathBuf::from("C:\\proxy\\sing-box.exe");
+        api.0.borrow_mut().missing.insert(later.clone());
+        let mut p = lock_policy(&[]);
+        p.allow_apps = vec![core.clone(), later.clone()];
+        let r = lock_rules(Some(p));
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(api.0.borrow().count(|e| e.lock && e.what == "lock allow app C:\\proxy\\mihomo.exe"), 4);
+        assert_eq!(api.0.borrow().count(|e| e.what.contains("sing-box")), 0);
+        // 仍然不存在：不重装
+        let commits = api.0.borrow().commits;
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(api.0.borrow().commits, commits);
+        assert!(!w.has_pending());
+        // 出现后：下一次同步补上
+        api.0.borrow_mut().missing.remove(&later);
+        assert!(w.has_pending());
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(api.0.borrow().count(|e| e.lock && e.what.contains("sing-box")), 4);
+        assert!(!w.has_pending());
+
+        // 加不上的程序：锁照常生效，单独报告并重试
+        let (api, mut w) = wfp();
+        set_nics(&api, Some(two_physical_and_tun()));
+        api.0.borrow_mut().fail_lock_add = Some(Box::new(|_, f| matches!(f, Filter::App { .. })));
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(api.0.borrow().count(|e| e.what == "lock block all"), 4);
+        assert_eq!(api.0.borrow().count(|e| e.what.contains("allow app")), 0);
+        assert!(w.leak_lock().unwrap().error.is_none());
+        assert!(w.has_pending());
+        assert!(w.degraded().unwrap().contains("允许的程序没能放行"), "{:?}", w.degraded());
+        api.0.borrow_mut().fail_lock_add = None;
+        w.set_rules(r).unwrap();
+        assert_eq!(api.0.borrow().count(|e| e.what.contains("allow app")), 8);
+        assert!(!w.has_pending() && w.degraded().is_none());
     }
 
     #[test]

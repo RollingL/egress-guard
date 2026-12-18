@@ -4,6 +4,8 @@
 //!   本会话添加的子层和过滤器全部由系统自动删除，不会残留规则。
 //! - 按应用 ID（FWPM_CONDITION_ALE_APP_ID）在 ALE 连接/接受层阻断 IPv4 与 IPv6。
 //! - 全局断网时再加一条不带条件的兜底阻断，以及若干放行例外。
+//! - 防泄露锁用另一个子层：兜底阻断 + 按地址、程序、网卡（本地接口 LUID）放行。两个子层各自裁决，
+//!   任何一个阻断，连接就被阻断。
 //!
 //! 什么时候加、删哪些过滤器、过滤器归谁所有在 [`crate::wfpcore`]（与平台无关，有模拟事务的测试）；
 //! 这里只把它要的过滤器翻译成 WFP 调用。
@@ -21,10 +23,12 @@ use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
 use super::tcpkill;
 use crate::blockall::DNS_PORT;
-use crate::wfpcore::{Api, Filter, Kill, Layer, Wfp};
+use crate::wfpcore::{Api, Filter, Kill, Layer, Nic, Sub, Wfp, NDP_TYPES};
 
 /// 本工具子层的固定 GUID。固定值便于识别"已有实例在运行"。
 const SUBLAYER_KEY: GUID = GUID::from_u128(0x6a1e_93c4_2b7d_4f0e_9c51_3e8a_d4b2_7f10);
+/// 防泄露锁的子层。
+const LOCK_SUBLAYER_KEY: GUID = GUID::from_u128(0x6a1e_93c4_2b7d_4f0e_9c51_3e8a_d4b2_7f11);
 
 /// [`crate::wfpcore::LAYERS`] 各层对应的 WFP 层。
 const LAYER_KEYS: [GUID; 4] = [
@@ -35,6 +39,7 @@ const LAYER_KEYS: [GUID; 4] = [
 ];
 
 const IPPROTO_UDP: u8 = 17;
+const IPPROTO_ICMPV6: u8 = 58;
 
 const ERROR_ACCESS_DENIED: u32 = 5;
 const E_ACCESSDENIED: u32 = 0x8007_0005;
@@ -86,30 +91,36 @@ impl WinApi {
         )?;
         let api = Self { engine };
 
-        let mut sl_name = wide("egress-guard sublayer");
-        let sublayer = FWPM_SUBLAYER0 {
-            subLayerKey: SUBLAYER_KEY,
-            displayData: FWPM_DISPLAY_DATA0 {
-                name: PWSTR(sl_name.as_mut_ptr()),
-                description: PWSTR::null(),
-            },
-            weight: 0xFFFF, // 最高子层权重
-            ..Default::default()
-        };
-        check(unsafe { FwpmSubLayerAdd0(api.engine, &sublayer, None) }, "FwpmSubLayerAdd0")?;
+        // 两个子层都用很高的权重；谁先谁后不影响结果（任何一个子层阻断，连接就被阻断）
+        for (key, name, weight) in
+            [(SUBLAYER_KEY, "egress-guard sublayer", 0xFFFF), (LOCK_SUBLAYER_KEY, "egress-guard leak lock sublayer", 0xFFFE)]
+        {
+            let mut sl_name = wide(name);
+            let sublayer = FWPM_SUBLAYER0 {
+                subLayerKey: key,
+                displayData: FWPM_DISPLAY_DATA0 {
+                    name: PWSTR(sl_name.as_mut_ptr()),
+                    description: PWSTR::null(),
+                },
+                weight,
+                ..Default::default()
+            };
+            check(unsafe { FwpmSubLayerAdd0(api.engine, &sublayer, None) }, "FwpmSubLayerAdd0")?;
+        }
         Ok(api)
     }
 
     /// 添加一个过滤器。权限阻断会清除动作权限，低优先级子层的放行无法覆盖。
-    fn add_raw(&self, layer: &Layer, f: &Filter<'_>, conds: &mut [FWPM_FILTER_CONDITION0]) -> Result<u64> {
+    fn add_raw(&self, sub: Sub, layer: &Layer, f: &Filter<'_>, conds: &mut [FWPM_FILTER_CONDITION0]) -> Result<u64> {
         let what = f.describe();
         let permit = f.permit();
-        let mut name = wide(&format!("egress-guard {what} {}", layer.name));
+        let lock = sub == Sub::Lock;
+        let mut name = wide(&format!("egress-guard {}{what} {}", if lock { "lock " } else { "" }, layer.name));
         let filter = FWPM_FILTER0 {
             displayData: FWPM_DISPLAY_DATA0 { name: PWSTR(name.as_mut_ptr()), description: PWSTR::null() },
             flags: if permit { FWPM_FILTER_FLAG_NONE } else { FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT },
             layerKey: LAYER_KEYS[layer.index],
-            subLayerKey: SUBLAYER_KEY,
+            subLayerKey: if lock { LOCK_SUBLAYER_KEY } else { SUBLAYER_KEY },
             weight: FWP_VALUE0 { r#type: FWP_UINT8, Anonymous: FWP_VALUE0_0 { uint8: f.weight() } },
             numFilterConditions: conds.len() as u32,
             filterCondition: if conds.is_empty() { std::ptr::null_mut() } else { conds.as_mut_ptr() },
@@ -141,10 +152,11 @@ impl Api for WinApi {
         unsafe { FwpmTransactionAbort0(self.engine) };
     }
 
-    fn add(&mut self, layer: &Layer, f: &Filter<'_>) -> Result<u64> {
+    fn add(&mut self, sub: Sub, layer: &Layer, f: &Filter<'_>) -> Result<u64> {
         match f {
-            Filter::Loopback => self.add_raw(layer, f, &mut [cond_flags(FWP_CONDITION_FLAG_IS_LOOPBACK)]),
+            Filter::Loopback => self.add_raw(sub, layer, f, &mut [cond_flags(FWP_CONDITION_FLAG_IS_LOOPBACK)]),
             Filter::Dhcp { client, server } => self.add_raw(
+                sub,
                 layer,
                 f,
                 &mut [
@@ -153,7 +165,35 @@ impl Api for WinApi {
                     cond_u16(FWPM_CONDITION_IP_REMOTE_PORT, *server),
                 ],
             ),
-            Filter::Dns => self.add_raw(layer, f, &mut [cond_u16(FWPM_CONDITION_IP_REMOTE_PORT, DNS_PORT)]),
+            Filter::Dns => self.add_raw(sub, layer, f, &mut [cond_u16(FWPM_CONDITION_IP_REMOTE_PORT, DNS_PORT)]),
+            // ALE 层上 ICMP 的类型放在「本地端口」字段里；同一字段的多个条件之间是"或"关系
+            Filter::Ndp => {
+                if !layer.v6 {
+                    bail!("邻居发现只在 IPv6 层放行");
+                }
+                let mut c = vec![cond_u8(FWPM_CONDITION_IP_PROTOCOL, IPPROTO_ICMPV6)];
+                c.extend(NDP_TYPES.iter().map(|t| cond_u16(FWPM_CONDITION_IP_LOCAL_PORT, *t)));
+                self.add_raw(sub, layer, f, &mut c)
+            }
+            Filter::Interfaces(luids) => {
+                if luids.is_empty() {
+                    bail!("没有要放行的网卡");
+                }
+                // 条件里存的是指向 LUID 的指针：数组要活到添加完成
+                let mut vals: Vec<u64> = luids.to_vec();
+                let mut c: Vec<FWPM_FILTER_CONDITION0> = vals
+                    .iter_mut()
+                    .map(|v| FWPM_FILTER_CONDITION0 {
+                        fieldKey: FWPM_CONDITION_IP_LOCAL_INTERFACE,
+                        matchType: FWP_MATCH_EQUAL,
+                        conditionValue: FWP_CONDITION_VALUE0 {
+                            r#type: FWP_UINT64,
+                            Anonymous: FWP_CONDITION_VALUE0_0 { uint64: v },
+                        },
+                    })
+                    .collect();
+                self.add_raw(sub, layer, f, &mut c)
+            }
             // 同一字段的多个条件之间是"或"关系
             Filter::Remote(nets) => {
                 let mut v4: Vec<FWP_V4_ADDR_AND_MASK> = Vec::new();
@@ -176,9 +216,9 @@ impl Api for WinApi {
                 if c.is_empty() {
                     bail!("没有 {} 的例外地址", layer.name);
                 }
-                self.add_raw(layer, f, &mut c)
+                self.add_raw(sub, layer, f, &mut c)
             }
-            Filter::BlockAll => self.add_raw(layer, f, &mut []),
+            Filter::BlockAll => self.add_raw(sub, layer, f, &mut []),
             Filter::App { path, .. } => {
                 let path_w = wide(&path.to_string_lossy());
                 let mut app_id: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
@@ -194,7 +234,7 @@ impl Api for WinApi {
                         Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: app_id },
                     },
                 }];
-                let r = self.add_raw(layer, f, &mut cond);
+                let r = self.add_raw(sub, layer, f, &mut cond);
                 let mut p = app_id as *mut c_void;
                 unsafe { FwpmFreeMemory0(&mut p) };
                 r
@@ -204,6 +244,10 @@ impl Api for WinApi {
 
     fn delete(&mut self, id: u64) -> Result<()> {
         check(unsafe { FwpmFilterDeleteById0(self.engine, id) }, "FwpmFilterDeleteById0")
+    }
+
+    fn nics(&self) -> Option<Vec<Nic>> {
+        super::nics::list()
     }
 
     fn kill(&self, k: Kill) {
