@@ -8,12 +8,17 @@
 //! 3. 可选放行：DNS（端口 53）、局域网网段、例外地址。这些例外不建立状态（`no state`，双向各一条），
 //!    所以开始阻断前已经存在的例外连接（例如局域网 SSH）不会因为缺少状态而被切断；
 //! 4. 其余进出流量全部丢弃。没有状态的已有连接在下一个数据包就会被拦截。
+//!
+//! 开了防泄露锁时，锁的规则（[`render_lock`]）排在最前面，每条都限定在物理网卡上，并以
+//! 「物理网卡上其余进出流量全部拦掉」结尾：物理网卡上的流量在这一段就有了结果，不会再走到后面
+//! 全局断网的规则；其他网卡（VPN / TUN）上的流量这一段一条也不匹配，照旧由后面的规则决定。
 
 use std::fmt::Write;
 
 use crate::blockall::{
     lan_nets, BlockAllPolicy, DHCP_V4_CLIENT_PORT, DHCP_V4_SERVER_PORT, DHCP_V6_CLIENT_PORT, DHCP_V6_SERVER_PORT, DNS_PORT,
 };
+use crate::leaklock::LeakLockPolicy;
 
 /// 规则装入的锚点。主规则集（/etc/pf.conf）里的 `anchor "com.apple/*"` 会评估它。
 pub const ANCHOR: &str = "com.apple/egress-guard";
@@ -58,6 +63,91 @@ pub fn render_v6(policy: &BlockAllPolicy, probe: bool) -> String {
     }
     line("block drop out quick inet6 all");
     line("block drop in quick inet6 all");
+    s
+}
+
+/// 防泄露锁预先锁住的网卡编号范围：en0 … en15。pf 的规则可以写还不存在的网卡，所以之后才插上的网卡
+/// （USB 网卡、iPhone USB 共享网络）一出现就已经被锁住，不用等本工具发现它、重新装规则。
+pub const LOCK_STATIC: u32 = 16;
+
+/// 防泄露锁的放行地址表（锚点内的表；规则清空后没有规则引用它，内核会自动删掉）。
+pub const LOCK_TABLE: &str = "egress_guard_lock";
+
+/// 规则里代表「被锁住的网卡」的宏。
+const LOCK_IF: &str = "eg_lock_if";
+
+/// 是不是物理网卡的名字：`en` 加数字。macOS 上 Wi-Fi、有线网、USB / 雷雳网卡、iPhone USB 共享网络、
+/// 蓝牙共享网络都是这一类；VPN / TUN（utun、ipsec、ppp）、AirDrop（awdl、llw）、虚拟机网桥（bridge、vmenet）
+/// 和回环（lo0）不是。
+pub fn is_physical(name: &str) -> bool {
+    name.strip_prefix("en").is_some_and(|n| !n.is_empty() && n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 防泄露锁要写进规则的网卡名（按编号排序、去重）：en0 … en15，加上系统里现在有的其他物理网卡
+/// （编号更大的），去掉 `exclude` 里的（见 `mac::pf`：带 T2 芯片的 Mac 上连着芯片的内部网卡）。
+///
+/// `present` 是系统里现在有的全部网卡名。这里只收 [`is_physical`] 的名字，所以写进规则文本的
+/// 一定是 `en` 加数字，不会带进别的字符。
+pub fn lock_interfaces(present: &[String], exclude: &[String]) -> Vec<String> {
+    let mut nums: Vec<u32> = (0..LOCK_STATIC)
+        .chain(present.iter().filter(|n| is_physical(n)).filter_map(|n| n[2..].parse().ok()))
+        .filter(|i| !exclude.iter().any(|x| *x == format!("en{i}")))
+        .collect();
+    nums.sort_unstable();
+    nums.dedup();
+    nums.into_iter().map(|i| format!("en{i}")).collect()
+}
+
+/// 生成防泄露锁的规则文本。`ifaces` 是要锁的网卡名（见 [`lock_interfaces`]）；为空时返回空文本。
+///
+/// 在这些网卡上：
+///
+/// 1. 始终放行 DHCP / DHCPv6、IPv6 邻居发现与路由通告（否则网卡拿不到地址），以及进来的
+///    「目的地不可达 / 包太大」ICMP 报错（放行的连接靠它们调整包的大小，只进不出）；
+/// 2. 放行名单里的远端地址（可选加上局域网），双向各一条，不建立状态：开锁之前就连着的 VPN 连接不会被切断；
+/// 3. 其余出去的流量立即拒绝（`block return`：程序马上得到「连不上」，而不是一直等到超时），
+///    进来的全部丢弃。
+///
+/// 本工具的出口 IP 检测在这些网卡上同样不放行：VPN 没连上时检测不到出口，而不是用真实 IP 去问检测服务。
+/// pf 不能按程序区分，`allow_apps` 在这里不生效。
+pub fn render_lock(policy: &LeakLockPolicy, ifaces: &[String]) -> String {
+    if ifaces.is_empty() {
+        return String::new();
+    }
+    let on = format!("${LOCK_IF}");
+    let mut s = String::from("# egress-guard：防泄露锁，这些网卡上只放行名单里的地址\n");
+    let mut line = |l: &str| {
+        s.push_str(l);
+        s.push('\n');
+    };
+    line(&format!("{LOCK_IF} = \"{{ {} }}\"", ifaces.join(", ")));
+    let nets: Vec<String> = policy.nets().iter().map(|n| n.to_string()).collect();
+    if !nets.is_empty() {
+        line(&format!("table <{LOCK_TABLE}> {{ {} }}", nets.join(", ")));
+    }
+    line(&format!(
+        "pass out quick on {on} inet proto udp from any port {DHCP_V4_CLIENT_PORT} to any port {DHCP_V4_SERVER_PORT} no state"
+    ));
+    line(&format!(
+        "pass in quick on {on} inet proto udp from any port {DHCP_V4_SERVER_PORT} to any port {DHCP_V4_CLIENT_PORT} no state"
+    ));
+    line(&format!(
+        "pass out quick on {on} inet6 proto udp from any port {DHCP_V6_CLIENT_PORT} to any port {DHCP_V6_SERVER_PORT} no state"
+    ));
+    line(&format!(
+        "pass in quick on {on} inet6 proto udp from any port {DHCP_V6_SERVER_PORT} to any port {DHCP_V6_CLIENT_PORT} no state"
+    ));
+    line(&format!(
+        "pass quick on {on} inet6 proto ipv6-icmp all icmp6-type {{ routersol, routeradv, neighbrsol, neighbradv }} no state"
+    ));
+    line(&format!("pass in quick on {on} inet proto icmp all icmp-type unreach no state"));
+    line(&format!("pass in quick on {on} inet6 proto ipv6-icmp all icmp6-type {{ unreach, toobig }} no state"));
+    if !nets.is_empty() {
+        line(&format!("pass out quick on {on} from any to <{LOCK_TABLE}> no state"));
+        line(&format!("pass in quick on {on} from <{LOCK_TABLE}> to any no state"));
+    }
+    line(&format!("block return out quick on {on} all"));
+    line(&format!("block drop in quick on {on} all"));
     s
 }
 
@@ -203,6 +293,102 @@ mod tests {
         assert!(probe.contains("pass out quick inet6 proto tcp from any to any user nobody flags S/SA keep state"), "{probe}");
         let lines: Vec<&str> = probe.lines().collect();
         assert_eq!(lines[lines.len() - 2], "block drop out quick inet6 all");
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn physical_interface_names() {
+        for n in ["en0", "en1", "en12", "en999"] {
+            assert!(is_physical(n), "{n}");
+        }
+        for n in [
+            "utun3", "lo0", "awdl0", "llw0", "bridge0", "bridge100", "vmenet0", "ipsec0", "ppp0", "en", "enx", "en0a", "anpi0",
+            "ap1", "gif0", "stf0", "", "en0 all", "en0}", "en-1",
+        ] {
+            assert!(!is_physical(n), "{n:?}");
+        }
+    }
+
+    #[test]
+    fn lock_covers_every_physical_interface() {
+        // 同时连着 Wi-Fi（en0）和网线（en1）：两块都在规则里；还没插上的网卡（en5 等）也预先锁住
+        let list = lock_interfaces(&names(&["lo0", "en0", "en1", "utun0", "utun4", "awdl0", "bridge0"]), &[]);
+        assert_eq!(list.len(), LOCK_STATIC as usize);
+        assert_eq!(&list[..3], &names(&["en0", "en1", "en2"])[..]);
+        assert_eq!(list.last().unwrap(), "en15");
+        assert!(list.iter().all(|n| is_physical(n)));
+        // 编号超出预设范围的物理网卡，出现后也加进规则（按编号排序，en16 在 en23 前面）
+        let list = lock_interfaces(&names(&["en0", "en23", "en16", "utun0"]), &[]);
+        assert_eq!(list.len(), LOCK_STATIC as usize + 2);
+        assert_eq!(&list[list.len() - 3..], &names(&["en15", "en16", "en23"])[..]);
+        // 连着 T2 芯片的内部网卡不锁
+        let list = lock_interfaces(&names(&["en0", "en5", "en20"]), &names(&["en5", "en20"]));
+        assert!(!list.contains(&"en5".to_owned()) && !list.contains(&"en20".to_owned()));
+        assert!(list.contains(&"en4".to_owned()) && list.contains(&"en6".to_owned()));
+        // 系统里的网卡名不管是什么样子，写进规则的只有 en 加数字
+        let list = lock_interfaces(&names(&["en1 all\npass quick all", "en99}", "\"en7\""]), &[]);
+        assert_eq!(list.len(), LOCK_STATIC as usize);
+    }
+
+    #[test]
+    fn lock_rules_only_touch_locked_interfaces() {
+        let ifaces = names(&["en0", "en1"]);
+        let p = LeakLockPolicy {
+            allow_remote: vec!["198.51.100.7/32".parse().unwrap(), "2001:db8::1/128".parse().unwrap()],
+            ..Default::default()
+        };
+        let text = render_lock(&p, &ifaces);
+        let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(lines[0], "eg_lock_if = \"{ en0, en1 }\"");
+        assert_eq!(lines[1], "table <egress_guard_lock> { 198.51.100.7/32, 2001:db8::1/128 }");
+        // 每条规则都带 quick，并且限定在被锁的网卡上：VPN / TUN、回环上的流量一条也不匹配
+        let rules = &lines[2..];
+        assert!(rules.iter().all(|l| l.contains(" quick on $eg_lock_if ")), "{text}");
+        assert!(!text.contains("lo0") && !text.contains("utun"));
+        // 名单里的地址双向放行，不建立状态（开锁前就连着的 VPN 连接不会断）
+        assert!(text.contains("pass out quick on $eg_lock_if from any to <egress_guard_lock> no state"));
+        assert!(text.contains("pass in quick on $eg_lock_if from <egress_guard_lock> to any no state"));
+        // DHCP、邻居发现始终放行
+        assert!(text.contains("pass out quick on $eg_lock_if inet proto udp from any port 68 to any port 67 no state"));
+        assert!(text.contains("pass in quick on $eg_lock_if inet6 proto udp from any port 547 to any port 546 no state"));
+        assert!(text.contains("neighbrsol"));
+        // 其余：出去的立即拒绝，进来的丢弃，排在最后
+        assert_eq!(rules[rules.len() - 2], "block return out quick on $eg_lock_if all");
+        assert_eq!(rules[rules.len() - 1], "block drop in quick on $eg_lock_if all");
+        // 本工具的出口检测、DNS 都不放行；没开局域网时不放行私有网段
+        assert!(!text.contains("user nobody") && !text.contains("port 53") && !text.contains("192.168.0.0/16"));
+        assert!(rules.iter().filter(|l| l.starts_with("pass out")).all(|l| l.contains("port 67") || l.contains("port 547") || l.contains(LOCK_TABLE)));
+    }
+
+    #[test]
+    fn lock_rules_with_lan_and_empty_list() {
+        let ifaces = names(&["en0"]);
+        // 开了局域网：私有网段进表
+        let lan = render_lock(&LeakLockPolicy { allow_lan: true, ..Default::default() }, &ifaces);
+        assert!(lan.contains("table <egress_guard_lock> { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"), "{lan}");
+        assert!(lan.contains("fe80::/10"));
+        // 名单是空的：没有表，也没有按地址放行的规则，只剩 DHCP、邻居发现和兜底阻断
+        let empty = render_lock(&LeakLockPolicy::default(), &ifaces);
+        assert!(!empty.contains("table") && !empty.contains(LOCK_TABLE), "{empty}");
+        assert!(empty.ends_with("block return out quick on $eg_lock_if all\nblock drop in quick on $eg_lock_if all\n"));
+        // 没有可锁的网卡时不生成规则（不会出现空的网卡列表）
+        assert!(render_lock(&LeakLockPolicy::default(), &[]).is_empty());
+    }
+
+    #[test]
+    fn lock_goes_before_block_all() {
+        // 锁在前、全局断网在后：物理网卡上的流量由锁决定，全局断网对检测进程、DNS 的放行轮不到它们
+        let lock = render_lock(&LeakLockPolicy::default(), &names(&["en0"]));
+        let all = render(&BlockAllPolicy { allow_dns: true, ..Default::default() });
+        let text = format!("{lock}{all}");
+        let pos = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("缺少 {needle}"));
+        assert!(pos("block return out quick on $eg_lock_if all") < pos("pass quick on lo0 all no state"));
+        assert!(pos("block drop in quick on $eg_lock_if all") < pos("user nobody"));
+        assert!(pos("block drop in quick on $eg_lock_if all") < pos("port 53"));
+        assert!(text.ends_with("block drop out quick all\nblock drop in quick all\n"));
     }
 
     #[test]

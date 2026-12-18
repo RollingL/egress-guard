@@ -1,4 +1,4 @@
-//! macOS pf 防火墙后端：全局断网。
+//! macOS pf 防火墙后端：全局断网、防泄露锁。
 //!
 //! - 规则装入 `com.apple/egress-guard` 子锚点（主规则集默认就会评估 `com.apple/*`），不改 `/etc/pf.conf`。
 //! - 阻断时用 `pfctl -E` 取得启用令牌，放行时用 `pfctl -X` 归还；pf 原本是否开启都不受影响。
@@ -7,6 +7,10 @@
 //! - 同一时间只有一个进程拥有锚点：打开时取得 [`PF_LOCK`] 的独占锁（进程退出时系统自动释放），
 //!   第二个实例（例如后台服务运行时又用 sudo 运行命令行版本）打不开，不会清掉正在工作的保护。
 //! - 「始终阻断 IPv6」且开启了全局断网时，放行期间也装着只针对 IPv6 的规则（见 `pfrules::render_v6`）。
+//! - 防泄露锁（见 `leaklock`）开着时，不管阻断还是放行，锚点最前面都装着锁的规则（`pfrules::render_lock`），
+//!   后面再接上面两种规则之一（或者什么都不接）。锁住的是全部物理网卡（en0、en1 …，见 `pfrules::lock_interfaces`）；
+//!   网卡有增减时按现在的网卡核对一次。与其他规则一样，退出时清空，异常退出后规则留在 pf 里（继续锁着），
+//!   服务重启后原子替换。
 //! - pf 只能按地址/端口/用户过滤，**不能按应用**区分：受控应用由网络扩展负责（见 `mac::firewall`），
 //!   例外程序在这里不生效。
 
@@ -17,6 +21,7 @@ use anyhow::{bail, Context, Result};
 
 use super::paths::PF_LOCK;
 use crate::controller::{Firewall, Rules};
+use crate::leaklock::LeakLockStatus;
 use crate::pfrules::{self, ANCHOR};
 
 const PFCTL: &str = "/sbin/pfctl";
@@ -35,6 +40,12 @@ pub struct PfFirewall {
     /// 本进程上次清空锚点之后没有再装过规则：放行时不必再运行一次 `pfctl -F`。
     /// 启动时为 false（上次异常退出可能留下了规则），第一次放行一定清空一次。
     anchor_empty: bool,
+    /// 现在装在 pf 里的防泄露锁覆盖的网卡（没有装锁时为空）。
+    lock_ifaces: Vec<String>,
+    /// 规则里有锁、但没能装上的原因。
+    lock_error: Option<String>,
+    /// 现在连着的网卡：被锁住的、不受影响的（界面显示用，每次同步规则、网卡变化时更新）。
+    lock_nics: (Vec<String>, Vec<String>),
     /// 锚点的所有权锁，随本对象（进程）存在。
     _lock: std::fs::File,
 }
@@ -141,16 +152,19 @@ impl PfFirewall {
             synced_once: false,
             dirty: false,
             anchor_empty: false,
+            lock_ifaces: Vec::new(),
+            lock_error: None,
+            lock_nics: Default::default(),
             _lock: lock,
         })
     }
 
     fn warn_limits(&mut self) {
-        if let Some(p) = &self.rules.block_all {
-            if !p.allow_apps.is_empty() && !self.warned_allow_apps {
-                self.warned_allow_apps = true;
-                log::warn!("macOS pf 不能按程序放行：例外程序不生效，请改用例外地址（如 VPN 服务器 IP）");
-            }
+        let apps = self.rules.block_all.as_ref().is_some_and(|p| !p.allow_apps.is_empty())
+            || self.rules.leak_lock.as_ref().is_some_and(|l| !l.allow_apps.is_empty());
+        if apps && !self.warned_allow_apps {
+            self.warned_allow_apps = true;
+            log::warn!("macOS pf 不能按程序放行：例外程序、防泄露锁的放行程序不生效，请改用地址（如 VPN 服务器 IP）");
         }
     }
 
@@ -177,42 +191,155 @@ impl PfFirewall {
     fn sync(&mut self) -> Result<()> {
         let r = self.sync_inner();
         self.dirty = r.is_err();
+        // 锁没装上的原因留给界面；装上了（或者没开锁）就清掉
+        self.lock_error = match (&r, self.rules.leak_lock.is_some()) {
+            (Err(e), true) => Some(format!("pf 规则没有装上：{e:#}")),
+            _ => None,
+        };
+        self.refresh_nics();
         r
     }
 
+    /// 防泄露锁现在应该覆盖的网卡（没开锁时为空）。
+    fn wanted_lock_ifaces(&self) -> Vec<String> {
+        if self.rules.leak_lock.is_none() {
+            return Vec::new();
+        }
+        let present = present_interfaces();
+        let names: Vec<String> = present.iter().map(|i| i.name.clone()).collect();
+        let internal: Vec<String> = present.iter().filter(|i| i.internal).map(|i| i.name.clone()).collect();
+        pfrules::lock_interfaces(&names, &internal)
+    }
+
+    /// 更新界面上显示的网卡：现在连着（有可用地址）的网卡里，哪些被锁住、哪些不受影响。
+    fn refresh_nics(&mut self) {
+        let (mut locked, mut exempt) = (Vec::new(), Vec::new());
+        if !self.lock_ifaces.is_empty() {
+            for a in crate::leaktest::ifaces::adapters() {
+                if !a.addrs.iter().any(usable) {
+                    continue;
+                }
+                if self.lock_ifaces.contains(&a.name) {
+                    locked.push(a.name);
+                } else {
+                    exempt.push(a.name);
+                }
+            }
+            locked.sort();
+            exempt.sort();
+        }
+        self.lock_nics = (locked, exempt);
+    }
+
     fn sync_inner(&mut self) -> Result<()> {
-        match (self.rules.block_all.clone(), self.blocked) {
+        // 锁的规则排在最前面：物理网卡上的流量在这一段就有了结果，其他网卡的流量由后面的规则决定
+        let ifaces = self.wanted_lock_ifaces();
+        let mut text = String::new();
+        let mut what: Vec<String> = Vec::new();
+        if let Some(l) = &self.rules.leak_lock {
+            text = pfrules::render_lock(l, &ifaces);
+            what.push(format!("防泄露锁（{}）", l.summary()));
+        }
+        match (self.rules.block_all.as_ref(), self.blocked) {
             (Some(policy), true) => {
-                let text = pfrules::render(&policy);
-                log::debug!("装入 pf 规则:\n{text}");
-                // 先装规则再启用，避免 pf 已启用但规则还没到位的空档
-                self.anchor_empty = false;
-                pfctl(&["-a", ANCHOR, "-f", "-"], Some(&text))?;
-                self.enable()?;
-                log::info!("pf 规则已生效（{}）", pfrules::summary(&policy));
-                Ok(())
+                text.push_str(&pfrules::render(policy));
+                what.push(format!("全局断网（{}）", pfrules::summary(policy)));
             }
             // 放行期间「始终阻断 IPv6」：只装 IPv6 的规则
             (Some(policy), false) if self.rules.block_ipv6 => {
-                let text = pfrules::render_v6(&policy, self.rules.v6_probe);
-                log::debug!("装入 pf 规则:\n{text}");
-                self.anchor_empty = false;
-                pfctl(&["-a", ANCHOR, "-f", "-"], Some(&text))?;
-                self.enable()?;
-                log::info!("pf 规则已生效：始终阻断 IPv6（{}）", pfrules::summary(&policy));
-                Ok(())
+                text.push_str(&pfrules::render_v6(policy, self.rules.v6_probe));
+                what.push(format!("始终阻断 IPv6（{}）", pfrules::summary(policy)));
             }
-            _ => {
-                // 没有全局断网规则时，每次阻断、放行都会走到这里：锚点已经是空的就不再运行 pfctl
-                if !self.anchor_empty {
-                    flush_anchor()?;
-                    self.anchor_empty = true;
+            _ => {}
+        }
+        if text.is_empty() {
+            // 没有全局断网规则、也没开锁时，每次阻断、放行都会走到这里：锚点已经是空的就不再运行 pfctl
+            if !self.anchor_empty {
+                flush_anchor()?;
+                self.anchor_empty = true;
+            }
+            if !self.lock_ifaces.is_empty() {
+                log::info!("防泄露锁已解除");
+                self.lock_ifaces.clear();
+            }
+            self.release();
+            return Ok(());
+        }
+        log::debug!("装入 pf 规则:\n{text}");
+        // 先装规则再启用，避免 pf 已启用但规则还没到位的空档。整份规则一次替换：
+        // 失败时原来的规则（包括原来的锁）保持不变
+        self.anchor_empty = false;
+        pfctl(&["-a", ANCHOR, "-f", "-"], Some(&text))?;
+        self.enable()?;
+        if self.lock_ifaces != ifaces {
+            if ifaces.is_empty() {
+                log::info!("防泄露锁已解除");
+            } else {
+                log::info!("防泄露锁覆盖的网卡：{}", ifaces.join("、"));
+            }
+            self.lock_ifaces = ifaces;
+        }
+        log::info!("pf 规则已生效：{}", what.join("；"));
+        Ok(())
+    }
+}
+
+/// 地址能不能承载流量（不是链路本地、未指定地址）：只有 fe80:: 的系统网卡不算连着。
+fn usable(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => !v.is_link_local() && !v.is_unspecified(),
+        std::net::IpAddr::V6(v) => (v.segments()[0] & 0xffc0) != 0xfe80 && !v.is_unspecified(),
+    }
+}
+
+/// 系统里的一块网卡。
+struct Iface {
+    name: String,
+    /// 带 T2 芯片的 Mac 上连着芯片的内部网卡（见 [`T2_MAC`]）。
+    internal: bool,
+}
+
+/// 带 T2 芯片的 Mac（2018–2020 年的 Intel 机型）上，主机与 T2 芯片之间有一块内部网卡，名字也是 en 加数字，
+/// 主机这一侧的 MAC 地址固定是这个。触控 ID、触控栏等靠它和芯片通信（只用链路本地地址，到不了外网），不能锁。
+const T2_MAC: [u8; 6] = [0xac, 0xde, 0x48, 0x00, 0x11, 0x22];
+
+/// 系统里现在有的全部网卡（包括没有地址、没有启用的）。列不出来时返回空列表：
+/// 锁照样覆盖预设的 en0 … en15。
+fn present_interfaces() -> Vec<Iface> {
+    let mut out: Vec<Iface> = Vec::new();
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs 分配的链表在 freeifaddrs 之前一直有效；只读取其中的名称和 AF_LINK 地址。
+    unsafe {
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return out;
+        }
+        let mut p = ifap;
+        while !p.is_null() {
+            let i = &*p;
+            p = i.ifa_next;
+            if i.ifa_name.is_null() {
+                continue;
+            }
+            let name = std::ffi::CStr::from_ptr(i.ifa_name).to_string_lossy().into_owned();
+            let mut internal = false;
+            if !i.ifa_addr.is_null() && (*i.ifa_addr).sa_family as libc::c_int == libc::AF_LINK {
+                // sockaddr_dl：sdl_data 里先是网卡名（sdl_nlen 字节），后面是硬件地址（sdl_alen 字节）
+                let dl = &*(i.ifa_addr as *const libc::sockaddr_dl);
+                let (nlen, alen) = (dl.sdl_nlen as usize, dl.sdl_alen as usize);
+                let data = std::ptr::addr_of!(dl.sdl_data) as *const u8;
+                let offset = data as usize - (dl as *const libc::sockaddr_dl as usize);
+                if alen == T2_MAC.len() && offset + nlen + alen <= dl.sdl_len as usize {
+                    internal = std::slice::from_raw_parts(data.add(nlen), alen) == T2_MAC;
                 }
-                self.release();
-                Ok(())
+            }
+            match out.iter_mut().find(|x| x.name == name) {
+                Some(x) => x.internal |= internal,
+                None => out.push(Iface { name, internal }),
             }
         }
+        libc::freeifaddrs(ifap);
     }
+    out
 }
 
 impl PfFirewall {
@@ -250,8 +377,9 @@ impl Firewall for PfFirewall {
     fn set_rules(&mut self, rules: Rules) -> Result<()> {
         let changed = rules.block_all != self.rules.block_all
             || rules.block_ipv6 != self.rules.block_ipv6
-            || rules.v6_probe != self.rules.v6_probe;
-        // 第一次设置规则时（启动）也同步一次：「始终阻断 IPv6」在放行状态下也要生效
+            || rules.v6_probe != self.rules.v6_probe
+            || rules.leak_lock != self.rules.leak_lock;
+        // 第一次设置规则时（启动）也同步一次：「始终阻断 IPv6」、防泄露锁在放行状态下也要生效
         let first = !self.synced_once;
         self.synced_once = true;
         self.rules = rules;
@@ -264,6 +392,30 @@ impl Firewall for PfFirewall {
 
     fn has_pending(&self) -> bool {
         self.dirty
+    }
+
+    /// 网卡有增减：出现了锁还没覆盖的物理网卡（编号超出预设范围的）时重新装一次规则；
+    /// 否则只更新界面上显示的网卡。
+    fn network_changed(&mut self) -> Result<()> {
+        if self.rules.leak_lock.is_none() || !self.synced_once {
+            return Ok(());
+        }
+        if self.dirty || self.wanted_lock_ifaces() != self.lock_ifaces {
+            return self.sync();
+        }
+        self.refresh_nics();
+        Ok(())
+    }
+
+    fn leak_lock(&self) -> Option<LeakLockStatus> {
+        self.rules.leak_lock.as_ref()?;
+        let error = match &self.lock_error {
+            Some(e) => Some(e.clone()),
+            None if self.lock_ifaces.is_empty() => Some("规则还没有装上".to_owned()),
+            None => None,
+        };
+        let (locked, exempt) = if error.is_none() { self.lock_nics.clone() } else { Default::default() };
+        Some(LeakLockStatus { locked, exempt, error })
     }
 
     fn per_app(&self) -> bool {

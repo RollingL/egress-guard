@@ -1,0 +1,13 @@
+# 临时：验证防泄露锁的 pf 规则（合并前删除）
+name: tmp-pf-lock
+on:
+  push:
+    branches: [claude/project-thread-lnrceq]
+    paths: ['scripts/macos/tmp/**', '.github/workflows/tmp-pf-lock.yml']
+jobs:
+  pf:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/macos/tmp/quick.sh

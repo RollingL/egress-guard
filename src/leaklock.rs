@@ -27,7 +27,7 @@ use crate::blockall::lan_nets;
 /// 这个平台的拦截后端有没有实现防泄露锁。没有实现时界面不显示这一页，配置里开了也不生效。
 /// 每个平台各占一行，各自实现后把自己那一行改成 true。
 #[cfg(target_os = "macos")]
-pub const SUPPORTED: bool = false;
+pub const SUPPORTED: bool = true;
 
 /// 同上（Windows）。
 #[cfg(windows)]
