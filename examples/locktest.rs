@@ -9,7 +9,8 @@
 //! - `--allow-app`：验证期间一直放行的程序（例如 CI 的运行器，免得它和服务器断开）。
 //! - `--up/--down`：连上、断开一个 VPN（例如 WireGuard 隧道服务）的命令；`--tunnel-ip` 是只走隧道的一个地址，
 //!   `--tunnel-name` 是隧道网卡的名称。给了这些参数才验证「VPN 网卡不受影响、新建后自动放行」。
-//! - `--dhcp`：只验证锁开着时 DHCP 续租（`ipconfig /renew`）照常成功，不做其他验证。
+//! - `--dhcp`：只验证锁开着时物理网卡放掉地址后能重新从 DHCP 拿到地址（`ipconfig /release` 再 `/renew`，
+//!   期间这台机器会断网几秒），不做其他验证。
 
 #[cfg(not(windows))]
 fn main() {
@@ -24,7 +25,7 @@ fn main() {
 #[cfg(windows)]
 mod win {
     use std::io::{Read, Write};
-    use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::{Arc, Mutex};
@@ -35,6 +36,7 @@ mod win {
     use egress_guard::controller::{Firewall, Rules};
     use egress_guard::engine::{self, Status};
     use egress_guard::leaklock::LeakLockPolicy;
+    use egress_guard::leaktest::ifaces;
     use egress_guard::wfpcore::lock_exempt;
     use egress_guard::win::{nics, wfp};
 
@@ -184,36 +186,99 @@ mod win {
         a
     }
 
-    /// `ipconfig /renew`：是否成功，以及输出里和续租有关的几行。
-    fn dhcp_renew() -> (bool, String) {
+    /// 运行 ipconfig：是否成功，以及输出里和地址、DHCP 有关的几行。
+    fn ipconfig(args: &[&str]) -> (bool, String) {
         let t = Instant::now();
-        match Command::new("ipconfig").arg("/renew").output() {
+        match Command::new("ipconfig").args(args).output() {
             Ok(o) => {
                 let text = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
-                let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| l.contains("IPv4") || l.contains("DHCP") || l.contains("rror")).collect();
+                let keep = ["IPv4", "DHCP", "Lease", "rror", "unable", "failed"];
+                let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| keep.iter().any(|k| l.contains(k))).collect();
                 (o.status.success(), format!("退出码 {:?}，{} 毫秒；{}", o.status.code(), t.elapsed().as_millis(), lines.join(" | ")))
             }
             Err(e) => (false, format!("无法运行 ipconfig：{e}")),
         }
     }
 
-    /// 锁开着时 DHCP 续租照常成功。
+    /// 这块网卡上现在的 IPv4 地址（不算 169.254 的自动地址）。
+    fn v4_of(name: &str) -> Vec<Ipv4Addr> {
+        ifaces::adapters()
+            .into_iter()
+            .filter(|a| a.name == name)
+            .flat_map(|a| a.addrs)
+            .filter_map(|ip| match ip {
+                IpAddr::V4(v) if !v.is_link_local() => Some(v),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 等这块网卡的 IPv4 地址出现（want = true）或消失，最多等 limit；返回是否等到、最后看到的地址和用时。
+    fn wait_v4(name: &str, want: bool, limit: Duration) -> (bool, Vec<Ipv4Addr>, Duration) {
+        let t = Instant::now();
+        loop {
+            let v = v4_of(name);
+            if v.is_empty() != want {
+                return (true, v, t.elapsed());
+            }
+            if t.elapsed() >= limit {
+                return (false, v, t.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// 锁开着时，物理网卡放掉地址后能重新从 DHCP 拿到地址（和新插上一块网卡、新连上一个 Wi-Fi 是同一个过程：
+    /// 网卡还没有地址，从 0.0.0.0:68 向 255.255.255.255:67 广播）。
     fn run_dhcp(args: &Args) -> i32 {
         let mut r = Report { failed: 0 };
-        let (ok, out) = dhcp_renew();
-        println!("开锁之前续租：{ok}（{out}）");
-        if !ok {
-            println!("这台机器不开锁也续租不了，跳过");
+        let Some(nic) = nics::list().unwrap_or_default().into_iter().find(|n| n.hardware && n.up) else {
+            println!("没有连着的硬件网卡，跳过");
+            return 0;
+        };
+        let name = nic.name.as_str();
+        let before = v4_of(name);
+        println!("网卡 {name}（{}）：现在的地址 {before:?}", nic.description);
+        println!("  ipconfig /all：{}", ipconfig(&["/all"]).1);
+        if before.is_empty() {
+            println!("这块网卡没有 IPv4 地址，跳过");
             return 0;
         }
+
         let mut fw = wfp::open().expect("打开 WFP（需要管理员）");
         let policy = LeakLockPolicy { allow_apps: args.allow_apps.clone(), ..Default::default() };
         fw.set_rules(Rules { leak_lock: Some(policy), ..Default::default() }).expect("装上锁");
         let x = tcp(resolve_ip("1.1.1.1:80"), CONNECT_TIMEOUT);
         r.check(x.0 != Outcome::Connected, "锁生效（名单为空，连不上外网）", show(&x));
-        let (ok, out) = dhcp_renew();
-        r.check(ok, "锁开着时 DHCP 续租成功", out);
+
+        let (_, out) = ipconfig(&["/release", name]);
+        println!("  放掉地址：{out}");
+        let (gone, left, took) = wait_v4(name, false, Duration::from_secs(10));
+        if !gone {
+            // 地址不是 DHCP 给的（或系统不让放）：这台机器验证不了，不算失败
+            println!("地址没有被放掉（{left:?}），这块网卡多半不是用 DHCP 取的地址，跳过");
+            drop(fw);
+            return 0;
+        }
+        println!("  地址已放掉（{} 毫秒）", took.as_millis());
+
+        let t = Instant::now();
+        let (_, out) = ipconfig(&["/renew", name]);
+        let (back, now, _) = wait_v4(name, true, Duration::from_secs(30));
+        r.check(back, "锁开着时，没有地址的物理网卡重新从 DHCP 拿到了地址", format!("{now:?}，{} 毫秒；{out}", t.elapsed().as_millis()));
+        let x = tcp(resolve_ip("1.1.1.1:80"), CONNECT_TIMEOUT);
+        r.check(x.0 != Outcome::Connected, "拿到地址之后锁仍然生效", show(&x));
         drop(fw);
+
+        if !back {
+            // 关了锁再取一次：分清是锁拦住了 DHCP，还是这台机器本来就取不回来
+            let (_, out) = ipconfig(&["/renew", name]);
+            let (ok, now, _) = wait_v4(name, true, Duration::from_secs(30));
+            println!("  关锁之后重新获取：{}（{now:?}；{out}）", if ok { "成功，说明是锁拦住了 DHCP" } else { "仍然失败，和锁无关" });
+        }
+        println!("  ipconfig /all：{}", ipconfig(&["/all"]).1);
+        let x = tcp(resolve_ip("1.1.1.1:80"), CONNECT_TIMEOUT);
+        r.check(x.0 == Outcome::Connected, "关锁之后外网恢复", show(&x));
         println!("\n结果：{}", if r.failed == 0 { "全部通过".to_owned() } else { format!("{} 项失败", r.failed) });
         i32::from(r.failed != 0)
     }

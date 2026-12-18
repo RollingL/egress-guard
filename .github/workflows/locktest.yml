@@ -48,7 +48,7 @@ jobs:
           $a = @(); foreach ($p in $apps) { $a += '--allow-app'; $a += $p }
           ./target/release/examples/locktest.exe @a --up "$d\up.cmd" --down "$d\down.cmd" --tunnel-ip 10.99.0.9 --tunnel-name wg9
           if ($LASTEXITCODE -ne 0) { Write-Error "有验证项失败（退出码 $LASTEXITCODE）" }
-      - name: 锁开着时 DHCP 续租（放在最后）
+      - name: 锁开着时重新从 DHCP 取地址（会断网几秒，放在最后）
         if: always()
         continue-on-error: true
         timeout-minutes: 5
@@ -57,4 +57,4 @@ jobs:
           $apps = @(Get-Process | Where-Object { $_.Name -like 'Runner.*' -and $_.Path } | Select-Object -ExpandProperty Path -Unique)
           $a = @(); foreach ($p in $apps) { $a += '--allow-app'; $a += $p }
           ./target/release/examples/locktest.exe @a --dhcp
-          if ($LASTEXITCODE -ne 0) { Write-Error "DHCP 续租验证失败" }
+          if ($LASTEXITCODE -ne 0) { Write-Error "DHCP 验证失败" }
