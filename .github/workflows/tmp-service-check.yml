@@ -1,4 +1,4 @@
-# 临时：在 GitHub 的 Windows / macOS 机器上，用已发布的程序实测各个外部服务。测完就删。
+# 临时：看各个检测服务支持哪些 TLS 版本。测完就删。
 name: 临时：外部服务实测
 
 on:
@@ -10,104 +10,42 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    name: 实测（${{ matrix.os }}）
+  tls:
+    name: TLS 版本（Linux，openssl）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - shell: bash
+        run: |
+          r=$(tr -dc a-z0-9 </dev/urandom | head -c 11)
+          hosts="ws.dnscheck.tools dnscheck.tools myip.addr.tools api.ip.sb api-ipv4.ip.sb stat.ripe.net api.ipify.org ifconfig.me checkip.amazonaws.com api.github.com
+            a$r$r${r:0:9}.map.help.every1dns.net a$r$r${r:0:7}.u.fastly-analytics.com a${r}a.ipv4.surfsharkdns.com a$r$r$r${r:0:6}-1.ipleak.net a$r.dns4.browserleaks.net"
+          for h in $hosts; do
+            for v in tls1_2 tls1_3; do
+              out=$(echo | timeout 15 openssl s_client -connect "$h:443" -servername "$h" -$v 2>&1)
+              ok=$(echo "$out" | grep -E '^New, ' | head -1)
+              err=$(echo "$out" | grep -iE 'alert|errno|getaddrinfo|:error:' | head -1)
+              echo "$h | $v | ${ok:-无} | $err"
+            done
+          done
+  native:
+    name: 系统自带 TLS（${{ matrix.os }}）
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest]
     steps:
-      - name: 下载发布版
-        shell: pwsh
-        run: |
-          $v = '0.9.16'
-          $plat = if ($IsWindows) { 'windows' } else { 'macos' }
-          $zip = Join-Path $env:RUNNER_TEMP 'eg.zip'
-          $dir = Join-Path $env:RUNNER_TEMP 'eg'
-          Invoke-WebRequest -Uri "https://github.com/RollingL/egress-guard/releases/download/v$v/egress-guard-v$v-$plat.zip" -OutFile $zip
-          if ($IsWindows) {
-            Expand-Archive $zip -DestinationPath $dir -Force
-            $bin = Join-Path $dir 'egress-guard.exe'
-          } else {
-            New-Item -ItemType Directory -Force $dir | Out-Null
-            ditto -x -k $zip $dir
-            $bin = (Get-ChildItem $dir -Recurse -Filter 'egress-guard' | Where-Object { $_.FullName -like '*Contents/MacOS/egress-guard' } | Select-Object -First 1).FullName
-          }
-          & $bin --version
-          "EG_BIN=$bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-
-      - name: 实测
-        shell: pwsh
+      - shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
-          [Console]::OutputEncoding = [Text.Encoding]::UTF8
-          $bin = $env:EG_BIN
-          $ip = (Invoke-RestMethod https://checkip.amazonaws.com).Trim()
-          "本机出口：$ip"
-          function Cfg($name, $body) {
-            $p = Join-Path $env:RUNNER_TEMP "$name.toml"
-            "whitelist = [`"$ip`"]`n$body" | Set-Content -Encoding utf8 $p
-            $p
-          }
-          function Now { (Get-Date).ToUniversalTime().ToString('HH:mm:ss') }
-
-          "##### 1 完整泄露测试（第 1 轮，$(Now)）"
-          $full = Cfg 'full' ''
-          & $bin -c $full leak-test
-          Start-Sleep 40
-
-          "##### 2 ip.sb：同时发 10 个请求（$(Now)）"
-          $codes = 1..10 | ForEach-Object -Parallel {
-            try {
-              $r = Invoke-WebRequest -Uri "https://api.ip.sb/geoip/8.8.$_.8" -UserAgent 'egress-guard/0.9.16' -SkipHttpErrorCheck -TimeoutSec 10
-              $h = ($r.Headers.GetEnumerator() | Where-Object { $_.Key -match 'rate|retry' } | ForEach-Object { "$($_.Key)=$($_.Value -join ',')" }) -join ' '
-              $b = if ($r.StatusCode -ne 200) { ([string]$r.Content).Substring(0, [Math]::Min(160, ([string]$r.Content).Length)) } else { '' }
-              "$($r.StatusCode) $h $b"
-            } catch { "ERR $($_.Exception.Message)" }
-          } -ThrottleLimit 10
-          $codes
-          Start-Sleep 40
-
-          "##### 3 ip.sb：每秒 1 个，共 10 个（$(Now)）"
-          1..10 | ForEach-Object {
-            try {
-              $r = Invoke-WebRequest -Uri "https://api.ip.sb/geoip/9.9.$_.9" -UserAgent 'egress-guard/0.9.16' -SkipHttpErrorCheck -TimeoutSec 10
-              "$($r.StatusCode)"
-            } catch { "ERR $($_.Exception.Message)" }
-            Start-Sleep 1
-          }
-          Start-Sleep 30
-
-          foreach ($i in 2, 3, 4) {
-            "##### 4 完整泄露测试（第 $i 轮，$(Now)）"
-            & $bin -c $full leak-test --dns
-            Start-Sleep 30
-          }
-
-          "##### 5 STUN 服务器逐个测（$(Now)）"
-          foreach ($s in 'myip.addr.tools:3478', 'stun.cloudflare.com:3478', 'stun.l.google.com:19302', 'stun.miwifi.com:3478') {
-            "--- $s"
-            $c = Cfg 'stun' "[leak_test]`nstun_servers = [`"$s`"]"
-            & $bin -c $c leak-test --webrtc
-          }
-
-          "##### 6 出口查询服务逐个测（$(Now)）"
-          foreach ($u in 'https://api-ipv4.ip.sb/ip', 'https://api.ipify.org', 'https://ifconfig.me/ip', 'https://checkip.amazonaws.com') {
-            "--- $u"
-            $c = Cfg 'ip' "[detect]`nservices = [`"$u`"]"
-            $t = Measure-Command { & $bin -c $c ip | Out-Host }
-            "耗时 $([int]$t.TotalMilliseconds) ms"
-          }
-
-          "##### 7 域名记录（$(Now)）"
-          foreach ($h in 'api-ipv6.ip.sb', 'api6.ipify.org', 'v6.ident.me') {
-            "--- AAAA $h"
-            nslookup -type=AAAA $h 2>&1 | Select-Object -Last 6 | Out-Host
-          }
-          foreach ($h in 'abcdefghijkl.dns4.browserleaks.net', 'abcdefghijklm.ipv4.surfsharkdns.com', 'ws.dnscheck.tools') {
-            "--- A $h"
-            nslookup $h 2>&1 | Select-Object -Last 6 | Out-Host
+          $curl = if ($IsWindows) { 'curl.exe' } else { '/usr/bin/curl' }
+          & $curl --version | Select-Object -First 1
+          foreach ($h in 'ws.dnscheck.tools', 'dnscheck.tools', 'api.ip.sb') {
+            "--- $h 最高 TLS 1.2"
+            & $curl -sS -o /dev/null -m 15 -w '%{http_code} %{ssl_version}\n' --tls-max 1.2 "https://$h/"
+            "--- $h 不限"
+            & $curl -sS -o /dev/null -m 15 -w '%{http_code} %{ssl_version}\n' "https://$h/"
           }
           exit 0
