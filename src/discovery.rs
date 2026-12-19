@@ -284,7 +284,10 @@ pub fn descendants_of_targets(
         .iter()
         .map(|p| if p.path.is_empty() { None } else { lookup_target(&normalize(&p.path), targets) })
         .collect();
-    let browser_at = |i: usize| !procs[i].path.is_empty() && is_browser(&normalize(&procs[i].path));
+    // 是不是浏览器：同上，祖先链反复经过同一个进程时只判断一次
+    let browser: Vec<std::cell::OnceCell<bool>> = procs.iter().map(|_| std::cell::OnceCell::new()).collect();
+    let browser_at =
+        |i: usize| *browser[i].get_or_init(|| !procs[i].path.is_empty() && is_browser(&normalize(&procs[i].path)));
     // 记住的进程只归属到还在配置里的受控应用（设置可能刚改过）
     let active: HashSet<&String> = targets.values().flatten().collect();
     let mut out = Vec::new();
@@ -514,13 +517,16 @@ pub struct Learned {
     dirty: bool,
     /// 文件在、但读不出来（不是「不存在」）：先不写入，免得用不全的记录把它覆盖掉；之后再试着读（[`Learned::retry_read`]）。
     unread: bool,
+    /// 上一次写文件失败了：之后每一轮重试（只在第一次失败时警告），写成功时说一声。
+    save_failed: bool,
 }
 
 const CONFIRMED_PREFIX: &str = "#confirmed\t";
 
 impl Learned {
     pub fn load(file: Option<PathBuf>) -> Self {
-        let mut me = Self { file, map: BTreeMap::new(), confirmed: BTreeSet::new(), dirty: false, unread: false };
+        let mut me =
+            Self { file, map: BTreeMap::new(), confirmed: BTreeSet::new(), dirty: false, unread: false, save_failed: false };
         if let Err(e) = me.read_file() {
             me.unread = true;
             if let Some(f) = &me.file {
@@ -607,16 +613,17 @@ impl Learned {
         self.map.iter().map(|(k, (p, r))| (k, p, r))
     }
 
-    /// 有改动时写入文件（整个文件重写并同步到磁盘）。文件读不出来时先不写，等读到以后合并再写。
+    /// 有改动时写入文件（整个文件重写并同步到磁盘）。文件读不出来时先不写，等读到以后合并再写；
+    /// 写失败时留着改动，下一轮再写。
     pub fn flush(&mut self) {
         if self.dirty && !self.unread {
-            self.dirty = false;
-            self.save();
+            self.dirty = !self.save();
         }
     }
 
-    fn save(&self) {
-        let Some(f) = &self.file else { return };
+    /// 写入文件，返回是否成功（没有文件时算成功）。
+    fn save(&mut self) -> bool {
+        let Some(f) = &self.file else { return true };
         let mut text = String::from("# egress-guard 自动识别的子进程程序：子程序路径<TAB>所属受控应用（可删除此文件以清空）\n");
         for (p, roots) in self.map.values() {
             for root in roots {
@@ -627,8 +634,21 @@ impl Learned {
             text.push_str(&format!("{CONFIRMED_PREFIX}{c}\n"));
         }
         // 原子替换：写到一半崩溃不会留下截断的记录
-        if let Err(e) = crate::config::write_atomic(f, text.as_bytes(), None) {
-            log::warn!("无法保存子进程记录 {}: {e}", f.display());
+        match crate::config::write_atomic(f, text.as_bytes(), None) {
+            Ok(()) => {
+                if std::mem::take(&mut self.save_failed) {
+                    log::info!("子进程记录已保存到 {}", f.display());
+                }
+                true
+            }
+            Err(e) => {
+                if std::mem::replace(&mut self.save_failed, true) {
+                    log::debug!("仍然无法保存子进程记录 {}: {e}", f.display());
+                } else {
+                    log::warn!("无法保存子进程记录 {}: {e}；之后每一轮重试", f.display());
+                }
+                false
+            }
         }
     }
 }
@@ -1186,6 +1206,23 @@ mod tests {
         let l3 = Learned::load(Some(f.clone()));
         assert_eq!(l3.iter().next().unwrap().2.len(), 2);
         assert_eq!(std::fs::read_to_string(&f).unwrap().lines().filter(|l| !l.starts_with('#')).count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 写文件失败（这里是目录还不存在）：改动留着，下一轮再写，而不是丢掉。
+    #[test]
+    fn failed_learned_save_is_retried() {
+        let dir = std::env::temp_dir().join(format!("eg-learned-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = dir.join("learned-apps.txt");
+        let mut l = Learned::load(Some(f.clone()));
+        assert!(l.add(Path::new(r"C:\A\b.exe"), "c:\\a\\root.exe"));
+        l.flush();
+        assert!(!f.exists() && l.dirty, "写失败时留着改动");
+        std::fs::create_dir_all(&dir).unwrap();
+        l.flush();
+        assert!(!l.dirty);
+        assert_eq!(Learned::load(Some(f.clone())).iter().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

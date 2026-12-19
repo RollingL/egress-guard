@@ -155,6 +155,8 @@ impl Snapshot {
         }
 
         match (&self.routes, &newer.routes) {
+            // 大多数通知前后路由表完全一样：整表相等就不必按地址族筛选、求差集
+            (Some(ra), Some(rb)) if ra == rb => {}
             (Some(ra), Some(rb)) => {
                 let ra: BTreeSet<&Route> = ra.iter().filter(|r| keep(&r.dst)).collect();
                 let rb: BTreeSet<&Route> = rb.iter().filter(|r| keep(&r.dst)).collect();
