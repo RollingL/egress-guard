@@ -20,8 +20,10 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 fn tcp4_table() -> Result<Vec<MIB_TCPROW_OWNER_PID>> {
     let mut size = 0u32;
     for _ in 0..5 {
-        let mut buf = vec![0u8; size as usize + 1024];
-        size = buf.len() as u32;
+        // u64 保证表头和各行按它们的类型对齐（Vec<u8> 不保证）
+        let mut buf = vec![0u64; (size as usize + 1024).div_ceil(8)];
+        let bytes = buf.len() * 8;
+        size = bytes as u32;
         let r = unsafe {
             GetExtendedTcpTable(
                 Some(buf.as_mut_ptr() as *mut _),
@@ -35,8 +37,13 @@ fn tcp4_table() -> Result<Vec<MIB_TCPROW_OWNER_PID>> {
         match r {
             0 => {
                 let table = buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
-                let n = unsafe { (*table).dwNumEntries } as usize;
-                let rows = unsafe { std::slice::from_raw_parts((*table).table.as_ptr(), n) };
+                let room = (bytes - std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table))
+                    / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+                // SAFETY: 缓冲区对齐、由系统填好；行数不超过缓冲区实际能放下的
+                let rows = unsafe {
+                    let first = std::ptr::addr_of!((*table).table).cast::<MIB_TCPROW_OWNER_PID>();
+                    std::slice::from_raw_parts(first, ((*table).dwNumEntries as usize).min(room))
+                };
                 return Ok(rows.to_vec());
             }
             ERROR_INSUFFICIENT_BUFFER => continue,

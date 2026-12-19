@@ -50,6 +50,8 @@ pub type WfpFirewall = Wfp<WinApi>;
 /// 打开的 WFP 动态会话。
 pub struct WinApi {
     engine: HANDLE,
+    /// 有已经开始、还没提交或回滚的事务。
+    in_txn: bool,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -89,7 +91,7 @@ impl WinApi {
             },
             "FwpmEngineOpen0",
         )?;
-        let api = Self { engine };
+        let api = Self { engine, in_txn: false };
 
         // 两个子层都用很高的权重；谁先谁后不影响结果（任何一个子层阻断，连接就被阻断）
         for (key, name, weight) in
@@ -141,15 +143,21 @@ impl WinApi {
 
 impl Api for WinApi {
     fn begin(&mut self) -> Result<()> {
-        check(unsafe { FwpmTransactionBegin0(self.engine, 0) }, "FwpmTransactionBegin0")
+        check(unsafe { FwpmTransactionBegin0(self.engine, 0) }, "FwpmTransactionBegin0")?;
+        self.in_txn = true;
+        Ok(())
     }
 
     fn commit(&mut self) -> Result<()> {
-        check(unsafe { FwpmTransactionCommit0(self.engine) }, "FwpmTransactionCommit0")
+        // 提交失败时事务还开着，由调用方回滚（abort）
+        check(unsafe { FwpmTransactionCommit0(self.engine) }, "FwpmTransactionCommit0")?;
+        self.in_txn = false;
+        Ok(())
     }
 
     fn abort(&mut self) {
         unsafe { FwpmTransactionAbort0(self.engine) };
+        self.in_txn = false;
     }
 
     fn add(&mut self, sub: Sub, layer: &Layer, f: &Filter<'_>) -> Result<u64> {
@@ -265,6 +273,16 @@ impl Api for WinApi {
 
 impl Drop for WinApi {
     fn drop(&mut self) {
+        // 引擎 panic 展开时不关闭会话：阻断规则、防泄露锁留在 WFP 里继续生效（与 macOS 的 pf、网络扩展一样），
+        // 动态会话到进程退出时才由系统清理。只回滚 panic 时还没提交的事务：已提交的规则不受影响，
+        // 否则它一直占着 WFP 的事务，其他程序（包括系统防火墙）都改不了规则
+        if std::thread::panicking() {
+            if self.in_txn {
+                unsafe { FwpmTransactionAbort0(self.engine) };
+            }
+            log::error!("引擎异常退出，WFP 阻断规则保持不变（程序退出时由系统移除）");
+            return;
+        }
         // 关闭动态会话后，系统自动删除本会话的全部子层与过滤器
         unsafe { FwpmEngineClose0(self.engine) };
         log::info!("WFP 会话已关闭，所有阻断规则已移除");
