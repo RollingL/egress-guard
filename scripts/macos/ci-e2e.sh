@@ -577,7 +577,10 @@ sudo grep -E '本工具的 pf 规则不见了|pf 被关掉了' /Library/Logs/egr
   || fail "清掉本工具的 pf 规则后：${H_FLUSH}"
 [[ "$H_PFD" == ok* ]] && echo "OK：pf 被关掉（pfctl -d）后，自检 ${H_PFD#ok } 秒内重新启用并记了日志" \
   || fail "pfctl -d 之后：${H_PFD}"
-[[ "$H_RULES" == "$B_RULES" ]] && echo "OK：自检恢复后的规则与原来的一样" || fail "自检恢复后的规则与原来的不一样：$(diff <(echo "$B_RULES") <(echo "$H_RULES") | head -10)"
+# pf 为规则里直接写的地址列表建的匿名表每次装入都换名字（__automatic_<十六进制>_N）：比较前去掉这部分
+pf_norm() { sed -E 's/__automatic_[0-9a-f]+_/__automatic_/g' <<<"$1"; }
+[[ "$(pf_norm "$H_RULES")" == "$(pf_norm "$B_RULES")" ]] && echo "OK：自检恢复后的规则与原来的一样" \
+  || fail "自检恢复后的规则与原来的不一样：$(diff <(pf_norm "$B_RULES") <(pf_norm "$H_RULES") | head -10)"
 
 step "新功能截图：连接记录、VPN 守护、IPv6、检查更新、自动泄露测试、系统通知"
 shot 13-events-light events 5
