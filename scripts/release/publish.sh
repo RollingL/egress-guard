@@ -10,6 +10,8 @@
 # - 其他同标签草稿：报错，不动它。
 # - 资产按名字、大小和 SHA-256 与本地安装包核对；确定对不上的删掉重传，暂时无法核实（下载失败）时保留并失败退出。
 # - 公开前确认标签剥离到的提交就是本次提交；标签不存在时先绑定到本次提交，并发创建时读回再核对。
+# - 版本号不低于现在的「最新发布」时才标为最新：排在新版本后面才公开的旧版本（例如失败后自动重跑）
+#   不会把界面「检查更新」读到的最新版本改回旧的。
 # - 任何一步失败都保持草稿状态。
 set -euo pipefail
 
@@ -24,6 +26,8 @@ ASSETS=("egress-guard-v$V-windows.zip" "egress-guard-v$V-macos.zip")
 die() { echo "::error::$*" >&2; exit 1; }
 sha256() { sha256sum "$1" | cut -d' ' -f1; }
 size() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1"; }
+# $1 不低于 $2（按版本号比较：0.9.10 高于 0.9.9）
+version_ge() { [[ "$(printf '%s\n' "$1" "$2" | sort -V | tail -n 1)" == "$1" ]]; }
 
 # 调用 gh api；失败时把 HTTP 状态码放进 $HTTP，输出放进 $OUT
 api() {
@@ -55,7 +59,7 @@ tag_commit() {
     type=$(jq -r .object.type <<<"$OUT")
     obj=$(jq -r .object.sha <<<"$OUT")
   done
-  [[ "$type" == commit ]] || die "标签 $TAG 指向 $type，不是提交"
+  [[ "$type" == commit ]] || die "标签 $TAG 指向 ${type}，不是提交"
   echo "$obj"
 }
 
@@ -71,13 +75,13 @@ ours=$(jq -c --arg s "$SHA" --arg m "$MARK" 'select(.target_commitish == $s and 
 n_same=$(grep -c . <<<"$same" || true)
 n_ours=$(grep -c . <<<"$ours" || true)
 if (( n_same > n_ours )); then
-  die "已有不是本流程（提交 $SHA）创建的 $TAG 草稿，请先人工处理"
+  die "已有不是本流程（提交 ${SHA}）创建的 $TAG 草稿，请先人工处理"
 fi
 (( n_ours <= 1 )) || die "有 $n_ours 个本流程的 $TAG 草稿，请先删掉多余的"
 
 # 2. 标签如果已经存在，必须指向本次提交
 existing=$(tag_commit)
-[[ -z "$existing" || "$existing" == "$SHA" ]] || die "标签 $TAG 已存在并指向 $existing，不是 $SHA"
+[[ -z "$existing" || "$existing" == "$SHA" ]] || die "标签 $TAG 已存在并指向 ${existing}，不是 $SHA"
 
 # 3. 续用或新建草稿
 if (( n_ours == 1 )); then
@@ -129,7 +133,7 @@ for f in "${ASSETS[@]}"; do
       echo "$f 已上传且一致"
       continue
     fi
-    (( rc == 1 )) || die "暂时无法核实已上传的 $f（下载失败），保留现有资产，请稍后重跑"
+    (( rc == 1 )) || die "暂时无法核实已上传的 ${f}（下载失败），保留现有资产，请稍后重跑"
   fi
   if [[ -n "$a" ]]; then
     echo "$f 与本地不一致或没有传完，重传"
@@ -161,12 +165,27 @@ if [[ -z "$existing" ]]; then
 fi
 [[ "$existing" == "$SHA" ]] || die "标签 $TAG 指向 ${existing:-（不存在）}，不是 $SHA"
 
-# 7. 公开前最后确认草稿本身没被改过
+# 7. 要不要标为最新发布。界面「检查更新」读的是最新发布（/releases/latest），而 GitHub 公开时默认把它标为最新：
+#    比现在的最新发布旧的版本只公开、不标为最新。还没有任何发布（404）时标为最新；查询出错时保持草稿、失败退出
+if api "repos/$R/releases/latest"; then
+  latest=$(jq -r '.tag_name // ""' <<<"$OUT")
+elif [[ "$HTTP" == 404 ]]; then
+  latest=""
+else
+  die "查询最新发布失败：$OUT"
+fi
+make_latest=true
+if [[ -n "$latest" ]] && ! version_ge "$V" "${latest#v}"; then
+  make_latest=false
+  echo "现在的最新发布 ${latest} 比 ${TAG} 新：${TAG} 公开但不标为最新"
+fi
+
+# 8. 公开前最后确认草稿本身没被改过
 api "repos/$R/releases/$ID" || die "读取草稿失败：$OUT"
 [[ "$(jq -r .tag_name <<<"$OUT")" == "$TAG" && "$(jq -r .draft <<<"$OUT")" == true ]] || die "草稿 $ID 已被修改：$OUT"
-api -X PATCH "repos/$R/releases/$ID" -F draft=false || die "公开失败：$OUT"
+api -X PATCH "repos/$R/releases/$ID" -F draft=false -f make_latest="$make_latest" || die "公开失败：$OUT"
 
-# 8. 公开后再核对一次（审计用）
+# 9. 公开后再核对一次（审计用）
 [[ "$(tag_commit)" == "$SHA" ]] || die "公开后标签 $TAG 不再指向 $SHA"
 verify_assets
-echo "已公开 $TAG（$SHA）"
+echo "已公开 ${TAG}（${SHA}）"

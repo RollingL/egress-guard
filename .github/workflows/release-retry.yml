@@ -3,6 +3,8 @@ name: 发布失败时自动重跑一次
 # GitHub 的 macOS 机器偶尔被收走、和 GitHub 断联，或者 github.com 临时出错，发布就会失败或被取消，
 # 而重跑失败的作业通常就能过。这里在发布第一次失败或被取消后，自动「重跑失败的作业」一次；
 # 第二次还不行就不再重跑，留给人来看。手动取消的发布也会被重跑一次，要停下就再取消一次。
+# 被取消的发布如果已经不是 main 的最新提交就不重跑：发布排队时，新的发布会取消还在排队的旧发布，
+# 重跑旧的只会排到新的后面、再发布一遍旧版本（publish.sh 也不会把旧版本标为最新）。
 
 on:
   workflow_run:
@@ -17,16 +19,29 @@ jobs:
       github.event.workflow_run.run_attempt == 1 &&
       (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # contents: read 用来查 main 现在的提交
     permissions:
       actions: write
+      contents: read
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
         run: |
           set -euo pipefail
           # 等一会儿再重跑：GitHub 那边临时的故障（机器不够、服务出错）多半几分钟内就恢复
           sleep 120
+          # 等完再查 main：这两分钟里也可能合并了新的提交
+          if [[ "$CONCLUSION" == cancelled ]]; then
+            tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+            if [[ "$tip" != "$RUN_SHA" ]]; then
+              echo "被取消的发布对应的提交 ${RUN_SHA} 已经不是 main 的最新提交（${tip}），不重跑：$RUN_URL"
+              exit 0
+            fi
+          fi
           gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/rerun-failed-jobs"
           echo "已重跑失败的作业：$RUN_URL"

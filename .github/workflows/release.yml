@@ -63,7 +63,7 @@ jobs:
               type=$(jq -r .object.type <<<"$obj")
               tag=$(jq -r .object.sha <<<"$obj")
             done
-            [[ "$type" == commit && "$tag" == "$GITHUB_SHA" ]] || { echo "::error::标签 v$V 已存在并指向 $type $tag，不是 $GITHUB_SHA"; exit 1; }
+            [[ "$type" == commit && "$tag" == "$GITHUB_SHA" ]] || { echo "::error::标签 v$V 已存在并指向 $type ${tag}，不是 $GITHUB_SHA"; exit 1; }
           elif ! grep -q "HTTP 404" <<<"$ref"; then
             echo "::error::查询标签失败：$ref"
             exit 1
@@ -72,7 +72,8 @@ jobs:
           echo "release=true" >> "$GITHUB_OUTPUT"
       # 同一份代码已经通过 CI 就不再重跑：比较的是目录树（包括工作流文件本身），不是提交号。
       # PR 分支已经包含最新的 main 时，合并提交的目录树与 PR 最后一个提交的完全相同。
-      # 查询出错一律当作「没测过」，退回到重跑完整的 CI
+      # 运行列表里带着每次运行的提交的目录树（head_commit.tree_id），查一次就够。
+      # 查询出错或超时一律当作「没测过」，退回到重跑完整的 CI
       - id: t
         if: steps.v.outputs.release == 'true'
         env:
@@ -80,12 +81,10 @@ jobs:
         run: |
           set -uo pipefail
           tree=$(git rev-parse 'HEAD^{tree}')
-          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?status=success&per_page=30" \
-            --jq '.workflow_runs[] | "\(.id) \(.head_sha)"' 2>/dev/null) || runs=""
-          while read -r id sha; do
-            [[ -n "$sha" ]] || continue
-            t=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$sha" --jq .tree.sha 2>/dev/null) || continue
-            if [[ "$t" == "$tree" ]]; then
+          runs=$(timeout 60 gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?status=success&per_page=30" \
+            --jq '.workflow_runs[] | "\(.id) \(.head_commit.tree_id // "")"' 2>/dev/null) || runs=""
+          while read -r id t; do
+            if [[ -n "$t" && "$t" == "$tree" ]]; then
               echo "同一份代码已经通过了 CI：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id ，不再重跑"
               echo "tested=true" >> "$GITHUB_OUTPUT"
               exit 0
@@ -103,8 +102,11 @@ jobs:
   windows:
     name: Windows 安装包
     needs: [check, ci]
-    # 跳过了重复的 CI（skipped）也照常打包；CI 失败或被取消则不打包
-    if: ${{ !cancelled() && needs.check.outputs.release == 'true' && (needs.ci.result == 'success' || needs.ci.result == 'skipped') }}
+    # CI 通过才打包；CI 只有在 check 确认同一份代码已经测过（tested）时才可以是跳过（skipped）。
+    # check 本身失败时 CI 也会被跳过，这时不能打包（哪怕它已经输出了 release=true）
+    if: >-
+      ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.release == 'true' &&
+      (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && needs.check.outputs.tested == 'true')) }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -144,8 +146,11 @@ jobs:
   macos:
     name: macOS 安装包
     needs: [check, ci]
-    # 跳过了重复的 CI（skipped）也照常打包；CI 失败或被取消则不打包
-    if: ${{ !cancelled() && needs.check.outputs.release == 'true' && (needs.ci.result == 'success' || needs.ci.result == 'skipped') }}
+    # CI 通过才打包；CI 只有在 check 确认同一份代码已经测过（tested）时才可以是跳过（skipped）。
+    # check 本身失败时 CI 也会被跳过，这时不能打包（哪怕它已经输出了 release=true）
+    if: >-
+      ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.release == 'true' &&
+      (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && needs.check.outputs.tested == 'true')) }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -169,8 +174,8 @@ jobs:
           app="$x/Egress Guard.app"
           for f in egress-guard egress-guard-gui; do
             [[ -x "$app/Contents/MacOS/$f" ]] || { echo "::error::zip 里缺少 $f"; exit 1; }
-            lipo -archs "$app/Contents/MacOS/$f" | grep -q arm64 || { echo "::error::$f 不是通用二进制"; exit 1; }
-            lipo -archs "$app/Contents/MacOS/$f" | grep -q x86_64 || { echo "::error::$f 不是通用二进制"; exit 1; }
+            archs=" $(lipo -archs "$app/Contents/MacOS/$f") "
+            [[ "$archs" == *" arm64 "* && "$archs" == *" x86_64 "* ]] || { echo "::error::$f 不是通用二进制：${archs}"; exit 1; }
           done
           out=$("$app/Contents/MacOS/egress-guard" --version)
           [[ "$out" == *"$V"* ]] || { echo "::error::版本不符：$out"; exit 1; }
