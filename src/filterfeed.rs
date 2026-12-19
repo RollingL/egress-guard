@@ -256,7 +256,7 @@ impl FeedFirewall {
         self.hub.set(FilterState {
             blocked: self.blocked,
             inspect_existing: self.rules.kill_existing_tcp,
-            apps: self.rules.apps.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+            apps: app_paths(&self.rules.apps),
             block_ipv6: self.rules.block_ipv6,
             rev: 0,
         });
@@ -270,6 +270,21 @@ impl FeedFirewall {
     }
 }
 
+/// 发给扩展的程序路径：配置里写的路径，路径里有符号链接时（例如 Homebrew 装的命令行程序）再加上真实路径。
+/// 扩展按进程的真实路径匹配，只发配置里的路径时这样的程序不会被阻断。
+fn app_paths(apps: &[std::path::PathBuf]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in apps {
+        let real = std::fs::canonicalize(p).ok().filter(|r| r != p);
+        for s in std::iter::once(p.to_string_lossy().into_owned()).chain(real.map(|r| r.to_string_lossy().into_owned())) {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
 impl Firewall for FeedFirewall {
     fn block(&mut self) -> Result<()> {
         // 先通知扩展（只是内存里的一次更新），再改 pf
@@ -280,11 +295,16 @@ impl Firewall for FeedFirewall {
         self.inner.block()
     }
 
+    /// 先放行 pf，成功后再通知扩展：pf 没能放行（仍在阻断）时扩展也保持阻断，两边一致，
+    /// 控制器知道仍在阻断，之后的放行决定都会再提交一次（而不是以为已经放行、什么都不做）。
     fn unblock(&mut self) -> Result<()> {
-        self.blocked = false;
-        self.decided = true;
-        self.publish();
-        self.inner.unblock()
+        let r = self.inner.unblock();
+        if r.is_ok() || !self.inner.is_blocked() {
+            self.blocked = false;
+            self.decided = true;
+            self.publish();
+        }
+        r
     }
 
     /// 扩展和 pf 都已经阻断才算阻断（pf 没装上时控制器会重试，界面显示「阻断未生效」）。
@@ -293,8 +313,9 @@ impl Firewall for FeedFirewall {
     }
 
     /// 还没有向扩展发过规则：第一次决定是「放行」时也要发，扩展才能拿到「始终阻断 IPv6」等规则。
+    /// 扩展和 pf 的状态不一致（上一次切换只做了一半）时也要再提交一次。
     fn needs_initial_commit(&self) -> bool {
-        !self.decided
+        !self.decided || self.blocked != self.inner.is_blocked()
     }
 
     /// 按实际规则报告缺了什么：网络扩展没有连接时，需要它的规则（阻断受控应用、受控应用的「始终阻断 IPv6」）
@@ -377,6 +398,11 @@ impl Firewall for FeedFirewall {
         self.inner.network_changed()
     }
 
+    /// pf 的规则是否还在由 pf 自己检查；扩展的连接和确认在 `degraded` 里报告。
+    fn health_check(&mut self) -> Result<()> {
+        self.inner.health_check()
+    }
+
     fn leak_lock(&self) -> Option<LeakLockStatus> {
         self.inner.leak_lock()
     }
@@ -384,6 +410,10 @@ impl Firewall for FeedFirewall {
 
 impl Drop for FeedFirewall {
     fn drop(&mut self) {
+        // 引擎 panic 展开时不放行：扩展保留现在的规则（与 pf 一样），服务重启后重新推送
+        if std::thread::panicking() {
+            return;
+        }
         // 退出时让扩展完全放行：发一份空规则（没有受控应用，也不再常驻阻断 IPv6），
         // 与 pf 清空锚点一致；inner 随后自己清理
         self.hub.set(FilterState::default());
@@ -532,6 +562,104 @@ mod tests {
         fail.set(false);
         c.retry_pending().unwrap();
         assert!(c.is_blocked() && !c.needs_retry() && c.apply_error().is_none());
+    }
+
+    /// pf 放行失败（仍在阻断）：扩展也保持阻断，控制器知道仍在阻断。还没生效的放行被网络变化取消后，
+    /// 下一次命中白名单的检测照样再放行一次（以前扩展先放行、控制器以为已经放行，pf 就一直阻断下去）。
+    #[test]
+    fn pf_unblock_failure_keeps_both_sides_blocked() {
+        use crate::config::Config;
+        use crate::controller::{Controller, Egress};
+        struct StuckPf {
+            fail: std::rc::Rc<std::cell::Cell<bool>>,
+            blocked: bool,
+        }
+        impl Firewall for StuckPf {
+            fn block(&mut self) -> Result<()> {
+                self.blocked = true;
+                Ok(())
+            }
+            fn unblock(&mut self) -> Result<()> {
+                if self.fail.get() {
+                    anyhow::bail!("pfctl 失败");
+                }
+                self.blocked = false;
+                Ok(())
+            }
+            fn is_blocked(&self) -> bool {
+                self.blocked
+            }
+            fn set_rules(&mut self, _: Rules) -> Result<()> {
+                Ok(())
+            }
+        }
+        let hub: &'static FilterHub = Box::leak(Box::default());
+        let fail = std::rc::Rc::new(std::cell::Cell::new(false));
+        let fw = FeedFirewall::new(Box::new(StuckPf { fail: fail.clone(), blocked: false }), hub);
+        let cfg = Config::parse("whitelist=[\"203.0.113.0/24\"]\napps=['/Applications/A.app']\n[behavior]\nstart_blocked=false").unwrap();
+        let mut c = Controller::new(cfg, Box::new(fw));
+        let out = || Ok(Egress::v4("198.51.100.1".parse().unwrap()));
+        let home = || Ok(Egress::v4("203.0.113.9".parse().unwrap()));
+        c.on_detection(out()).unwrap();
+        assert!(c.is_blocked() && hub.current().blocked);
+        fail.set(true);
+        assert!(c.on_detection(home()).is_err());
+        assert!(c.is_blocked(), "pf 还在阻断");
+        assert!(hub.current().blocked, "pf 没放行时扩展也不放行");
+        assert!(c.apply_error().unwrap().contains("放行未生效"));
+        // 网络变化：还没生效的放行取消，不再重试
+        c.invalidate();
+        assert!(!c.needs_retry() && c.is_blocked());
+        fail.set(false);
+        c.on_detection(home()).unwrap();
+        assert!(!c.is_blocked() && !hub.current().blocked);
+    }
+
+    /// 扩展和 pf 的状态不一致（上一次切换只做了一半）时，即使目标看起来已经达到也要再提交一次。
+    #[test]
+    fn half_done_switch_needs_commit() {
+        struct BrokenPf;
+        impl Firewall for BrokenPf {
+            fn block(&mut self) -> Result<()> {
+                anyhow::bail!("pfctl 失败")
+            }
+            fn unblock(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn is_blocked(&self) -> bool {
+                false
+            }
+            fn set_rules(&mut self, _: Rules) -> Result<()> {
+                Ok(())
+            }
+        }
+        let hub: &'static FilterHub = Box::leak(Box::default());
+        let mut fw = FeedFirewall::new(Box::new(BrokenPf), hub);
+        assert!(fw.needs_initial_commit(), "还没做过决定");
+        fw.unblock().unwrap();
+        assert!(!fw.needs_initial_commit());
+        assert!(fw.block().is_err());
+        assert!(hub.current().blocked && !fw.is_blocked());
+        assert!(fw.needs_initial_commit(), "扩展已阻断、pf 没有");
+    }
+
+    /// 配置里的路径经过符号链接（例如 Homebrew 装的命令行程序）时，真实路径也发给扩展：扩展按进程的真实路径匹配。
+    #[test]
+    fn symlinked_apps_are_sent_with_real_path() {
+        let dir = std::env::temp_dir().join(format!("eg-feed-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Cellar")).unwrap();
+        std::fs::write(dir.join("Cellar/tool"), b"").unwrap();
+        let link = dir.join("tool");
+        std::os::unix::fs::symlink(dir.join("Cellar/tool"), &link).unwrap();
+        // 临时目录本身可能经过符号链接（macOS 的 /var → /private/var）
+        let real = std::fs::canonicalize(dir.join("Cellar/tool")).unwrap();
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        assert_eq!(
+            app_paths(&[link.clone(), real.clone(), "/Applications/A.app".into()]),
+            [s(&link), s(&real), "/Applications/A.app".to_owned()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 没有网络扩展、开着全局断网：受控应用只由 pf 覆盖，例外对它们同样放行。作为范围限制单独报告，不算降级。
