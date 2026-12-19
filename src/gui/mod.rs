@@ -327,6 +327,8 @@ struct App {
     /// 窗口收在托盘 / 菜单栏里。这时不画页面、不定时刷新：Windows 上隐藏的窗口每次请求刷新
     /// 仍会把整个界面完整地画一遍（系统不告诉界面框架窗口看不见了）。后台状态照常在 `logic` 里处理。
     hidden: bool,
+    /// 这次收起的时刻：刚收起的一小会儿照常画页面，见 `ui`。
+    hidden_since: Instant,
     /// macOS：窗口收到菜单栏后释放画布，见 [`park`]。
     park: park::Park,
     /// macOS：主窗口（设置不透明度用，见 `tray::set_window_alpha`）。
@@ -541,6 +543,7 @@ pub fn run(opts: Options) -> Result<()> {
                 last_event_key: None,
                 hide_on_first_frame: opts.start_minimized,
                 hidden: false,
+                hidden_since: Instant::now(),
                 park: park::Park::new(window_view.is_some()),
                 window_view,
                 started: false,
@@ -1675,10 +1678,21 @@ impl App {
         }
         // macOS：网络扩展没连上时只有 pf 全局断网有效（这时由下面的卡片说明，不再重复提示）
         let no_ext = !s.per_app && s.running && !s.simulated && !self.applied.block_all.enabled;
-        if let (true, Some(e)) = (s.running && (cfg!(windows) || !no_ext), &s.degraded) {
-            let title = if cfg!(windows) { "部分拦截规则没能加上" } else { "网络扩展的规则没有完全生效" };
-            warning_card(ui, p, title, e);
-            ui.add_space(4.0);
+        if let (true, Some(e)) = (s.running, &s.degraded) {
+            // macOS 的 pf 规则没生效：照常提示，切换失败的提示里已经说了同一个原因时不重复
+            let pf = e.starts_with(crate::controller::PF_NOT_APPLIED);
+            let show = if pf { s.apply_error.is_none() } else { cfg!(windows) || !no_ext };
+            let title = if cfg!(windows) {
+                "部分拦截规则没能加上"
+            } else if pf {
+                "系统防火墙（pf）的规则没有生效"
+            } else {
+                "网络扩展的规则没有完全生效"
+            };
+            if show {
+                warning_card(ui, p, title, e);
+                ui.add_space(4.0);
+            }
         }
         // 保护范围的已知限制（不是故障）
         if let (true, Some(e)) = (s.running && !s.simulated, &s.limitation) {
@@ -2770,7 +2784,10 @@ impl App {
         });
         let steps = self.park.hide(current, fullscreen, std::time::Instant::now());
         self.do_park_steps(ctx, steps);
-        self.hidden = true;
+        if !self.hidden {
+            self.hidden = true;
+            self.hidden_since = Instant::now();
+        }
         ctx.request_repaint();
     }
 
@@ -2798,6 +2815,14 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// 每帧先铺的底色：用页面的背景色（界面框架默认是近于黑色）。页面盖满整个窗口，平时看不到它；
+    /// 窗口收起后只画底色（见 `ui`），Windows 上窗口不经过界面直接显示出来时（见 `logic`），
+    /// 画出新的一帧之前露出的就是它。
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        let bg = if visuals.dark_mode { Palette::DARK.bg } else { Palette::LIGHT.bg };
+        bg.to_normalized_gamma_f32()
+    }
+
     /// 限制字形图集的大小（省内存，见 [`theme::atlas_side`]）。界面框架只在第一帧给出显卡上限，
     /// 之后每帧按当前的屏幕倍率设置；倍率不变时值也不变，图集不会被重建。
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
@@ -2871,9 +2896,10 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // 收在托盘 / 菜单栏里：不画页面，也就不取数据、不定时刷新。第一帧照常画：
-        // 启动时直接隐藏（--minimized）时，界面框架仍会先把画好的第一帧显示一下
-        if self.hidden && ctx.cumulative_frame_nr() > 0 {
+        // 收在托盘 / 菜单栏里：不画页面，也就不取数据、不定时刷新。刚收起的一小会儿照常画：
+        // 收起的命令在这一帧画完后才执行，之后系统也可能还把窗口显示片刻，这时只画底色的话
+        // 窗口消失前会闪一下。启动时直接隐藏（--minimized）也一样：界面框架会先把第一帧显示一下
+        if self.hidden && self.hidden_since.elapsed() >= park::PARK_DELAY {
             return;
         }
         if theme::center_glyphs(&ctx) {

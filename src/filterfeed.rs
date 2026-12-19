@@ -321,6 +321,10 @@ impl Firewall for FeedFirewall {
     /// 按实际规则报告缺了什么：网络扩展没有连接时，需要它的规则（阻断受控应用、受控应用的「始终阻断 IPv6」）
     /// 都不生效；全局断网（pf）开着时这两项都由 pf 覆盖（阻断时断全部网络，IPv6 整机阻断）。
     fn degraded(&self) -> Option<String> {
+        // pf（全局断网、防泄露锁、整机阻断 IPv6）的规则没有生效更要紧，先报告
+        if let Some(d) = self.inner.degraded() {
+            return Some(d);
+        }
         let Some(ext) = self.hub.connected_hello() else {
             if self.rules.apps.is_empty() || self.rules.block_all.is_some() {
                 return None;
@@ -613,6 +617,35 @@ mod tests {
         fail.set(false);
         c.on_detection(home()).unwrap();
         assert!(!c.is_blocked() && !hub.current().blocked);
+    }
+
+    /// pf 的规则没有生效（例如其他软件换了 pf 主规则集）：先报告它，界面不能只显示「已阻断」。
+    #[test]
+    fn pf_problems_are_reported_first() {
+        struct SickPf;
+        impl Firewall for SickPf {
+            fn block(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn unblock(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn is_blocked(&self) -> bool {
+                true
+            }
+            fn set_rules(&mut self, _: Rules) -> Result<()> {
+                Ok(())
+            }
+            fn degraded(&self) -> Option<String> {
+                Some(format!("{}，每 5 秒自动重试：主规则集不评估锚点", crate::controller::PF_NOT_APPLIED))
+            }
+        }
+        let hub: &'static FilterHub = Box::leak(Box::default());
+        let mut fw = FeedFirewall::new(Box::new(SickPf), hub);
+        // 网络扩展也没连上：pf 的问题先报告
+        fw.set_rules(Rules { apps: vec!["/Applications/A.app".into()], ..Default::default() }).unwrap();
+        fw.block().unwrap();
+        assert!(fw.degraded().unwrap().starts_with(crate::controller::PF_NOT_APPLIED));
     }
 
     /// 扩展和 pf 的状态不一致（上一次切换只做了一半）时，即使目标看起来已经达到也要再提交一次。

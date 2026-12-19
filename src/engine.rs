@@ -354,6 +354,8 @@ fn run(
     // 正在进行的检测所属的代次。网络或配置变了（代次加一）时不等还没返回的旧检测，立即按新的代次再测：
     // 最多同时两个（一个当前代次的、一个过期的），过期的结果返回后丢弃
     let mut in_flight: Vec<u64> = Vec::new();
+    // 最近一次有检测结果的代次：过期的结果返回时，这一代已经有结果就不再重测
+    let mut tested: Option<u64> = None;
     // 最新的代次，给检测线程看：自己的代次过期了就不再查剩下的服务（macOS 上结束检测子进程），
     // 早点让出名额给新的检测
     let latest = Arc::new(AtomicU64::new(generation));
@@ -578,6 +580,7 @@ fn run(
                     in_flight.swap_remove(i);
                 }
                 if g == generation {
+                    tested = Some(generation);
                     let ok = result.is_ok();
                     if let Err(e) = ctrl.on_detection(result) {
                         log::error!("{e:#}");
@@ -600,10 +603,13 @@ fn run(
                     if debounce_until.is_none() {
                         next_check = Some(later(wait));
                     }
-                } else if debounce_until.is_none() {
-                    // 检测期间网络或配置变了，结果作废；这一代还没开始测时立刻重测
+                } else {
+                    // 检测期间网络或配置变了，结果作废。这一代还没开始测（检测名额满了）时立刻重测；
+                    // 已经测完的不重测，下一次定时检测照常（否则失败时连续失败次数会多算）
                     log::debug!("丢弃过期的检测结果");
-                    start_check(&mut in_flight, &detector, generation);
+                    if debounce_until.is_none() && tested != Some(generation) {
+                        start_check(&mut in_flight, &detector, generation);
+                    }
                 }
             }
             // 到期的定时任务在下面统一处理：持续有事件时也照样按时执行
@@ -657,6 +663,10 @@ fn run(
                 } else {
                     watch_retry.failed();
                 }
+            }
+            // 为等程序出现而醒来，正好查到它出现了：现在就补上规则，不再等一个重试间隔
+            if file_poll.is_some_and(|d| d <= now) && ctrl.needs_retry() {
+                next_retry = Some(now);
             }
             if next_retry.is_some_and(|d| d <= now) {
                 next_retry = None;

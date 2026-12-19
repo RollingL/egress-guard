@@ -84,5 +84,12 @@ fn network_change_does_not_wait_for_stale_check() {
     }
     let s = last.lock().unwrap().clone();
     assert!(!s.checking && s.verified_generation == Some(s.generation), "{s:?}");
+
+    // 启动时那次检测 6 秒后才返回、被丢弃：这一代已经测过了，不再重测一遍
+    // （重测失败的话连续失败次数会多算一次）
+    while t.elapsed() < Duration::from_millis(7500) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "过期的结果返回后又把这一代重测了一遍");
     let _ = eng.shutdown();
 }

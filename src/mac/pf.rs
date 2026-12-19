@@ -23,7 +23,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 
 use super::paths::PF_LOCK;
-use crate::controller::{Firewall, Rules};
+use crate::controller::{Firewall, Rules, PF_NOT_APPLIED};
 use crate::leaklock::{LeakLockStatus, TunOwner};
 use crate::pfrules::{self, ANCHOR};
 
@@ -43,6 +43,8 @@ pub struct PfFirewall {
     synced_once: bool,
     /// 上次同步 pf 规则失败：引擎会定时重试（见 has_pending），直到规则真正装上。
     dirty: bool,
+    /// 上次同步、自检失败的原因（`dirty` 时界面上显示，见 `degraded`）。
+    last_error: Option<String>,
     /// 本进程上次清空锚点之后没有再装过规则：放行时不必再运行一次 `pfctl -F`。
     /// 启动时为 false（上次异常退出可能留下了规则），第一次放行一定清空一次。
     anchor_empty: bool,
@@ -169,22 +171,35 @@ pub fn flush_anchor() -> Result<()> {
     pfctl(&["-a", ANCHOR, "-F", "rules"], None).map(|_| ())
 }
 
+/// pf 主规则集不评估 `com.apple/*`：本工具锚点里的规则（包括原来的阻断规则）都不起作用。
+#[derive(Debug)]
+struct AnchorNotEvaluated(&'static str);
+
+impl std::fmt::Display for AnchorNotEvaluated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for AnchorNotEvaluated {}
+
 /// 确保主规则集会评估 `com.apple/*` 子锚点；主规则集还没加载（为空）时按 /etc/pf.conf 加载。
-/// 已经加载了不含这个锚点的自定义规则集时报告原因，而不是用 /etc/pf.conf 把它整个替换掉。
+/// 已经加载了不含这个锚点的自定义规则集时报告原因（[`AnchorNotEvaluated`]），而不是用 /etc/pf.conf 把它整个替换掉。
 fn ensure_main_anchor() -> Result<()> {
     let main = pfctl(&["-s", "rules"], None)?;
     if pfrules::has_apple_anchor(&main) {
         return Ok(());
     }
     if pfrules::has_loaded_rules(&main) {
-        bail!(
+        return Err(AnchorNotEvaluated(
             "当前加载的 pf 主规则集不包含 anchor \"com.apple/*\"（可能是其他防火墙软件或自定义的规则），\
-             无法装入本工具的规则。为避免覆盖它，本工具不会重新加载 /etc/pf.conf；请在该规则集中加入这个锚点"
-        );
+             无法装入本工具的规则。为避免覆盖它，本工具不会重新加载 /etc/pf.conf；请在该规则集中加入这个锚点",
+        )
+        .into());
     }
     let conf = std::fs::read_to_string("/etc/pf.conf").unwrap_or_default();
     if !pfrules::has_apple_anchor(&conf) {
-        bail!("/etc/pf.conf 中没有 anchor \"com.apple/*\"，无法装入规则（请恢复系统默认的 pf.conf）");
+        return Err(AnchorNotEvaluated("/etc/pf.conf 中没有 anchor \"com.apple/*\"，无法装入规则（请恢复系统默认的 pf.conf）").into());
     }
     log::info!("pf 主规则集未加载，按 /etc/pf.conf 加载");
     pfctl(&["-f", "/etc/pf.conf"], None)?;
@@ -219,6 +234,7 @@ impl PfFirewall {
             warned_allow_apps: false,
             synced_once: false,
             dirty: false,
+            last_error: None,
             anchor_empty: false,
             lock_ifaces: Vec::new(),
             lock_error: None,
@@ -260,6 +276,7 @@ impl PfFirewall {
     fn sync(&mut self) -> Result<()> {
         let r = self.sync_inner();
         self.dirty = r.is_err();
+        self.last_error = r.as_ref().err().map(|e| format!("{e:#}"));
         // 锁没装上的原因留给界面；装上了（或者没开锁）就清掉
         self.lock_error = match (&r, self.rules.leak_lock.is_some()) {
             (Err(e), true) => Some(format!("pf 规则没有装上：{e:#}")),
@@ -602,10 +619,20 @@ impl PfFirewall {
         let before = self.blocked;
         self.blocked = blocked;
         let r = self.sync();
-        if r.is_err() {
-            self.blocked = before;
+        match r {
+            // 放行时主规则集不评估本工具的锚点（其他软件换了规则集）：锚点里原来的阻断规则本来就不起作用，
+            // 放行已经是事实（网络扩展也要跟着放行）。锚点里的锁、IPv6 规则没装上：`dirty` 让引擎继续重试，
+            // `degraded` 在界面上提示
+            Err(e) if !blocked && e.downcast_ref::<AnchorNotEvaluated>().is_some() => {
+                log::warn!("pf 规则没有生效，按已放行处理: {e:#}");
+                Ok(())
+            }
+            Err(e) => {
+                self.blocked = before;
+                Err(e)
+            }
+            Ok(()) => Ok(()),
         }
-        r
     }
 }
 
@@ -663,6 +690,7 @@ impl Firewall for PfFirewall {
         let r = self.check_in_place();
         if let Err(e) = &r {
             self.dirty = true;
+            self.last_error = Some(format!("{e:#}"));
             if self.rules.leak_lock.is_some() && self.lock_error.is_none() {
                 self.lock_error = Some(format!("pf 规则没有生效：{e:#}"));
             }
@@ -684,6 +712,12 @@ impl Firewall for PfFirewall {
 
     fn per_app(&self) -> bool {
         false
+    }
+
+    /// pf 规则没装上、或者自检发现不起作用：引擎每 5 秒重试，其间界面不能只显示「已阻断」「已放行」。
+    fn degraded(&self) -> Option<String> {
+        let e = self.last_error.as_deref().filter(|_| self.dirty)?;
+        Some(format!("{PF_NOT_APPLIED}，每 5 秒自动重试：{e}"))
     }
 }
 

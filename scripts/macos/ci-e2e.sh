@@ -443,7 +443,7 @@ allow_remote = [${RUNNER_LIST#, }]
 TOML
 "$CLI" apply /tmp/eg.toml || fail "apply 失败"
 for _ in $(seq 1 15); do
-  sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null | grep -q ' user ' && break
+  grep -q ' user ' <<<"$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)" && break
   sleep 1
 done
 U_ROOT=$(as_user root https://1.0.0.1)
@@ -542,7 +542,8 @@ echo "只开锁：名单内 1.1.1.1（退出码 耗时）${L_IN}；名单外 1.0
 [[ "${L_OUT#* }" -le 3 ]] && echo "OK：被拦的连接立即失败" || fail "被拦的连接等了 ${L_OUT#* } 秒才失败"
 [[ "$L_TUN" == passed* ]] && echo "OK：VPN 虚拟网卡上的流量不受锁影响" || fail "开锁后虚拟网卡上的流量被拦了：$L_TUN"
 grep -q ' on en15 ' <<<"$L_RULES" && echo "OK：还没插上的网卡（en15）也预先锁住" || fail "规则里没有预先锁住 en15"
-echo "$L_RULES" | grep -v ' on en[0-9]' | grep -q . && fail "只开锁时锚点里有不限定在物理网卡上的规则" || echo "OK：锁的规则全部限定在物理网卡上"
+# 用 awk 一次读完再判断：pipefail 下 `grep … | grep -q` 找到后提前退出，前面的 grep 可能因 SIGPIPE 失败，把找到当成没找到
+awk 'NF && !/ on en[0-9]/ {bad = 1} END {exit !bad}' <<<"$L_RULES" && fail "只开锁时锚点里有不限定在物理网卡上的规则" || echo "OK：锁的规则全部限定在物理网卡上"
 [[ "$L_ROOT" != 0 ]] && echo "OK：没有放行账户时 root 的连接同样出不去" || fail "没有放行账户时 root 仍能连上名单外的地址"
 if [[ "$V6_BASE" == passed ]]; then
   [[ "$L_V6" == blocked ]] && echo "OK：物理网卡上的 IPv6 出站被拦住" || fail "开锁后 IPv6 的包仍从物理网卡出去了"
@@ -557,9 +558,9 @@ echo "$U_RULES" | head -8
 [[ "$U_NOBODY" != 0 ]] && echo "OK：放行 root 后 nobody（出口检测）的连接仍被锁住" || fail "放行 root 后 nobody 也能连上名单外的地址"
 [[ -n "$U_DNS_ROOT" ]] && echo "OK：放行 root 后 root 的 UDP 出得去" || fail "放行 root 后 root 的 UDP 仍被拦"
 [[ -z "$U_DNS_USER" ]] && echo "OK：放行 root 后当前用户的 UDP 仍被锁住" || fail "放行 root 后当前用户的 UDP 也出去了"
-echo "$U_RULES" | grep 'pass in' | grep -v -e 'proto tcp .*flags A/A' -e 'proto tcp .*flags R/R' | grep -q . \
+awk '/pass in/ && !/proto tcp .*flags A\/A/ && !/proto tcp .*flags R\/R/ {bad = 1} END {exit !bad}' <<<"$U_RULES" \
   && fail "按账户放行进来的规则里有会放进新连接的" || echo "OK：按账户放行进来的只有已有 TCP 连接的回包（带 ACK / RST），新连接进不来"
-echo "$U_RULES" | grep 'proto tcp' | grep -q 'keep state' && fail "按账户放行的 TCP 规则仍然记状态" || echo "OK：按账户放行的 TCP 不记状态"
+awk '/proto tcp/ && /keep state/ {bad = 1} END {exit !bad}' <<<"$U_RULES" && fail "按账户放行的 TCP 规则仍然记状态" || echo "OK：按账户放行的 TCP 不记状态"
 [[ "$U_STATES" == 0 ]] && echo "OK：root 的 TCP 连接在物理网卡上没有留下 pf 状态" || fail "root 的 TCP 连接留下了 ${U_STATES} 条 pf 状态"
 echo "建了虚拟网卡的程序：${U_OWNERS}；$(cat /tmp/eg-probe.out 2>/dev/null)"
 [[ "$U_OWNER" == 0 ]] && echo "OK：认出了建虚拟网卡的程序和它的账户（root）" || fail "没有认出建虚拟网卡的程序"

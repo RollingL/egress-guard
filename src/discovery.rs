@@ -224,6 +224,9 @@ struct TaintedProc {
     /// 之后快照里同一 PID 的另一个进程（PID 已被复用）最早的创建时间：这个进程在那之前已经退出，
     /// 那之后创建的进程不会是它的子进程。
     reused: Option<u64>,
+    /// 第一次不在快照里时，那次快照里最晚的创建时间。它的子进程都在它退出前创建，还活着的都在那次快照里，
+    /// 所以都不晚于这个时间；更晚创建的是复用了这个 PID、又在两次扫描之间退出的进程的子进程。
+    gone: Option<u64>,
 }
 
 /// 进程退出后还记住它几次扫描（约 6 秒）。
@@ -237,7 +240,10 @@ impl Tainted {
     /// 快照里已经没有（或 PID 已被复用）的父进程 `ppid`：最近见过、而且不晚于子进程创建时，返回它所属的受控应用。
     fn parent(&self, ppid: u32, child_created: u64) -> Option<&Roots> {
         let t = self.procs.get(&ppid)?;
-        (t.created <= child_created && t.reused.is_none_or(|r| child_created < r)).then_some(&t.roots)
+        (t.created <= child_created
+            && t.reused.is_none_or(|r| child_created < r)
+            && t.gone.is_none_or(|g| child_created <= g))
+            .then_some(&t.roots)
     }
 
     /// 记下这次扫描的结果（`roots[i]`：第 i 个进程是目标或已归属的后代时，它所属的受控应用），
@@ -248,7 +254,7 @@ impl Tainted {
             match roots {
                 // 创建时间未知的无法排除 PID 复用，不记
                 Some(roots) if p.created != 0 => {
-                    let t = TaintedProc { created: p.created, roots, seen: self.scans, reused: None };
+                    let t = TaintedProc { created: p.created, roots, seen: self.scans, reused: None, gone: None };
                     self.procs.insert(p.pid, t);
                 }
                 _ => {
@@ -260,6 +266,14 @@ impl Tainted {
         }
         let scans = self.scans;
         self.procs.retain(|_, t| scans - t.seen < TAINT_SCANS);
+        // 这次快照里没有的（已经退出）：记下这次快照里最晚的创建时间（见 `TaintedProc::gone`）
+        let present: HashSet<(u32, u64)> = procs.iter().map(|p| (p.pid, p.created)).collect();
+        let newest = procs.iter().map(|p| p.created).max();
+        for (pid, t) in &mut self.procs {
+            if t.gone.is_none() && !present.contains(&(*pid, t.created)) {
+                t.gone = newest;
+            }
+        }
     }
 }
 
@@ -1080,6 +1094,15 @@ mod tests {
         // 复用 PID 的进程也退出了：记得 PID 已被复用，它的子进程仍然不算
         let s3 = vec![p(210, 100, 60, r"C:\Other\child.exe")];
         assert!(descendants_of_targets(&s3, &targets, &mut recent).is_empty());
+
+        // PID 在两次扫描之间被复用、复用它的进程也已经退出（一次也没被看到）：
+        // 目标退出后第一次扫描之后才创建的进程不是它的子进程
+        let mut recent = Tainted::default();
+        seen(&mut recent);
+        let s2 = vec![p(200, 100, 20, r"D:\Game\game.exe"), p(900, 1, 40, r"C:\Other\x.exe")];
+        assert_eq!(pids(&descendants_of_targets(&s2, &targets, &mut recent), &s2), vec![200]);
+        let s3 = vec![p(210, 100, 60, r"C:\Other\child.exe"), p(220, 100, 35, r"D:\Game\late.exe")];
+        assert_eq!(pids(&descendants_of_targets(&s3, &targets, &mut recent), &s3), vec![220]);
 
         // 记住的父进程比子进程晚创建：不是它的子进程
         let mut recent = Tainted::default();

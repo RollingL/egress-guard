@@ -10,6 +10,9 @@ use crate::config::{Config, FailMode, Ipv6Mode};
 use crate::eventlog::{self, ConnEvent, Kind};
 use crate::leaklock::{LeakLockPolicy, LeakLockStatus};
 
+/// macOS：pf 规则没有生效时 [`Firewall::degraded`] 报告的开头，界面据此区分 pf 和网络扩展的问题。
+pub const PF_NOT_APPLIED: &str = "pf 规则没有生效";
+
 /// 一次出口 IP 检测的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Egress {

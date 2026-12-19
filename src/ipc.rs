@@ -3,11 +3,12 @@
 //! macOS 上引擎运行在 root 后台服务里，界面以普通用户运行，通过这里查询状态、修改配置。
 //! 只读请求（状态、配置、日志）任何本机用户都可以发；修改类请求只接受 root 和管理员组成员。
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -208,9 +209,12 @@ fn write_reply(w: &mut impl Write, r: &Reply) -> std::io::Result<()> {
 const MAX_REQUEST: u64 = 1 << 20;
 /// 空闲连接在这么久没有新请求后关闭（界面每个请求都用新连接，Watch 只写不读）。
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-/// 同时处理的连接数上限。本机任何账户都能连接套接字，不设上限时开一大堆连接就能耗光服务的线程和文件描述符；
-/// root 的连接（网络扩展、sudo 运行的命令行）不受限。
+/// 同时处理的连接数上限。本机任何账户都能连接套接字，不设上限时开一大堆连接就能耗光服务的线程和文件描述符。
+/// 每个账户最多 [`PER_UID_CONNS`] 个；合计到了这个数之后只再接受能修改设置的账户（管理员）：
+/// 别的账户把连接占满了也不影响管理员的界面。root 的连接（网络扩展、sudo 运行的命令行）不受限。
 const MAX_CONNS: usize = 64;
+/// 每个账户同时处理的连接数上限（界面：一个常驻的状态推送连接，其余请求每次一个短连接）。
+const PER_UID_CONNS: usize = 16;
 
 fn handle_conn(stream: UnixStream, handler: &dyn Handler, hub: &StatusHub) -> std::io::Result<()> {
     use std::io::Read;
@@ -382,13 +386,50 @@ fn filter_watch(mut w: UnixStream, reader: BufReader<UnixStream>, hello: FilterH
     })
 }
 
-/// 正在处理的连接数；连接结束（包括线程没开起来）时减一。
-struct ConnSlot(Arc<AtomicUsize>);
+/// 正在处理的连接数（root 的不计）：合计的和每个账户的。
+#[derive(Default)]
+struct Conns {
+    total: usize,
+    per_uid: HashMap<u32, usize>,
+}
+
+/// 正在处理的一个连接（root 的不计数）；连接结束（包括线程没开起来）时计数减一。
+struct ConnSlot(Option<(Arc<Mutex<Conns>>, u32)>);
 
 impl Drop for ConnSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        if let Some((conns, uid)) = self.0.take() {
+            let mut c = conns.lock().unwrap_or_else(PoisonError::into_inner);
+            c.total = c.total.saturating_sub(1);
+            if let Some(n) = c.per_uid.get_mut(&uid) {
+                *n -= 1;
+                if *n == 0 {
+                    c.per_uid.remove(&uid);
+                }
+            }
+        }
     }
+}
+
+/// 按 [`MAX_CONNS`]、[`PER_UID_CONNS`] 决定接不接受 `uid` 的新连接，接受时返回它占的名额。
+/// 拿不到对方身份时按一个不能修改设置的账户算。`privileged`（查账户是不是管理员）只在合计已满时才调用。
+fn admit(conns: &Arc<Mutex<Conns>>, uid: Option<u32>, privileged: impl FnOnce(u32) -> bool) -> Option<ConnSlot> {
+    if uid == Some(0) {
+        return Some(ConnSlot(None));
+    }
+    let key = uid.unwrap_or(u32::MAX);
+    let (mine, total) = {
+        let c = conns.lock().unwrap_or_else(PoisonError::into_inner);
+        (c.per_uid.get(&key).copied().unwrap_or(0), c.total)
+    };
+    // 只有接受连接的线程会增加计数：查完再加不会超
+    if mine >= PER_UID_CONNS || (total >= MAX_CONNS && !uid.is_some_and(privileged)) {
+        return None;
+    }
+    let mut c = conns.lock().unwrap_or_else(PoisonError::into_inner);
+    c.total += 1;
+    *c.per_uid.entry(key).or_default() += 1;
+    Some(ConnSlot(Some((conns.clone(), key))))
 }
 
 /// 同一类问题最多每分钟记一次日志。
@@ -404,7 +445,7 @@ pub fn serve(listener: UnixListener, handler: Arc<dyn Handler>, hub: Arc<StatusH
     std::thread::Builder::new()
         .name("ipc".into())
         .spawn(move || {
-            let active = Arc::new(AtomicUsize::new(0));
+            let conns = Arc::new(Mutex::new(Conns::default()));
             let (mut accept_logged, mut busy_logged, mut spawn_logged) = (None, None, None);
             for conn in listener.incoming() {
                 let stream = match conn {
@@ -416,16 +457,17 @@ pub fn serve(listener: UnixListener, handler: Arc<dyn Handler>, hub: Arc<StatusH
                         continue;
                     }
                 };
-                if active.load(Ordering::Acquire) >= MAX_CONNS && peer_uid(&stream) != Some(0) {
-                    log_limited(&mut busy_logged, || log::warn!("同时连接的界面太多（{MAX_CONNS} 个），拒绝新连接"));
+                let uid = peer_uid(&stream);
+                let Some(slot) = admit(&conns, uid, may_modify) else {
+                    log_limited(&mut busy_logged, || {
+                        log::warn!("同时连接太多（账户 {}），拒绝新连接", uid.map_or("未知".to_owned(), |u| u.to_string()))
+                    });
                     let mut s = stream;
                     // 不能让对方卡住接受连接的线程
                     let _ = s.set_nonblocking(true);
                     let _ = write_reply(&mut s, &Reply::Err("连接太多，请稍后再试".into()));
                     continue;
-                }
-                active.fetch_add(1, Ordering::AcqRel);
-                let slot = ConnSlot(active.clone());
+                };
                 let (handler, hub) = (handler.clone(), hub.clone());
                 let spawned = std::thread::Builder::new().name("ipc-conn".into()).spawn(move || {
                     let _slot = slot;
@@ -596,6 +638,35 @@ impl Client {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// 每个账户的连接数有上限；合计满了之后只再接受管理员和 root：别的账户占满了也不影响管理员的界面。
+    #[test]
+    fn connection_limits_are_per_account() {
+        let conns = Arc::new(Mutex::new(Conns::default()));
+        let admin = |u: u32| u == 501;
+        let total = || conns.lock().unwrap().total;
+        let mut held: Vec<ConnSlot> = (0..PER_UID_CONNS).map(|_| admit(&conns, Some(502), admin).unwrap()).collect();
+        assert!(admit(&conns, Some(502), admin).is_none(), "一个账户最多 {PER_UID_CONNS} 个");
+        held.push(admit(&conns, Some(501), admin).unwrap());
+        // 其他不能修改设置的账户把合计占满
+        let mut uid = 1000;
+        while total() < MAX_CONNS {
+            match admit(&conns, Some(uid), admin) {
+                Some(s) => held.push(s),
+                None => uid += 1,
+            }
+        }
+        assert!(admit(&conns, Some(uid + 1), admin).is_none(), "合计满了");
+        assert!(admit(&conns, None, admin).is_none(), "拿不到身份的按普通账户算");
+        let a = admit(&conns, Some(501), admin).expect("管理员不受合计上限影响");
+        let r = admit(&conns, Some(0), admin).expect("root 不受限");
+        assert_eq!(total(), MAX_CONNS + 1, "root 不计数");
+        drop((a, r));
+        // 连接结束后名额还回来
+        held.retain(|s| s.0.as_ref().is_none_or(|(_, u)| *u != 502));
+        assert!(!conns.lock().unwrap().per_uid.contains_key(&502));
+        assert!(admit(&conns, Some(uid + 1), admin).is_some());
+    }
 
     #[test]
     fn non_admin_config_hides_credentials() {
