@@ -99,6 +99,11 @@ pub trait Firewall {
     fn network_changed(&mut self) -> Result<()> {
         Ok(())
     }
+    /// 定时自检（引擎每 15 秒调用一次）：装上的规则是否还在起作用（例如 macOS 上 pf 被其他软件关掉、
+    /// 本工具的规则被清空），能修好的当场修好。发现问题时返回错误，并通过 `has_pending` 让引擎定时重试。
+    fn health_check(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// 防泄露锁现在的情况。规则里有锁（[`Rules::leak_lock`]）、后端也支持时返回 Some
     /// （没生效时 `error` 里是原因）；没开锁、或者后端不支持时返回 None。
     fn leak_lock(&self) -> Option<LeakLockStatus> {
@@ -305,6 +310,11 @@ impl Controller {
     /// 与出口是否作废、要不要先阻断无关，那些由 [`Controller::on_network_change`] 决定。
     pub fn network_changed(&mut self) -> Result<()> {
         self.fw.network_changed()
+    }
+
+    /// 定时自检拦截规则（见 [`Firewall::health_check`]）。
+    pub fn health_check(&mut self) -> Result<()> {
+        self.fw.health_check()
     }
 
     /// 阻断范围的描述，用于日志。
