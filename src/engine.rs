@@ -228,7 +228,7 @@ pub fn spawn_with_state(
         .spawn(move || {
             let report = reporter.clone();
             // 引擎里出现 panic（程序缺陷）：拦截后端在 panic 展开时不清理，阻断规则、防泄露锁保持原样
-            // （见 PfFirewall、FeedFirewall 的 Drop）；报告引擎已停止，而不是让界面一直显示最后的状态。
+            // （见 PfFirewall、FeedFirewall、Windows WinApi 的 Drop）；报告引擎已停止，而不是让界面一直显示最后的状态。
             // 后台服务随之以错误退出，由 launchd 重启
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run(cfg, dry_run, strict, learned_file, loop_tx, rx, reporter, state)

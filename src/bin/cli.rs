@@ -99,7 +99,7 @@ enum Command {
     Probe {
         #[arg(long, default_value_t = 5)]
         timeout: u64,
-        /// any / v6
+        /// any / v4 / v6
         #[arg(long, default_value = "any")]
         family: String,
         /// 从标准输入读取一行作为检测代理（代理地址可能带密码，不放在命令行）
@@ -249,7 +249,7 @@ fn real_main(cli: Cli) -> Result<()> {
                 println!("已清空 pf 锚点 {} 中的规则", egress_guard::pfrules::ANCHOR);
                 if active {
                     println!(
-                        "注意：后台服务正在运行，它下次切换或同步规则时会重新装上。要持续解除，请在界面里停止服务，或执行 service uninstall"
+                        "注意：后台服务正在运行，它每 15 秒自检一次规则，最迟那时会重新装上。要持续解除，请在界面里停止服务，或执行 service uninstall"
                     );
                 }
                 return Ok(());
