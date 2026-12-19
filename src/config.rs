@@ -377,6 +377,11 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(format!("{name}.{suffix}"))
 }
 
+/// 配置文件里一项设置都没有（0 字节、只有空白或注释）。
+fn is_empty_document(text: &str) -> bool {
+    text.trim().is_empty() || toml::from_str::<toml::Table>(text).is_ok_and(|t| t.is_empty())
+}
+
 /// 时间类设置的上限。
 pub const MAX_INTERVAL_SECS: u64 = 7 * 86400;
 pub const MAX_TIMEOUT_SECS: u64 = 600;
@@ -428,6 +433,15 @@ impl Config {
                 return Self::from_last_good(path, error, None);
             }
         };
+        // 空文件（0 字节、只有空白或注释）也是合法的 TOML，会按默认设置读出来：没有受控应用、全局断网关闭，
+        // 之后还会用默认设置覆盖最近有效的副本。本工具保存的配置不会是空的，多半是别的程序保存到一半被中断：
+        // 副本可用时用它恢复，两个文件都不动；没有可用的副本时才按默认设置读
+        if is_empty_document(&text) {
+            let error = format!("配置文件 {} 是空的（可能保存到一半被中断）", path.display());
+            if let recovered @ Loaded::LastGood { .. } = Self::from_last_good(path, error, None) {
+                return recovered;
+            }
+        }
         match Self::parse_lenient(&text) {
             Ok(cfg) => {
                 // 副本按校验后的配置重新生成（不是原文）：原文里写错、被忽略的一节可能带着令牌等凭据
@@ -1519,6 +1533,41 @@ apps = ['C:\Program Files\App\app.exe']
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir_all(&path).unwrap();
         assert!(matches!(Config::load_startup(&path), Loaded::LastGood { broken: None, .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 主文件被截成空的（0 字节、只剩空白或注释）：用最近有效的副本恢复受控应用和全局断网，副本和主文件都不动；
+    /// 没有副本、副本也坏了时才按默认设置读。写了内容的配置（哪怕受控应用是空列表）照常读取。
+    #[test]
+    fn empty_main_config_recovers_from_last_good() {
+        let dir = temp_dir("empty-main");
+        let path = dir.join("config.toml");
+        let cfg = Config::parse("apps=['C:\\Apps\\foo.exe']\n[block_all]\nenabled=true").unwrap();
+        cfg.save(&path).unwrap();
+        let good = std::fs::read(last_good_path(&path)).unwrap();
+        for empty in ["", "  \n\t\n", "# 只有注释\n\n"] {
+            std::fs::write(&path, empty).unwrap();
+            match Config::load_startup(&path) {
+                Loaded::LastGood { cfg: c, error, broken: None } => {
+                    assert_eq!((c.apps.len(), c.block_all.enabled), (1, true), "{empty:?}");
+                    assert!(error.contains("是空的"), "{error}");
+                }
+                other => panic!("{empty:?}: {other:?}"),
+            }
+            assert_eq!(std::fs::read(last_good_path(&path)).unwrap(), good, "副本不能被改动");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), empty, "主文件不能被改动");
+        }
+        // 有意清空受控应用：照常读取，副本随之更新
+        std::fs::write(&path, "apps = []\n").unwrap();
+        let Loaded::Ok(c) = Config::load_startup(&path) else { panic!() };
+        assert!(c.apps.is_empty());
+        assert_ne!(std::fs::read(last_good_path(&path)).unwrap(), good);
+        // 副本坏了、没有副本：空文件按默认设置读
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(last_good_path(&path), "apps = [").unwrap();
+        assert!(matches!(Config::load_startup(&path), Loaded::Ok(c) if c.apps.is_empty()));
+        std::fs::remove_file(last_good_path(&path)).unwrap();
+        assert!(matches!(Config::load_startup(&path), Loaded::Ok(c) if !c.block_all.enabled));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
