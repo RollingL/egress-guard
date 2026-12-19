@@ -84,9 +84,9 @@ Windows 版提供两个程序：
 
 以上截图来自 GitHub Actions：Windows 虚拟机的解析器与出口同属 AS8075，判为未泄露；macOS 虚拟机用的是 Google 公共 DNS，且 STUN 看到的公网 IP 与出口 IP 不同，所以判为泄露。
 
-- DNS 检测源：主要用 [addr.tools](https://github.com/brianshea2/addr.tools) 的 dnscheck 服务（`wss://ws.dnscheck.tools/watch/<ID>` 实时推送每一个查询的来源，能看到全部解析器和 ECS，服务端开源、可以自建）；另外参考 [MyIP](https://github.com/jason5ng32/MyIP)，并行使用 ip-api、every1dns、fastly、surfshark、ipleak、browserleaks 六个「一次 HTTP 请求」式的检测源，dnscheck 连不上时也能给出结果。这些请求不走代理，域名一定由本机系统解析器解析。
+- DNS 检测源：主要用 [addr.tools](https://github.com/brianshea2/addr.tools) 的 dnscheck 服务（`wss://ws.dnscheck.tools/watch/<ID>` 实时推送每一个查询的来源，能看到全部解析器和 ECS，服务端开源、可以自建）；另外参考 [MyIP](https://github.com/jason5ng32/MyIP)，并行使用 ip-api、every1dns、fastly、surfshark、ipleak、browserleaks 六个「一次 HTTP 请求」式的检测源，dnscheck 连不上时也能给出结果。这些请求不走代理，域名一定由本机系统解析器解析。dnscheck.tools 的服务器从 2026 年 12 月起只接受 TLS 1.3，而 macOS 和 Windows 10 系统自带的 TLS 最高只到 1.2，所以这一条连接用 rustls 握手（0.9.17 起），证书仍然交给系统验证。
 - 用 Cloudflare、Google 等公共解析器时，它们向外查询的 IP 不固定，可以在结果里点「信任 AS…」，按自治系统信任整个服务商。
-- 解析器和出口 IP 的归属（运营商、自治系统号、地区）来自 `api.ip.sb`；它查不到或没有给出 AS 号时，用 RIPE NCC 的 `stat.ripe.net` 补上 AS 号和名称（原来用的 `ip.addr.tools` 已被作者停用）。查询结果显示在 DNS 结果下方「检测源」一行末尾的「归属查询」，没查到时变成橙色，悬停可以看原因。
+- 解析器和出口 IP 的归属（运营商、自治系统号、地区）来自 `api.ip.sb`；它查不到或没有给出 AS 号时，用 RIPE NCC 的 `stat.ripe.net` 补上 AS 号和名称（原来用的 `ip.addr.tools` 已被作者停用）。`api.ip.sb` 的免费接口每个 IP 每秒最多 5 次，所以查询是排开发出的（每秒最多 4 个），被拒绝（HTTP 429）时等一会儿再试一次。查询结果显示在 DNS 结果下方「检测源」一行末尾的「归属查询」，没查到时变成橙色，悬停可以看原因。
 - 自动测试（默认关闭）：在 **泄露测试 → 自动测试** 里打开「允许后台自动测试」后，界面在后台自动测试，窗口收在托盘 / 菜单栏里也照常进行。出口放行后、出口 IP 变化后等 10 秒测一次，之后默认每 60 分钟测一次（距上次测试，手动的也算）。发现泄露时发系统通知（同一出口、同样的结论只提醒一次），并写进「连接记录」。出口处于阻断、模拟模式、切换没有生效时不测试；测试期间网络、设置或阻断状态变了会停止发出后续探测，结果作废。命令行版本只在执行 `leak-test` 时测试。
   - 为什么默认关闭：测试本身会绕过代理直连上面的检测源和 STUN 服务器（用系统 DNS 解析检测域名，并从默认路由和每个网卡地址发 UDP）。只靠 HTTP 代理上网的用户，会因此在后台向这些第三方暴露直连的公网地址。0.9.0 保存的配置升级后同样是关闭的。
 - 测试由 Egress Guard 自己发出：Windows 上全局断网会放行本程序，所以断网时测到的是「不断网时会怎样」；macOS 上测试以当前用户身份运行，全局断网时会被 pf 拦截。
