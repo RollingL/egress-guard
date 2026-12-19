@@ -288,6 +288,8 @@ struct V6Guard {
 
 struct V6Global {
     policy: BlockAllPolicy,
+    /// 放行了本工具自身（只在 [`Rules::v6_probe`] 的过渡保留期间）。
+    with_self: bool,
     ids: Vec<u64>,
     /// 不存在的例外程序（出现后重建）。
     missing: Vec<PathBuf>,
@@ -358,7 +360,9 @@ pub struct Wfp<A: Api> {
     pending: HashSet<String>,
     /// 已经警告过的程序，成功前不再重复警告。
     warned: HashSet<String>,
-    /// 本工具自身，全局断网时始终放行（否则无法再检测出口 IP）。
+    /// 本工具自身，全局断网阻断时始终放行（否则无法再检测出口 IP）。放行期间常驻的全局 IPv6 兜底
+    /// 只在 [`Rules::v6_probe`] 时放行它：Windows 上泄露测试与引擎在同一个进程里，平时也放行的话，
+    /// 测试的 IPv6 请求能出去，把别的程序都用不了的 IPv6 地址报告成泄露。
     self_exe: Option<PathBuf>,
     v6guard: Option<V6Guard>,
     /// 放行后仍保留的受控程序 IPv6 阻断：「始终阻断 IPv6」时这些程序的 IPv6 阻断没能加上，
@@ -437,12 +441,13 @@ impl<A: Api> Wfp<A> {
         Ok(Ok(added))
     }
 
-    /// 添加全局断网的兜底阻断与例外放行。基础规则失败时返回错误（整个事务回滚）；
+    /// 添加全局断网的兜底阻断与例外放行（`with_self`：同时放行本工具自身）。基础规则失败时返回错误（整个事务回滚）；
     /// 单个例外程序失败只跳过它：不存在的记进 missing（等它出现），添加失败的把 failed 记为 true（定时重试）。
     fn add_global_filters(
         &mut self,
         policy: &BlockAllPolicy,
         layers: &[&Layer],
+        with_self: bool,
         warnings: &mut Vec<(String, String)>,
         ok_keys: &mut Vec<String>,
     ) -> Result<GlobalAdded> {
@@ -475,7 +480,8 @@ impl<A: Api> Wfp<A> {
 
         let mut missing = Vec::new();
         let mut failed = false;
-        let apps: Vec<PathBuf> = self.self_exe.iter().chain(policy.allow_apps.iter()).cloned().collect();
+        let apps: Vec<PathBuf> =
+            self.self_exe.iter().filter(|_| with_self).chain(policy.allow_apps.iter()).cloned().collect();
         for app in apps {
             let key = format!("allow:{}", normalize_path(&app));
             if !self.api.may_exist(&app) {
@@ -581,7 +587,7 @@ impl<A: Api> Wfp<A> {
                 fw.delete_all(&old)?;
                 new_global = Some(match &want_global {
                     Some(p) => {
-                        let g = fw.add_global_filters(p, &all_layers(), &mut warnings, &mut ok_keys)?;
+                        let g = fw.add_global_filters(p, &all_layers(), true, &mut warnings, &mut ok_keys)?;
                         if let Some(old) = fw.retained_global.clone() {
                             fw.delete_all(&old)?;
                             released_global = true;
@@ -669,16 +675,22 @@ impl<A: Api> Wfp<A> {
             .map(|(k, p)| (k.clone(), p.clone()))
             .collect();
         let want_global = self.rules.block_all.clone();
+        // 放行期间不放行本工具自身的 IPv6（见 self_exe），只在过渡保留期间放行它的 IPv6 出口检测
+        let want_self = self.rules.v6_probe;
         let api = &self.api;
         let global_stale = match (&guard.global, &want_global) {
             (None, None) => false,
-            (Some(g), Some(p)) => g.policy != *p || g.failed || g.missing.iter().any(|a| api.may_exist(a)),
+            (Some(g), Some(p)) => {
+                g.policy != *p || g.with_self != want_self || g.failed || g.missing.iter().any(|a| api.may_exist(a))
+            }
             _ => true,
         };
         let work = !to_remove.is_empty() || global_stale || to_add.iter().any(|(_, p)| api.may_exist(p));
         if !work {
             guard.missing = to_add.into_iter().collect();
             guard.failed.clear();
+            // 全局部分与规则一致（!global_stale）：之前没加上的，现在也不需要了（例如全局断网已经关掉）
+            guard.global_failed = false;
             return Ok(());
         }
 
@@ -714,8 +726,14 @@ impl<A: Api> Wfp<A> {
                 fw.delete_all(&old_global_ids)?;
                 new_global = Some(match &want_global {
                     Some(p) => {
-                        let g = fw.add_global_filters(p, &layers, &mut warnings, &mut ok_keys)?;
-                        Some(V6Global { policy: p.clone(), ids: ids(&g.ids).collect(), missing: g.missing, failed: g.failed })
+                        let g = fw.add_global_filters(p, &layers, want_self, &mut warnings, &mut ok_keys)?;
+                        Some(V6Global {
+                            policy: p.clone(),
+                            with_self: want_self,
+                            ids: ids(&g.ids).collect(),
+                            missing: g.missing,
+                            failed: g.failed,
+                        })
                     }
                     None => None,
                 });
@@ -1360,6 +1378,56 @@ mod tests {
         assert_eq!(s.count(|e| e.what == "block all"), 2, "{:?}", s.active());
         drop(s);
         assert!(w.degraded().is_none() && !w.has_pending());
+    }
+
+    /// 全局 IPv6 兜底没加上，WFP 恢复后用户关掉了全局断网（受控应用没变）：不再重试，也不再报告。
+    #[test]
+    fn v6_global_failure_forgotten_when_block_all_turned_off() {
+        for apps in [&[][..], &["C:\\a.exe"][..]] {
+            let (api, mut w) = wfp();
+            w.set_rules(rules(apps, false)).unwrap();
+            fail_when(&api, is_block_all_v6);
+            assert!(w.set_rules(rules(apps, true)).is_err());
+            assert!(w.has_pending());
+            assert!(w.degraded().unwrap().contains("全局断网的 IPv6 兜底规则没能加上"), "{:?}", w.degraded());
+            heal(&api);
+            let commits = api.0.borrow().commits;
+            w.set_rules(rules(apps, false)).unwrap();
+            assert_eq!(api.0.borrow().commits, commits, "没有要改的规则");
+            assert!(!w.has_pending(), "{apps:?}");
+            assert!(w.degraded().is_none(), "{:?}", w.degraded());
+        }
+    }
+
+    /// 放行期间常驻的全局 IPv6 兜底不放行本工具自身（Windows 上泄露测试与引擎在同一个进程里，
+    /// 否则测试的 IPv6 请求能出去，报告出别的程序都用不了的 IPv6 地址）；只在过渡保留期间（v6_probe）放行，
+    /// 让本工具自己的 IPv6 出口检测能通过。阻断时的全局规则照常放行本工具（全部层）。
+    #[test]
+    fn v6_guard_permits_self_only_while_probing() {
+        let (api, mut w) = wfp();
+        let me = |v6: bool| api.0.borrow().count(|e| e.v6 == v6 && e.what == "allow app C:\\eg\\egress-guard.exe");
+        let mut r = rules(&["C:\\a.exe"], true);
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(me(true), 0, "{:?}", api.0.borrow().active());
+        assert_eq!(api.0.borrow().count(|e| e.what == "block all"), 2);
+        w.block().unwrap();
+        assert_eq!((me(false), me(true)), (2, 2), "{:?}", api.0.borrow().active());
+        w.unblock().unwrap();
+        assert_eq!((me(false), me(true)), (0, 0), "{:?}", api.0.borrow().active());
+        // 过渡保留：放行本工具的 IPv6（整组替换，没有残留）
+        r.v6_probe = true;
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(me(true), 2, "{:?}", api.0.borrow().active());
+        assert_eq!(api.0.borrow().count(|e| e.what == "block all"), 2);
+        // 阻断再放行：保留期间放行的仍在
+        w.block().unwrap();
+        w.unblock().unwrap();
+        assert_eq!((me(false), me(true)), (0, 2), "{:?}", api.0.borrow().active());
+        r.v6_probe = false;
+        w.set_rules(r).unwrap();
+        assert_eq!(me(true), 0, "{:?}", api.0.borrow().active());
+        assert_eq!(api.0.borrow().count(|e| e.what == "block all"), 2);
+        assert!(!w.has_pending() && w.degraded().is_none());
     }
 
     /// 放行后才加入的程序：IPv6 阻断加不上时没有旧规则可保留，要在降级说明里报告并重试。
