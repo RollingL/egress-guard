@@ -961,12 +961,17 @@ impl<A: Api> Wfp<A> {
                 return v;
             }
         }
+        let v = self.missing_files().any(|p| self.api.may_exist(p));
+        self.appeared.set(Some((now, v)));
+        v
+    }
+
+    /// 暂不存在、等它出现再加规则的程序：受控程序、例外程序、防泄露锁允许的程序（主规则和 IPv6 兜底的）。
+    fn missing_files(&self) -> impl Iterator<Item = &PathBuf> {
         let main = self.missing.values().chain(self.global.iter().flat_map(|g| &g.missing));
         let v6 = self.v6guard.iter().flat_map(|g| g.missing.values().chain(g.global.iter().flat_map(|x| &x.missing)));
         let lock = self.lock.iter().flat_map(|l| &l.missing);
-        let v = main.chain(v6).chain(lock).any(|p| self.api.may_exist(p));
-        self.appeared.set(Some((now, v)));
-        v
+        main.chain(v6).chain(lock)
     }
 
     /// 「始终阻断 IPv6」时，IPv6 阻断还没加上的受控程序（有主阻断规则的那些）。
@@ -1299,6 +1304,10 @@ impl<A: Api> Firewall for Wfp<A> {
             || self.appeared()
     }
 
+    fn waiting_for_files(&self) -> bool {
+        self.missing_files().next().is_some()
+    }
+
     fn set_rules(&mut self, rules: Rules) -> Result<()> {
         self.rules = rules;
         self.appeared.set(None);
@@ -1340,6 +1349,14 @@ impl<A: Api> Firewall for Wfp<A> {
 
     fn degraded(&self) -> Option<String> {
         let mut parts = Vec::new();
+        // 阻断期间有受控应用的阻断规则没能加上（程序文件在，是添加失败）：这些程序暂时没有被断网，每 5 秒重试。
+        // 全局断网的阻断生效时它们照样断网，不算缺口；文件不存在的程序运行不了，也不算
+        if self.blocked && !self.pending.is_empty() && self.global.is_none() {
+            parts.push(format!(
+                "{} 个受控应用的阻断规则没能加上，它们暂时没有被断网（每 5 秒自动重试）",
+                self.pending.len()
+            ));
+        }
         if !self.retained.is_empty() {
             parts.push(format!(
                 "{} 个受控应用的「始终阻断 IPv6」规则没能加上，放行期间仍保留原来的 IPv6 阻断（IPv4 已放行）",
@@ -1577,6 +1594,58 @@ mod tests {
     /// 过了 5 秒：has_pending 重新查暂不存在的程序有没有出现。
     fn five_seconds_later(w: &Wfp<FakeApi>) {
         w.appeared.set(None);
+    }
+
+    /// 放行期间「始终阻断 IPv6」要覆盖的程序暂不存在：不算待重试（不忙等、不开空事务），但报告在等它出现，
+    /// 引擎据此每 5 秒醒来查一次；程序出现后（5 秒内的查询结果过期后）算待重试，补上之后不再等。
+    #[test]
+    fn missing_app_is_waited_for_without_busy_retry() {
+        let (api, mut w) = wfp();
+        let path = PathBuf::from("C:\\Apps\\Foo\\a.exe");
+        api.0.borrow_mut().missing.insert(path.clone());
+        let r = rules(&["C:\\Apps\\Foo\\a.exe"], false);
+        w.set_rules(r.clone()).unwrap();
+        assert!(!w.is_blocked());
+        assert!(w.waiting_for_files() && !w.has_pending());
+        let commits = api.0.borrow().commits;
+        api.0.borrow_mut().missing.remove(&path);
+        five_seconds_later(&w);
+        assert!(w.has_pending(), "程序出现了");
+        w.set_rules(r).unwrap();
+        assert_eq!(api.0.borrow().count(|e| e.v6 && e.what.contains("a.exe")), 2, "{:?}", api.0.borrow().active());
+        assert_eq!(api.0.borrow().commits, commits + 1);
+        assert!(!w.waiting_for_files() && !w.has_pending());
+    }
+
+    /// 阻断时有受控应用的阻断规则加不上：已加上的照常生效，加不上的报告出来（界面不再只显示「已阻断」），
+    /// 重试补齐后提示消失；文件不存在的程序不算缺口；全局断网的阻断生效时也不算。
+    #[test]
+    fn failed_app_block_filters_are_reported() {
+        let (api, mut w) = wfp();
+        w.set_rules(rules(&["C:\\a.exe", "C:\\b.exe"], false)).unwrap();
+        fail_when(&api, |l, f| !l.v6 && matches!(f, Filter::App { permit: false, path, .. } if path.to_string_lossy().ends_with("a.exe")));
+        w.block().unwrap();
+        assert!(w.has_pending());
+        let d = w.degraded().unwrap_or_default();
+        assert!(d.contains("1 个受控应用的阻断规则没能加上"), "{d}");
+        assert!(api.0.borrow().count(|e| e.what.contains("b.exe")) > 0, "其他程序照常阻断");
+        heal(&api);
+        w.set_rules(rules(&["C:\\a.exe", "C:\\b.exe"], false)).unwrap();
+        assert!(!w.has_pending() && w.degraded().is_none(), "{:?}", w.degraded());
+        w.unblock().unwrap();
+
+        // 程序不存在：运行不了，不是缺口
+        api.0.borrow_mut().missing.insert(PathBuf::from("C:\\c.exe"));
+        w.set_rules(rules(&["C:\\b.exe", "C:\\c.exe"], false)).unwrap();
+        w.block().unwrap();
+        assert!(w.degraded().is_none(), "{:?}", w.degraded());
+        w.unblock().unwrap();
+
+        // 全局断网的阻断生效：单个程序的规则加不上也照样断网
+        fail_when(&api, |l, f| !l.v6 && matches!(f, Filter::App { permit: false, .. }));
+        w.set_rules(rules(&["C:\\b.exe"], true)).unwrap();
+        w.block().unwrap();
+        assert!(w.degraded().is_none(), "{:?}", w.degraded());
     }
 
     /// 全局断网、受控应用为空：常驻的全局 IPv6 兜底没加上时，放行只撤 IPv4，保留原全局阻断的 IPv6 层。

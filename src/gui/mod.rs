@@ -704,6 +704,9 @@ fn tray_state(s: &Status) -> tray::TrayState {
         (Shade::Amber, "未拦截（网络扩展、全局断网都未启用）".to_string())
     } else if let Some(e) = &s.apply_error {
         (Shade::Amber, shorten(e, 60))
+    } else if s.blocked && s.degraded.is_some() {
+        // 例如有受控应用的阻断规则没能加上：不能只显示「已阻断」
+        (Shade::Amber, "已阻断，但规则没有全部生效".to_string())
     } else if s.blocked {
         (Shade::Red, "已阻断".to_string())
     } else if s.egress_ip.is_some() {
@@ -719,8 +722,15 @@ fn tray_state(s: &Status) -> tray::TrayState {
     if let Some(r) = s.block_reason.as_deref().filter(|_| s.blocked) {
         tooltip.push_str(&format!("\n{}", shorten(r, 60)));
     }
+    if let Some(d) = s.degraded.as_deref().filter(|_| s.running) {
+        tooltip.push_str(&format!("\n{}", shorten(d, 60)));
+    }
     if s.simulated {
         tooltip.push_str("\n模拟模式（规则未生效）");
+    }
+    // Windows 的托盘提示最多 128 个字符（含结尾的 0），超出的部分由这里截掉，而不是交给系统
+    if cfg!(windows) {
+        tooltip = shorten(&tooltip, 120);
     }
     tray::TrayState {
         shade,
@@ -739,6 +749,8 @@ fn status_line(s: &Status) -> String {
         "未拦截：网络扩展、全局断网都没有启用".to_owned()
     } else if let Some(e) = &s.apply_error {
         shorten(e, 40)
+    } else if let (true, Some(d)) = (s.blocked, &s.degraded) {
+        format!("已切断网络，但规则没有全部生效：{}", shorten(d, 30))
     } else if s.blocked {
         match s.egress_ip {
             Some(ip) => format!("已切断网络：出口 IP {ip} 不在白名单"),
@@ -3133,6 +3145,17 @@ mod tests {
         }
         assert!(!engine_failed(&Status { running: true, backend_error: Some("模拟模式".into()), ..Default::default() }));
         assert!(!engine_failed(&Status::default()));
+    }
+
+    /// 阻断时有规则没能加上（例如某个受控应用的阻断规则）：托盘不能只显示红色的「已阻断」。
+    #[test]
+    fn partly_applied_block_is_not_shown_as_fully_blocked() {
+        let blocked = Status { running: true, blocked: true, per_app: true, ..Default::default() };
+        assert_eq!(tray_state(&blocked).shade, Shade::Red);
+        let partial = Status { degraded: Some("1 个受控应用的阻断规则没能加上".into()), ..blocked };
+        let t = tray_state(&partial);
+        assert_eq!(t.shade, Shade::Amber);
+        assert!(t.tooltip.contains("没有全部生效") && t.tooltip.contains("阻断规则没能加上"), "{}", t.tooltip);
     }
 
     #[test]
