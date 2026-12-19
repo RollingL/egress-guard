@@ -4,7 +4,7 @@
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -354,6 +354,9 @@ fn run(
     // 正在进行的检测所属的代次。网络或配置变了（代次加一）时不等还没返回的旧检测，立即按新的代次再测：
     // 最多同时两个（一个当前代次的、一个过期的），过期的结果返回后丢弃
     let mut in_flight: Vec<u64> = Vec::new();
+    // 最新的代次，给检测线程看：自己的代次过期了就不再查剩下的服务（macOS 上结束检测子进程），
+    // 早点让出名额给新的检测
+    let latest = Arc::new(AtomicU64::new(generation));
     let mut next_check: Option<Instant> = Some(Instant::now());
     let mut debounce_until: Option<Instant> = None;
     // 这一轮网络变化开始的时刻：变化一直不停时，防抖最多推迟到这之后 MAX_SETTLE
@@ -375,11 +378,14 @@ fn run(
             return;
         }
         in_flight.push(generation);
+        latest.store(generation, Ordering::Relaxed);
         let det = detector.clone();
         let done = tx.clone();
+        let current = latest.clone();
         let spawned = std::thread::Builder::new().name("detect".into()).spawn(move || {
+            let stale = || current.load(Ordering::Relaxed) != generation;
             // 检测里出现 panic 也要回报结果，否则一直算作正在检测，这一代再也不会检测
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| det.detect()))
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| det.detect_until(&stale)))
                 .unwrap_or_else(|_| Err(anyhow!("检测线程异常退出")));
             let _ = done.send(Event::Detected { generation, result });
         });
@@ -426,10 +432,13 @@ fn run(
         } else {
             next_retry = None;
         }
-        let deadline = [next_check, debounce_until, next_retry, backend_retry.at, watch_retry.at, next_health, ack_recheck]
-            .into_iter()
-            .flatten()
-            .min();
+        // 有暂不存在的程序在等它出现（Windows）：至少每 5 秒醒来一次，上面的 needs_retry 会去查它出现了没有
+        let file_poll = ctrl.waiting_for_files().then(|| later(RETRY_INTERVAL));
+        let deadline =
+            [next_check, debounce_until, next_retry, backend_retry.at, watch_retry.at, next_health, ack_recheck, file_poll]
+                .into_iter()
+                .flatten()
+                .min();
         let event = match deadline {
             Some(d) => rx.recv_timeout(d.saturating_duration_since(Instant::now())),
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -520,13 +529,12 @@ fn run(
                         Some(format!("{e:#}"))
                     }
                 };
-                // 守护的网卡设置可能变了：不再算 VPN 的网卡不再守护（而不是当作断开）
+                // 守护的网卡按新配置和现在的网卡重新确定：不再算 VPN 的网卡不再守护（而不是当作断开）；
+                // 新配置让阻断变成了放行（例如白名单加上了当前出口）、刚打开 VPN 守护或者改了 VPN 网卡时，
+                // 现在连着的 VPN 网卡立即开始守护，不等这次重新检测返回：检测期间 VPN 断开也立即阻断
                 vpn_links = vpn::links(&adapters, &ctrl.config().vpn);
                 status.vpn_connected = vpn::names(&vpn_links);
-                if !ctrl.config().vpn.guard {
-                    guarded.clear();
-                }
-                guarded.retain(|g| vpn_links.iter().any(|l| l.same(g)));
+                guarded = guard_links(&ctrl, &adapters);
                 generation += 1;
                 next_check = None;
                 start_check(&mut in_flight, &detector, generation);
@@ -702,6 +710,7 @@ fn run(
         }
         status.vpn_guarded = vpn::names(&guarded);
         status.generation = generation;
+        latest.store(generation, Ordering::Relaxed);
         vpn_watch.set_active(!guarded.is_empty());
         vpn_watch.set_paused(idle);
         update_status(&mut status, &ctrl, in_flight.contains(&generation));

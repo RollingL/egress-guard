@@ -67,6 +67,11 @@ pub trait Firewall {
     fn has_pending(&self) -> bool {
         false
     }
+    /// 有暂不存在的程序在等它出现（它们不算 `has_pending`，见 Windows 的实现）：引擎至少每 5 秒醒来一次
+    /// 调用 `has_pending`，程序出现后及时补上规则，而不是等到下一个网络事件或下一次检测。
+    fn waiting_for_files(&self) -> bool {
+        false
+    }
     /// 能否按应用阻断。不能时（macOS pf）只有全局断网生效。
     fn per_app(&self) -> bool {
         true
@@ -429,6 +434,11 @@ impl Controller {
         self.push_apps()
     }
 
+    /// 有暂不存在的程序在等它出现（见 [`Firewall::waiting_for_files`]）。
+    pub fn waiting_for_files(&self) -> bool {
+        self.fw.waiting_for_files()
+    }
+
     /// 是否有没能生效的切换、或未完成的规则同步需要重试。
     pub fn needs_retry(&self) -> bool {
         self.pending_switch.is_some() || self.apps_dirty || self.fw.has_pending()
@@ -491,9 +501,10 @@ impl Controller {
         let changed = self.rules() != before;
         // 规则同步失败也继续按新白名单决策，错误最后再返回
         let sync = if changed || self.apps_dirty { self.push_apps() } else { Ok(()) };
-        // 不再检测 IPv6 出口时，之前测到的也不再参与决策
-        if self.cfg.ipv6.mode != Ipv6Mode::Check {
-            self.last_v6 = None;
+        // 不再检测 IPv6 出口时，之前测到的也不再参与决策。丢掉的 IPv6 出口是那次检测结果的一部分：
+        // 测量记录随之作废，之后再改回「检测 IPv6 出口」时，不能拿缺了 IPv6 的旧结果放行（只能收紧）
+        if self.cfg.ipv6.mode != Ipv6Mode::Check && self.last_v6.take().is_some() {
+            self.measured = None;
         }
         // 白名单可能已变化：用最近一次的出口 IP 立即重新决策。
         // 出口已经过时（VPN 断开、网络变化后还没重新检测）、是按另一条测量路径测的（IPv6 处理方式、
@@ -1021,6 +1032,37 @@ mod tests {
         assert!(c.is_blocked());
         // 只改白名单：完整的双栈结果可以直接用
         c.reconfigure(check_cfg(&["198.51.100.1/32", "2001:db8::/32"], "")).unwrap();
+        assert!(!c.is_blocked());
+    }
+
+    /// 「检测 IPv6 出口」→ 其他方式 → 再改回来，中间没有新的检测：改走时丢掉的 IPv6 出口不能被当成
+    /// 「没有单独的 IPv6 出口」而放行；没有单独 IPv6 出口的完整结果来回改之后照样可以用。
+    #[test]
+    fn ipv6_mode_round_trip_keeps_dual_stack_evidence() {
+        for other in ["off", "block"] {
+            let (_, fw) = rec(false);
+            let mut c = Controller::new(check_cfg(&["203.0.113.0/24"], ""), fw);
+            c.on_detection(Ok(eg("203.0.113.8", Some("2001:db8::8")))).unwrap();
+            assert!(c.is_blocked(), "IPv6 出口不在白名单");
+            let mut away = check_cfg(&["203.0.113.0/24"], "");
+            away.ipv6.mode = if other == "off" { Ipv6Mode::Off } else { Ipv6Mode::Block };
+            c.reconfigure(away).unwrap();
+            assert!(c.is_blocked(), "{other}：测量方式变了，只能收紧");
+            c.reconfigure(check_cfg(&["203.0.113.0/24"], "")).unwrap();
+            assert!(c.is_blocked(), "{other}：改回检测 IPv6 后不能用缺了 IPv6 的旧结果放行");
+            // 新的完整检测之后照常放行
+            c.on_detection(Ok(eg("203.0.113.8", None))).unwrap();
+            assert!(!c.is_blocked(), "{other}");
+        }
+        // 完整结果里本来就没有单独的 IPv6 出口：来回改不丢证据，白名单包含出口时照常放行
+        let (_, fw) = rec(true);
+        let mut c = Controller::new(check_cfg(&["198.51.100.0/24"], ""), fw);
+        c.on_detection(Ok(eg("203.0.113.8", None))).unwrap();
+        assert!(c.is_blocked());
+        let mut off = check_cfg(&["198.51.100.0/24"], "");
+        off.ipv6.mode = Ipv6Mode::Off;
+        c.reconfigure(off).unwrap();
+        c.reconfigure(check_cfg(&["198.51.100.0/24", "203.0.113.8/32"], "")).unwrap();
         assert!(!c.is_blocked());
     }
 
