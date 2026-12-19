@@ -1,6 +1,6 @@
 [package]
 name = "egress-guard"
-version = "0.9.16"
+version = "0.9.17"
 edition = "2021"
 description = "根据本机公网出口 IP 判断是否阻断选中应用（Windows：WFP；macOS：网络扩展）或全部网络（Windows：WFP；macOS：pf）的连接"
 
@@ -14,8 +14,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
 ureq = { version = "3", default-features = false, features = ["native-tls", "socks-proxy"] }
-# 泄露测试：接收 dnscheck 服务实时推送的 DNS 查询来源（WebSocket，系统 TLS）
-tungstenite = { version = "0.30", default-features = false, features = ["handshake", "native-tls"] }
+# 泄露测试：接收 dnscheck 服务实时推送的 DNS 查询来源（WebSocket）
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+# dnscheck 的服务器从 2026-12 起只接受 TLS 1.3。macOS 自带的 TLS（Secure Transport）最高只到 1.2，
+# Windows 10 的 SChannel 也没有 1.3，所以这一条连接用 rustls；证书仍然交给系统验证（见 leaktest::dns::tls_connect）。
+# 加密库用 ring：只需要 C 编译器，体积小；rustls 默认的 aws-lc-rs 多出来的是后量子密钥交换，这条连接用不上
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rustls-platform-verifier = "0.6"
 
 # 界面在 Windows、macOS 上发布；Linux 仅用于开发时预览界面
 # clipboard：接入系统剪贴板（不开时只能在程序内部复制粘贴，从别处复制的内容粘不进来）
@@ -68,6 +73,10 @@ windows = { version = "0.62", features = [
     "Data_Xml_Dom",
     "UI_Notifications",
 ] }
+
+[dev-dependencies]
+# 测试里给本机的假 dnscheck 服务器（只收 TLS 1.3）现做一张证书
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 
 [build-dependencies]
 embed-resource = "3"

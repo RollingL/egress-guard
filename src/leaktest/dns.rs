@@ -460,7 +460,12 @@ fn collect(
         let _ = control.shutdown(Shutdown::Both);
         return Err(e);
     }
-    let (mut ws, _) = tungstenite::client_tls(url.as_str(), stream).map_err(|e| anyhow!("无法连接 {host}：{e}"))?;
+    let tls = tls_connect(&host, stream).map_err(|e| anyhow!("无法连接 {host}：{e:#}"))?;
+    if let Err(e) = check() {
+        let _ = control.shutdown(Shutdown::Both);
+        return Err(e);
+    }
+    let (mut ws, _) = tungstenite::client(url.as_str(), tls).map_err(|e| anyhow!("无法连接 {host}：{e}"))?;
     if let Err(e) = check() {
         let _ = control.shutdown(Shutdown::Both);
         return Err(e);
@@ -541,6 +546,45 @@ fn collect(
     })
 }
 
+/// TLS 连接：rustls 的会话套在 TCP 连接上。
+type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+/// 与 dnscheck 的推送服务器握手，建立 TLS 连接。
+///
+/// 这一条连接不用系统自带的 TLS：dnscheck.tools 从 2026-12 起只接受 TLS 1.3，而 macOS 的 Secure Transport
+/// 最高只到 1.2（握手报「错误的协议版本」），Windows 10 的 SChannel 也没有 1.3，所以改用 rustls（1.2、1.3 都支持，
+/// 自建的 dnscheck 服务器只开 1.2 也能连）。证书仍然交给系统验证（macOS 钥匙串、Windows 证书存储），
+/// 和其他请求信任的根证书一致。
+fn tls_connect(host: &str, sock: TcpStream) -> Result<TlsStream> {
+    use rustls_platform_verifier::BuilderVerifierExt;
+    let config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .context("TLS 初始化失败")?
+        .with_platform_verifier()
+        .context("无法使用系统的证书验证")?
+        .with_no_client_auth();
+    tls_handshake(Arc::new(config), host, sock)
+}
+
+/// rustls 用的加密库：ring。
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // rustls 0.23.48 起把 ring 标成「不推荐」，理由只有一条：没有后量子密钥交换。这条连接只用来接收
+    // 「哪个解析器来查过」的推送，用不上；换成 aws-lc-rs 要多编译一个很大的 C 库，程序也会大不少
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// 用给定的 TLS 配置握手（测试里换成只信任测试证书的配置）。
+fn tls_handshake(config: Arc<rustls::ClientConfig>, host: &str, mut sock: TcpStream) -> Result<TlsStream> {
+    let name = rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| anyhow!("{host} 不是合法的主机名"))?;
+    let mut conn = rustls::ClientConnection::new(config, name).context("TLS 初始化失败")?;
+    // 握手在这里做完：出错时能说清楚是 TLS 的问题（协议版本、证书），而不是之后 WebSocket 握手时的读写错误
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock).map_err(|e| anyhow!("TLS 握手失败：{e}"))?;
+    }
+    Ok(rustls::StreamOwned::new(conn, sock))
+}
+
 fn read_loop<S: Read + Write>(ws: &mut tungstenite::WebSocket<S>, tx: mpsc::Sender<Note>) {
     use tungstenite::Message;
     loop {
@@ -586,6 +630,76 @@ mod tests {
         assert!(format!("{e:#}").contains("已取消"));
     }
     use super::*;
+
+    /// 本机的假 dnscheck 服务器只收 TLS 1.3（dnscheck.tools 从 2026-12 起就是这样）：
+    /// 握手成功、协商到 1.3，推送能收到；只会 TLS 1.2 的客户端（macOS 自带的 TLS 就是这种情况）被拒；
+    /// 系统不信任的证书被拒（证书验证没有被关掉）。
+    #[test]
+    fn tls13_only_server() {
+        use std::net::TcpListener;
+
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let cert = made.cert.der().clone();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(made.signing_key.serialize_der().into());
+        let server = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
+        let server = Arc::new(server);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serving = std::thread::spawn(move || {
+            for sock in listener.incoming().take(3) {
+                let sock = sock.unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let tls = rustls::StreamOwned::new(rustls::ServerConnection::new(server.clone()).unwrap(), sock);
+                // 握手不成的客户端（协议版本太低、不信任证书）在这里出错：换下一个
+                let Ok(mut ws) = tungstenite::accept(tls) else { continue };
+                let push = r#"{"remoteIp":"203.0.113.5","proto":"UDP","qname":"a.abcd1234-nxdomain.test.example."}"#;
+                ws.send(tungstenite::Message::text(push)).unwrap();
+                let _ = ws.close(None);
+                while ws.read().is_ok() {}
+            }
+        });
+        let connect = || {
+            let sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            sock
+        };
+        let trusting = |versions: &[&'static rustls::SupportedProtocolVersion]| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert.clone()).unwrap();
+            let c = rustls::ClientConfig::builder_with_provider(crypto_provider())
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Arc::new(c)
+        };
+
+        // 只会 TLS 1.2：被拒，错误里说得出是 TLS 握手的问题
+        let e = tls_handshake(trusting(&[&rustls::version::TLS12]), "localhost", connect()).expect_err("只收 TLS 1.3 的服务器应当拒绝 TLS 1.2");
+        assert!(format!("{e:#}").contains("TLS 握手失败"), "{e:#}");
+
+        // 系统的证书验证不认识这张现做的证书：被拒
+        let e = tls_connect("localhost", connect()).expect_err("系统不信任的证书应当被拒绝");
+        assert!(format!("{e:#}").contains("TLS 握手失败"), "{e:#}");
+
+        // 程序默认的协议版本（1.2 和 1.3 都会）：协商到 1.3，WebSocket 握手成功，收到推送
+        let tls = tls_handshake(trusting(rustls::DEFAULT_VERSIONS), "localhost", connect()).unwrap();
+        assert_eq!(tls.conn.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+        let (mut ws, _) = tungstenite::client(format!("wss://localhost:{port}/watch/abcd1234"), tls).unwrap();
+        let (tx, rx) = mpsc::channel();
+        read_loop(&mut ws, tx);
+        let notes: Vec<Note> = rx.try_iter().collect();
+        assert!(matches!(&notes[0], Note::Msg(m) if m.remote_ip == "203.0.113.5" && m.proto == "UDP"), "没有收到推送");
+        assert!(matches!(notes.last(), Some(Note::Closed(_))));
+        // 断开连接，服务器那边才会结束
+        drop(ws);
+        serving.join().unwrap();
+    }
 
     #[test]
     fn cancelled_run_stops_before_requests() {

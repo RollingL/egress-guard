@@ -14,7 +14,7 @@ pub mod webrtc;
 
 use std::fmt;
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use ipnet::IpNet;
@@ -374,6 +374,20 @@ const LOOKUP_PARALLEL: usize = 8;
 /// 归属查询的主用服务：一次拿到 AS 号、运营商和地区。
 /// （以前用的 ip.addr.tools 已经被作者撤掉：2026-12-02 查过，这个域名已经没有地址。）
 const PRIMARY: &str = "ip.sb";
+
+/// 向主用服务发请求的节奏。
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// 相邻两个请求至少隔多久。
+    gap: Duration,
+    /// 主用服务回答「太频繁」（HTTP 429）以后，等多久再试一次。
+    retry_after: Duration,
+}
+
+/// ip.sb 的免费接口每个 IP 每秒最多 5 次、每分钟 100 次（<https://ip.sb/api/>，2026-12-19 查）。
+/// 以前同时发 8 个：一次测试里新出现的解析器超过 5 个时，多出来的收到 429，这一轮剩下的全部改问备用服务
+/// （没有地区，偶尔还超时，解析器就成了「未知」）。现在每秒最多发 4 个，留一点余量；仍然被拒时等一会儿再试一次。
+const PRIMARY_PACE: Pace = Pace { gap: Duration::from_millis(250), retry_after: Duration::from_millis(1500) };
 /// 备用服务：RIPE NCC 的公开数据接口，按全球 BGP 路由表给出宣告这个地址的自治系统（只有 AS 号和名称）。
 const FALLBACK: &str = "RIPEstat";
 
@@ -447,33 +461,96 @@ pub fn lookup_info(ips: &[IpAddr], cancel: &(dyn Fn() -> bool + Sync)) -> Lookup
             .limit(64 * 1024)
             .read_to_string()?)
     };
-    lookup_with(ips, cancel, &fetch)
+    lookup_with(ips, cancel, &fetch, PRIMARY_PACE)
+}
+
+/// 主用服务是不是在说「请求太频繁」。
+fn is_rate_limited(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<ureq::Error>(), Some(ureq::Error::StatusCode(429)))
+}
+
+/// 分段睡到指定时刻，及时发现取消。取消时返回 false。
+fn sleep_until(at: Instant, cancel: &(dyn Fn() -> bool + Sync)) -> bool {
+    loop {
+        if cancel() {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= at {
+            return true;
+        }
+        std::thread::sleep((at - now).min(Duration::from_millis(50)));
+    }
+}
+
+/// 把并行发出的请求排开：每个请求领一个时刻，到点再发，相邻两个时刻至少隔 `gap`。
+struct Pacer {
+    gap: Duration,
+    next: std::sync::Mutex<Instant>,
+}
+
+impl Pacer {
+    fn new(gap: Duration) -> Self {
+        Self { gap, next: std::sync::Mutex::new(Instant::now()) }
+    }
+
+    /// 领一个时刻并等到那时。取消时返回 false。
+    fn wait(&self, cancel: &(dyn Fn() -> bool + Sync)) -> bool {
+        let at = {
+            let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let at = (*next).max(Instant::now());
+            *next = at + self.gap;
+            at
+        };
+        sleep_until(at, cancel)
+    }
 }
 
 /// [`lookup_info`] 的查询流程；`fetch` 取回一个网址的响应正文（测试里换成假的）。
-fn lookup_with(ips: &[IpAddr], cancel: &(dyn Fn() -> bool + Sync), fetch: &(dyn Fn(&str) -> Result<String> + Sync)) -> Lookup {
+fn lookup_with(
+    ips: &[IpAddr],
+    cancel: &(dyn Fn() -> bool + Sync),
+    fetch: &(dyn Fn(&str) -> Result<String> + Sync),
+    pace: Pace,
+) -> Lookup {
     // 同一个 IP 只查一次（例如 ECS 网段与出口相同时）
     let mut uniq: Vec<IpAddr> = ips.iter().copied().filter(|ip| is_public(*ip)).collect();
     uniq.sort();
     uniq.dedup();
-    // 主用服务失败一次（多半是整个服务连不上或者限流）以后，剩下的 IP 直接问备用服务，不再每个都等超时。
-    // 记下第一次失败的原因，跳过的 IP 也报这个原因
+    // 主用服务失败一次（多半是整个服务连不上，或者等过一次以后仍然限流）以后，剩下的 IP 直接问备用服务，
+    // 不再每个都等超时。记下第一次失败的原因，跳过的 IP 也报这个原因
     let primary_down: std::sync::Mutex<Option<String>> = Default::default();
+    let is_down = || primary_down.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // 发往主用服务的请求按它的限速排开（备用服务不受影响，照常并行）
+    let pacer = Pacer::new(pace.gap);
+    // 问一次主用服务：排到了再发；已经知道它不行（排队之前或者排队期间）就不发，直接报那个原因。取消时为 None
+    let ask_primary = |ip: IpAddr| -> Option<Result<IpInfo>> {
+        if let Some(why) = is_down() {
+            return Some(Err(anyhow!("{why}")));
+        }
+        if !pacer.wait(cancel) {
+            return None;
+        }
+        Some(match is_down() {
+            Some(why) => Err(anyhow!("{why}")),
+            None => fetch(&primary_url(ip)).and_then(|b| parse_ipsb(&b)),
+        })
+    };
     let found = parallel_map(&uniq, LOOKUP_PARALLEL, |&ip| -> Option<Result<(IpInfo, bool)>> {
         if cancel() {
             return None;
         }
-        let skip = primary_down.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let primary = match skip {
-            Some(why) => Err(anyhow!("{why}")),
-            None => {
-                let r = fetch(&primary_url(ip)).and_then(|b| parse_ipsb(&b));
-                if let Err(e) = &r {
-                    primary_down.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| format!("{e:#}"));
-                }
-                r
+        let mut primary = ask_primary(ip)?;
+        // 被限速：等一会儿再试一次
+        if primary.as_ref().is_err_and(is_rate_limited) {
+            if !sleep_until(Instant::now() + pace.retry_after, cancel) {
+                return None;
             }
-        };
+            primary = ask_primary(ip)?;
+        }
+        if let Err(e) = &primary {
+            primary_down.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| format!("{e:#}"));
+        }
         if let Ok(info) = &primary {
             if info.asn.is_some() {
                 return Some(Ok((info.clone(), false)));
@@ -857,6 +934,9 @@ mod tests {
         assert!(parse_ripestat("").is_err());
     }
 
+    /// 测试里不等：请求之间不留间隔，被限速后立即重试。
+    const NO_WAIT: Pace = Pace { gap: Duration::ZERO, retry_after: Duration::ZERO };
+
     /// 假的网络：按网址返回固定内容，记录请求过的网址。
     struct FakeNet {
         pages: Vec<(String, Result<&'static str, &'static str>)>,
@@ -889,7 +969,7 @@ mod tests {
 
         // 主用服务正常：不问备用；私有地址不查；重复的 IP 只查一次
         let net = FakeNet::new(&[(primary_url(google), Ok(IPSB_GOOGLE)), (primary_url(v6), Ok(IPSB_V6))]);
-        let l = lookup_with(&[google, private, v6, google], &|| false, &|u| net.fetch(u));
+        let l = lookup_with(&[google, private, v6, google], &|| false, &|u| net.fetch(u), NO_WAIT);
         assert_eq!(l.infos.iter().map(|i| i.as_ref().and_then(|i| i.asn)).collect::<Vec<_>>(), [Some(15169), None, Some(15169), Some(15169)]);
         assert_eq!((l.total, l.fallback, l.failed), (2, 0, 0));
         assert_eq!(net.asked.lock().unwrap().len(), 2);
@@ -898,7 +978,7 @@ mod tests {
 
         // 主用服务没有 AS 号：备用补上，保留主用的地区
         let net = FakeNet::new(&[(primary_url(google), Ok(r#"{"country_code":"US"}"#)), (fallback_url(google), Ok(RIPE_GOOGLE))]);
-        let l = lookup_with(&[google], &|| false, &|u| net.fetch(u));
+        let l = lookup_with(&[google], &|| false, &|u| net.fetch(u), NO_WAIT);
         assert_eq!(
             l.infos[0],
             Some(IpInfo { asn: Some(15169), org: Some("GOOGLE - Google LLC".into()), country: Some("US".into()), ..Default::default() })
@@ -909,7 +989,7 @@ mod tests {
         // 主用服务整个连不上（以前的 ip.addr.tools 就是这样）：都由备用服务查到；
         // 地址没有被宣告、主用又失败：算没查到，状态变成失败并写出原因
         let net = FakeNet::new(&[(fallback_url(google), Ok(RIPE_GOOGLE)), (fallback_url(v6), Ok(RIPE_GOOGLE)), (fallback_url(unknown), Ok(RIPE_NONE))]);
-        let l = lookup_with(&[google, v6, unknown], &|| false, &|u| net.fetch(u));
+        let l = lookup_with(&[google, v6, unknown], &|| false, &|u| net.fetch(u), NO_WAIT);
         assert_eq!(l.infos[0].as_ref().and_then(|i| i.asn), Some(15169));
         assert_eq!(l.infos[1].as_ref().and_then(|i| i.asn), Some(15169));
         assert_eq!(l.infos[2], None);
@@ -922,7 +1002,7 @@ mod tests {
         let many: Vec<IpAddr> = (1..=40).map(|i| IpAddr::from([8, 8, 9, i])).collect();
         let pages: Vec<_> = many.iter().map(|&i| (fallback_url(i), Ok(RIPE_GOOGLE))).collect();
         let net = FakeNet::new(&pages);
-        let l = lookup_with(&many, &|| false, &|u| net.fetch(u));
+        let l = lookup_with(&many, &|| false, &|u| net.fetch(u), NO_WAIT);
         assert_eq!((l.total, l.fallback, l.failed), (40, 40, 0));
         assert!(l.status().detail.contains("连接失败"), "{:?}", l.status());
         let primaries = many.iter().filter(|&&i| net.asked(&primary_url(i))).count();
@@ -930,16 +1010,112 @@ mod tests {
 
         // 两个都失败
         let net = FakeNet::new(&[(primary_url(google), Ok(IPSB_LIMIT)), (fallback_url(google), Ok(RIPE_ERR))]);
-        let l = lookup_with(&[google], &|| false, &|u| net.fetch(u));
+        let l = lookup_with(&[google], &|| false, &|u| net.fetch(u), NO_WAIT);
         assert_eq!(l.infos, vec![None]);
         let st = l.status();
         assert!(!st.ok && st.detail.contains("Too many requests") && st.detail.contains("Rate limit"), "{st:?}");
 
         // 已取消：不发请求，也不算失败
         let net = FakeNet::new(&[]);
-        let l = lookup_with(&[google], &|| true, &|u| net.fetch(u));
+        let l = lookup_with(&[google], &|| true, &|u| net.fetch(u), NO_WAIT);
         assert_eq!((l.infos.clone(), l.failed), (vec![None], 0));
         assert!(net.asked.lock().unwrap().is_empty());
+    }
+
+    /// 主用服务的假响应：HTTP 429（和 ureq 报的一样）。
+    fn too_many() -> anyhow::Error {
+        ureq::Error::StatusCode(429).into()
+    }
+
+    #[test]
+    fn lookup_retries_after_rate_limit() {
+        use std::collections::HashMap;
+        let ips: Vec<IpAddr> = (1..=6).map(|i| IpAddr::from([8, 8, 7, i])).collect();
+
+        // 每个 IP 第一次问都被限速，第二次成功：全部由主用服务查到，不惊动备用服务
+        let asked: std::sync::Mutex<HashMap<String, u32>> = Default::default();
+        let fetch = |u: &str| -> Result<String> {
+            let n = {
+                let mut m = asked.lock().unwrap();
+                let n = m.entry(u.to_owned()).or_insert(0);
+                *n += 1;
+                *n
+            };
+            match (u.contains("api.ip.sb"), n) {
+                (true, 1) => Err(too_many()),
+                (true, _) => Ok(IPSB_GOOGLE.to_owned()),
+                (false, _) => bail!("不该问备用服务"),
+            }
+        };
+        let l = lookup_with(&ips, &|| false, &fetch, NO_WAIT);
+        assert_eq!((l.total, l.fallback, l.failed), (6, 0, 0), "{:?}", l.status());
+        assert!(l.primary_error.is_none() && l.status().detail.contains("ip.sb 查到 6 个"), "{:?}", l.status());
+        let m = asked.lock().unwrap();
+        assert!(ips.iter().all(|&i| m.get(&primary_url(i)) == Some(&2)), "{m:?}");
+        assert!(ips.iter().all(|&i| !m.contains_key(&fallback_url(i))));
+        drop(m);
+
+        // 重试以后还是被限速：改用备用服务，之后的 IP 不再问主用服务，状态里写出原因
+        let asked: std::sync::Mutex<Vec<String>> = Default::default();
+        let fetch = |u: &str| -> Result<String> {
+            asked.lock().unwrap().push(u.to_owned());
+            if u.contains("api.ip.sb") {
+                Err(too_many())
+            } else {
+                Ok(RIPE_GOOGLE.to_owned())
+            }
+        };
+        let many: Vec<IpAddr> = (1..=40).map(|i| IpAddr::from([8, 8, 6, i])).collect();
+        let l = lookup_with(&many, &|| false, &fetch, NO_WAIT);
+        assert_eq!((l.total, l.fallback, l.failed), (40, 40, 0));
+        assert!(l.status().ok && l.status().detail.contains("429"), "{:?}", l.status());
+        let primaries = asked.lock().unwrap().iter().filter(|u| u.contains("api.ip.sb")).count();
+        assert!(primaries <= 2 * LOOKUP_PARALLEL, "主用服务被问了 {primaries} 次");
+
+        // 不是限速的失败（例如连不上）不重试
+        let net = FakeNet::new(&[(fallback_url(ips[0]), Ok(RIPE_GOOGLE))]);
+        let l = lookup_with(&ips[..1], &|| false, &|u| net.fetch(u), NO_WAIT);
+        assert_eq!((l.fallback, l.failed), (1, 0));
+        assert_eq!(net.asked.lock().unwrap().iter().filter(|u| **u == primary_url(ips[0])).count(), 1);
+        assert!(!is_rate_limited(&anyhow!("http status: 429")) && is_rate_limited(&too_many()));
+        assert!(!is_rate_limited(&ureq::Error::StatusCode(403).into()));
+    }
+
+    #[test]
+    fn lookup_paces_primary_requests() {
+        // 6 个 IP、间隔 30 毫秒：最后一个请求不会早于开始后的 5 个间隔发出（以前是同时发出）
+        let gap = Duration::from_millis(30);
+        let ips: Vec<IpAddr> = (1..=6).map(|i| IpAddr::from([8, 8, 5, i])).collect();
+        let times: std::sync::Mutex<Vec<Instant>> = Default::default();
+        let fetch = |u: &str| -> Result<String> {
+            if u.contains("api.ip.sb") {
+                times.lock().unwrap().push(Instant::now());
+            }
+            Ok(IPSB_GOOGLE.to_owned())
+        };
+        let start = Instant::now();
+        let l = lookup_with(&ips, &|| false, &fetch, Pace { gap, retry_after: Duration::ZERO });
+        assert_eq!((l.total, l.fallback, l.failed), (6, 0, 0));
+        let mut t = times.lock().unwrap().clone();
+        t.sort();
+        assert_eq!(t.len(), 6);
+        assert!(t[5] - start >= gap * 5, "最后一个请求在 {:?} 就发出了", t[5] - start);
+        // 第 n 个请求不早于第 n 个时刻
+        assert!(t.iter().enumerate().all(|(i, x)| *x - start >= gap * i as u32), "{:?}", t.iter().map(|x| *x - start).collect::<Vec<_>>());
+
+        // 排队等候的时候取消：不再发请求，也不算失败
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let sent = std::sync::atomic::AtomicU32::new(0);
+        let fetch = |_: &str| -> Result<String> {
+            sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(IPSB_GOOGLE.to_owned())
+        };
+        let started = Instant::now();
+        let l = lookup_with(&ips, &|| cancelled.load(std::sync::atomic::Ordering::SeqCst), &fetch, Pace { gap: Duration::from_secs(30), retry_after: Duration::ZERO });
+        assert_eq!((sent.load(std::sync::atomic::Ordering::SeqCst), l.failed), (1, 0));
+        assert_eq!(l.infos.iter().flatten().count(), 1);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
