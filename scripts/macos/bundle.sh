@@ -25,7 +25,7 @@ EXT="$APP/Contents/Library/SystemExtensions/$EXT_ID.systemextension"
 
 if [[ -n "${SIGN_IDENTITY:-}" ]]; then
   for v in TEAM_ID APP_PROFILE EXT_PROFILE; do
-    [[ -n "${!v:-}" ]] || { echo "用 Developer ID 签名时还需要设置 $v（见 docs/macos-network-extension.md）" >&2; exit 1; }
+    [[ -n "${!v:-}" ]] || { echo "用 Developer ID 签名时还需要设置 ${v}（见 docs/macos-network-extension.md）" >&2; exit 1; }
   done
   [[ -f "$APP_PROFILE" && -f "$EXT_PROFILE" ]] || { echo "找不到描述文件 $APP_PROFILE 或 $EXT_PROFILE" >&2; exit 1; }
 fi
@@ -70,9 +70,12 @@ cp "$OUT/filter" "$EXT/Contents/MacOS/$EXT_ID"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@TEAM_ID@/$TEAM/g" macos/FilterExtension/Info.plist > "$EXT/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist" "$EXT/Contents/Info.plist"
 
-# 应用图标：运行时绘制的图标导出为 PNG，再用 iconutil 生成 icns
+# 应用图标：运行时绘制的图标导出为 PNG，再用 iconutil 生成 icns。
+# 这个小工具用 dev 配置编译：release 配置开着 LTO，--universal 时发布的程序又在 target/<架构>/release，
+# 用 --release 等于为它把全部依赖按 LTO 再编译一遍；CI 里 cargo test 已经编译好了 dev 的。
+# 图标只用到加减乘除和取整，不同优化级别生成的 PNG 逐字节相同
 rm -rf "$OUT/AppIcon.iconset"
-cargo run --quiet --release --example app_icon -- "$OUT/AppIcon.iconset"
+cargo run --quiet --example app_icon -- "$OUT/AppIcon.iconset"
 iconutil -c icns -o "$APP/Contents/Resources/AppIcon.icns" "$OUT/AppIcon.iconset"
 
 # 由内向外签名：网络扩展 → 命令行程序 → 整个 .app（主程序随 .app 一起签）
