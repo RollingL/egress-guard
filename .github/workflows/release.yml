@@ -133,6 +133,16 @@ jobs:
           }
           $out = & (Join-Path $x 'egress-guard.exe') --version
           if ($out -notmatch [regex]::Escape($v)) { Write-Error "版本不符：$out" }
+          # 不能依赖 VCRUNTIME140.dll（干净的 Windows 上没有；C 运行库按 .cargo/config.toml 静态链接）。
+          # 这台虚拟机装着 Visual Studio，上面运行成功说明不了问题，只能查程序导入的 DLL
+          $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { Write-Error '找不到 dumpbin' }
+          foreach ($f in 'egress-guard.exe', 'egress-guard-gui.exe') {
+            $dlls = & $dumpbin /nologo /dependents (Join-Path $x $f) | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
+            if (-not $dlls) { Write-Error "读不出 $f 导入的 DLL" }
+            "${f}：$($dlls -join ' ')"
+            if ($dlls -match 'vcruntime|msvcp') { Write-Error "$f 依赖 Visual C++ 运行库（$($dlls -match 'vcruntime|msvcp')），干净的 Windows 上打不开" }
+          }
           # 记录摘要，发布时与上传后的远端资产逐一核对
           $sha = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
           "$sha  egress-guard-v$v-windows.zip" | Out-File -Encoding ascii -NoNewline "$zip.sha256"

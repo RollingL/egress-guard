@@ -45,6 +45,19 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: cargo build --release
+      # C 运行库静态链接（.cargo/config.toml）：程序不能依赖 VCRUNTIME140.dll，干净的 Windows 上没有它。
+      # 这台虚拟机装着 Visual Studio，运行一下看不出来，只能查程序导入的 DLL
+      - name: 检查程序不依赖 Visual C++ 运行库
+        shell: pwsh
+        run: |
+          $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { Write-Error '找不到 dumpbin' }
+          foreach ($f in 'egress-guard.exe', 'egress-guard-gui.exe') {
+            $dlls = & $dumpbin /nologo /dependents "target\release\$f" | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
+            if (-not $dlls) { Write-Error "读不出 $f 导入的 DLL" }
+            "${f}：$($dlls -join ' ')"
+            if ($dlls -match 'vcruntime|msvcp') { Write-Error "$f 依赖 Visual C++ 运行库（$($dlls -match 'vcruntime|msvcp')），干净的 Windows 上打不开" }
+          }
       # GitHub 的 Windows 虚拟机没有显卡驱动，只有 OpenGL 1.1，界面（OpenGL 2.0+）打不开。
       # 自检时把 Mesa 的软件渲染 opengl32.dll 放在程序旁边（只在 CI 的临时目录里，发布的程序不带）。
       - name: 准备软件渲染的 OpenGL（Mesa llvmpipe）
