@@ -27,7 +27,7 @@ pub fn tls_config() -> TlsConfig {
 pub enum Family {
     /// 按系统默认（通常 IPv6 优先、不通时用 IPv4），依次尝试各服务。
     Any,
-    /// 只走 IPv4（「始终阻断 IPv6」时：应用的流量只能走 IPv4，出口也只看 IPv4；
+    /// 只走 IPv4（「检测 IPv6 出口」时 IPv4 单独验证；「始终阻断 IPv6」时：应用的流量只能走 IPv4，出口也只看 IPv4；
     /// 而且 IPv6 被防火墙丢弃，按默认顺序先试 IPv6 地址会一直等到超时）。
     V4,
     /// 只走 IPv6，同时请求各服务，第一个成功的结果生效（IPv6 不通时尽快结束）。
@@ -35,12 +35,12 @@ pub enum Family {
 }
 
 impl Family {
-    /// 主出口检测用的地址族：「始终阻断 IPv6」时只走 IPv4，其余按系统默认。
-    pub fn for_main(mode: crate::config::Ipv6Mode) -> Self {
-        if mode == crate::config::Ipv6Mode::Block {
-            Family::V4
-        } else {
-            Family::Any
+    /// 主出口检测用的地址族。引擎（[`Detectors`]）和设置页的「全部检测」都按它，两边的请求才一样：
+    /// 「检测 IPv6 出口」「始终阻断 IPv6」时只走 IPv4（IPv6 另行检测或一直阻断），「不处理」时按系统默认。
+    pub fn for_main(mode: Ipv6Mode) -> Self {
+        match mode {
+            Ipv6Mode::Check | Ipv6Mode::Block => Family::V4,
+            Ipv6Mode::Off => Family::Any,
         }
     }
 
@@ -82,7 +82,7 @@ impl EgressDetector {
     /// `proxy` 为用户明确填写的代理地址（`http://`、`https://`、`socks5://` 等）；`None` 或空串时直连。
     pub fn with_proxy(services: Vec<String>, timeout: Duration, family: Family, proxy: Option<&str>) -> Self {
         let proxy = proxy.map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned);
-        let (parsed, proxy_error) = match proxy.as_deref().map(ureq::Proxy::new) {
+        let (parsed, proxy_error) = match proxy.as_deref().map(parse_proxy) {
             None => (None, None),
             Some(Ok(p)) => (Some(p), None),
             Some(Err(e)) => {
@@ -198,7 +198,7 @@ impl EgressDetector {
         // 子进程本身留在这里：超时时还没回收，PID 仍属于它，可以安全地结束它
         let (mut so, mut se) = (child.stdout.take(), child.stderr.take());
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
+        let reader = std::thread::Builder::new()
             .name("probe-read".into())
             .spawn(move || {
                 use std::io::Read;
@@ -210,8 +210,13 @@ impl EgressDetector {
                     let _ = p.read_to_end(&mut err);
                 }
                 let _ = tx.send((out, err));
-            })
-            .map_err(|e| anyhow!("无法创建读取检测子进程输出的线程: {e}"))?;
+            });
+        if let Err(e) = reader {
+            // 子进程已经启动：结束并回收它，不在后台服务里留下孤儿 / 僵尸进程
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(anyhow!("无法创建读取检测子进程输出的线程: {e}"));
+        }
         let Ok((stdout, stderr)) = rx.recv_timeout(wait.min(Duration::from_secs(3600))) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -317,6 +322,27 @@ impl EgressDetector {
             _ => Ok(ip),
         }
     }
+}
+
+/// 解析用户填写的检测代理。`socks5://`（和 `socks://`）改为由代理解析目标域名，与 `socks5h://` 相同。
+///
+/// ureq 对 `socks5://` 默认在本机解析目标域名，把第一个地址交给代理；走代理时不限地址族（见 `ip_family`），
+/// 双栈的服务可能以 IPv6 地址交给代理，只走 IPv4 的检测因此报「返回的不是 IPv4 地址」或失败，
+/// 域名查询也绕开代理、交给了本机的解析器。HTTP 代理本来就由代理解析；`socks4://` 协议本身只能传 IPv4 地址，不改。
+fn parse_proxy(p: &str) -> Result<ureq::Proxy, ureq::Error> {
+    use ureq::ProxyProtocol;
+    let proxy = ureq::Proxy::new(p)?;
+    if proxy.protocol() != ProxyProtocol::Socks5 || !proxy.resolve_target() {
+        return Ok(proxy);
+    }
+    let mut b = ureq::Proxy::builder(ProxyProtocol::Socks5).host(proxy.host()).port(proxy.port()).resolve_target(false);
+    if let Some(u) = proxy.username() {
+        b = b.username(u);
+    }
+    if let Some(pw) = proxy.password() {
+        b = b.password(pw);
+    }
+    b.build()
 }
 
 /// 单个地址族的检测结果。
@@ -487,11 +513,8 @@ impl Detectors {
     pub fn new(cfg: &Config) -> Self {
         let timeout = Duration::from_secs(cfg.detect.timeout_secs);
         let mode = cfg.ipv6.mode;
-        let main_family = match mode {
-            // 检测 IPv6 出口 / 始终阻断 IPv6：IPv4 单独验证
-            Ipv6Mode::Check | Ipv6Mode::Block => Family::V4,
-            Ipv6Mode::Off => Family::Any,
-        };
+        // 检测 IPv6 出口 / 始终阻断 IPv6：IPv4 单独验证
+        let main_family = Family::for_main(mode);
         Self {
             mode,
             main: EgressDetector::with_proxy(cfg.detect.services.clone(), timeout, main_family, Some(&cfg.detect.proxy)),
@@ -702,6 +725,99 @@ mod tests {
         assert!(combine(NoRoute, NoRoute, wl).is_err());
         assert!(combine(fail(), NoRoute, wl).is_err());
         assert!(combine(fail(), fail(), wl).is_err());
+    }
+
+    /// 设置页的「全部检测」与引擎用同一个地址族：「检测 IPv6 出口」时主检测只走 IPv4
+    /// （以前界面按系统默认检测，只有 IPv6 的服务在界面上能用，引擎里却一直失败）。
+    #[test]
+    fn main_family_is_shared_with_engine() {
+        assert_eq!(Family::for_main(Ipv6Mode::Check), Family::V4);
+        assert_eq!(Family::for_main(Ipv6Mode::Block), Family::V4);
+        assert_eq!(Family::for_main(Ipv6Mode::Off), Family::Any);
+        for mode in ["check", "block", "off"] {
+            let cfg = Config::parse(&format!("[ipv6]\nmode=\"{mode}\"")).unwrap();
+            let d = Detectors::new(&cfg);
+            assert_eq!(d.main.family, Family::for_main(cfg.ipv6.mode), "{mode}");
+            assert_eq!(d.v6.as_ref().map(|v| v.family), (mode == "check").then_some(Family::V6), "{mode}");
+        }
+    }
+
+    /// `socks5://` 由代理解析目标域名（和 `socks5h://` 一样）：域名原样交给代理，不在本机解析，
+    /// 也就不会因为本机先解析出 IPv6 地址而把只走 IPv4 的检测交给 IPv6。用户名密码照常传递。
+    #[test]
+    fn socks5_proxy_resolves_target() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        // 假 SOCKS5 代理：记下认证信息和要连的目标，然后直接回答隧道里的 HTTP 请求
+        fn serve(mut c: std::net::TcpStream, log: &std::sync::Mutex<Vec<String>>) -> std::io::Result<()> {
+            let read = |c: &mut std::net::TcpStream, n: usize| -> std::io::Result<Vec<u8>> {
+                let mut b = vec![0u8; n];
+                c.read_exact(&mut b)?;
+                Ok(b)
+            };
+            let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+            let head = read(&mut c, 2)?;
+            if read(&mut c, head[1] as usize)?.contains(&2) {
+                c.write_all(&[5, 2])?;
+                let n = read(&mut c, 2)?[1] as usize;
+                let user = text(read(&mut c, n)?);
+                let n = read(&mut c, 1)?[0] as usize;
+                let pass = text(read(&mut c, n)?);
+                log.lock().unwrap().push(format!("auth {user} {pass}"));
+                c.write_all(&[1, 0])?;
+            } else {
+                c.write_all(&[5, 0])?;
+            }
+            let target = match read(&mut c, 4)?[3] {
+                3 => {
+                    let n = read(&mut c, 1)?[0] as usize;
+                    format!("domain {}", text(read(&mut c, n)?))
+                }
+                1 => format!("ip {:?}", read(&mut c, 4)?),
+                _ => format!("ip {:?}", read(&mut c, 16)?),
+            };
+            let port = read(&mut c, 2)?;
+            log.lock().unwrap().push(format!("{target}:{}", u16::from_be_bytes([port[0], port[1]])));
+            c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+            let mut r = BufReader::new(c.try_clone()?);
+            let mut line = String::new();
+            while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let body = "203.0.113.9";
+            write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        }
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = serve(c, &log);
+            }
+        });
+        // .invalid 的域名在本机解析不出来：在本机解析的话检测会失败
+        let svc = vec!["http://egress-probe.invalid/ip".to_owned()];
+        let t = Duration::from_secs(5);
+        let d = EgressDetector::with_proxy(svc.clone(), t, Family::V4, Some(&format!("socks5://127.0.0.1:{port}")));
+        assert_eq!(d.detect_direct().unwrap(), ip("203.0.113.9"));
+        assert_eq!(seen.lock().unwrap().as_slice(), ["domain egress-probe.invalid:80"]);
+        // socks:// 同样；用户名密码（含转义字符）原样交给代理
+        seen.lock().unwrap().clear();
+        let d = EgressDetector::with_proxy(svc, t, Family::V4, Some(&format!("socks://us%40er:p%3Ass@127.0.0.1:{port}")));
+        assert_eq!(d.detect_direct().unwrap(), ip("203.0.113.9"));
+        assert_eq!(seen.lock().unwrap().as_slice(), ["auth us@er p:ss", "domain egress-probe.invalid:80"]);
+
+        // 其他写法不变：socks5h 本来就由代理解析，socks4 只能在本机解析；地址里的 IPv6 字面量保持原样
+        for (s, resolve) in [("socks5h://h:1", false), ("socks4://h:1", true), ("http://h:1", false), ("socks5://[::1]:1080", false)] {
+            let p = parse_proxy(s).unwrap();
+            assert_eq!(p.resolve_target(), resolve, "{s}");
+        }
+        let p = parse_proxy("socks5://[::1]:1080").unwrap();
+        assert_eq!((p.host(), p.port(), p.protocol()), ("[::1]", 1080, ureq::ProxyProtocol::Socks5));
+        assert!(parse_proxy("ftp://h:1").is_err());
     }
 
     #[test]
