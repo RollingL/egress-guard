@@ -210,6 +210,38 @@ pub fn render(policy: &BlockAllPolicy) -> String {
     s
 }
 
+/// 清掉物理网卡上旧连接状态时给 `pfctl` 的参数，每组调用一次。`addrs` 是锁住的网卡上的地址和前缀长度。
+///
+/// pf 的状态默认不绑网卡（`pfctl -ss` 里网卡一栏是 `all`，内核里记的网卡是 `pfi_all`），
+/// `pfctl -i en0 -k …` 按网卡名清一条也匹配不到，只能按地址清。每个网段清两次：
+/// 源地址在这个网段的（`-k 网段`：本机往外的连接；同网段的旧地址也算上，例如换到 Wi-Fi 又插回网线），
+/// 目的地址在这个网段的（`-k 0.0.0.0/0 -k 网段`：别人连进来的，以及本机连局域网的）。
+/// VPN / TUN 虚拟网卡和回环的地址不在这些网段里，那上面的状态不动。
+/// 链路本地 IPv6（fe80::/10）跳过：每块网卡都有，分不出是哪块的；
+/// 前缀太短（IPv4 短于 /8、IPv6 短于 /32，多半是没读到子网掩码）时只按本机地址清。
+pub fn kill_state_args(addrs: &[ipnet::IpNet]) -> Vec<Vec<String>> {
+    use ipnet::IpNet;
+    let mut nets: Vec<IpNet> = Vec::new();
+    for a in addrs {
+        let net = match a {
+            IpNet::V6(n) if n.addr().segments()[0] & 0xffc0 == 0xfe80 => continue,
+            IpNet::V4(n) if n.prefix_len() >= 8 => a.trunc(),
+            IpNet::V6(n) if n.prefix_len() >= 32 => a.trunc(),
+            _ => IpNet::from(a.addr()),
+        };
+        if !nets.contains(&net) {
+            nets.push(net);
+        }
+    }
+    nets.iter()
+        .flat_map(|n| {
+            let any = if matches!(n, IpNet::V4(_)) { "0.0.0.0/0" } else { "::/0" };
+            let n = n.to_string();
+            [vec!["-k".to_owned(), n.clone()], vec!["-k".to_owned(), any.to_owned(), "-k".to_owned(), n]]
+        })
+        .collect()
+}
+
 /// 从 `pfctl -k` 的输出中取出清掉的状态数（"killed 3 states from 1 sources and 0 destinations"）。
 pub fn parse_killed(output: &str) -> usize {
     output
@@ -477,6 +509,23 @@ mod tests {
         assert_eq!(parse_killed("killed 136 states from 1 sources and 0 destinations\n"), 136);
         assert_eq!(parse_killed("No ALTQ support in kernel\nALTQ related functions disabled\nkilled 0 states from 1 sources and 0 destinations\n"), 0);
         assert_eq!(parse_killed(""), 0);
+        let addrs: Vec<ipnet::IpNet> = ["192.168.5.28/24", "192.168.5.29/24", "fe80::1/64", "2001:db8:1:2::5/64", "10.1.2.3/0"]
+            .iter()
+            .map(|a| a.parse().unwrap())
+            .collect();
+        let args: Vec<String> = kill_state_args(&addrs).iter().map(|a| a.join(" ")).collect();
+        assert_eq!(
+            args,
+            [
+                "-k 192.168.5.0/24",
+                "-k 0.0.0.0/0 -k 192.168.5.0/24",
+                "-k 2001:db8:1:2::/64",
+                "-k ::/0 -k 2001:db8:1:2::/64",
+                "-k 10.1.2.3/32",
+                "-k 0.0.0.0/0 -k 10.1.2.3/32",
+            ]
+        );
+        assert!(kill_state_args(&[]).is_empty());
         let main = "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n";
         assert!(has_apple_anchor(main));
         assert!(!has_apple_anchor("scrub-anchor \"com.apple/*\" all fragment reassemble\n"));

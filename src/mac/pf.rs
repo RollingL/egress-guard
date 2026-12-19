@@ -301,27 +301,80 @@ impl PfFirewall {
     }
 }
 
-/// 清掉锁住的网卡上 pf 记着的连接状态（只清这些网卡上的，VPN / TUN 虚拟网卡上的不动）。
+/// 清掉锁住的网卡上 pf 记着的连接状态（按这些网卡的地址和网段清，VPN / TUN 虚拟网卡、回环上的不动）。
 ///
 /// 0.9.18 及更早的版本放行账户（root）的 TCP 时会记状态。网卡突然断开、换网、代理内核重启时连接来不及收尾，
 /// 状态以「已建立」留 24 小时；同一服务器、同一端口的新连接用到它占着的本地端口时握手包会被丢掉
 /// （见 `pfrules::render_lock`）。现在的锁规则不再给这些 TCP 记状态，装上锁时把留下的清掉。
 /// 清掉之后，放行的连接照样按规则放行，不会断开；名单外的、开锁前就连着的连接本来就该被锁住。
-/// 失败只记日志：不影响锁本身。
+/// pf 的状态不绑网卡，只能按地址清（见 `pfrules::kill_state_args`）。失败只记日志：不影响锁本身。
 fn kill_lock_states(ifaces: &[String]) {
-    let present: Vec<String> = present_interfaces().into_iter().map(|i| i.name).collect();
     let mut killed = 0;
-    for name in ifaces.iter().filter(|n| present.contains(n)) {
-        for all in ["0.0.0.0/0", "::/0"] {
-            match pfctl(&["-i", name, "-k", all], None) {
-                Ok(out) => killed += pfrules::parse_killed(&out),
-                Err(e) => log::warn!("清理 {name} 上的 pf 连接状态失败: {e:#}"),
-            }
+    for args in pfrules::kill_state_args(&iface_nets(ifaces)) {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match pfctl(&args, None) {
+            Ok(out) => killed += pfrules::parse_killed(&out),
+            Err(e) => log::warn!("清理物理网卡上的 pf 连接状态失败: {e:#}"),
         }
     }
     if killed > 0 {
         log::info!("防泄露锁：清掉了物理网卡上 {killed} 条旧的连接状态");
     }
+}
+
+/// 这些网卡上的 IPv4 / IPv6 地址和前缀长度（读不到子网掩码时前缀为 0，由调用方按单个地址处理）。
+fn iface_nets(names: &[String]) -> Vec<ipnet::IpNet> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let mut out = Vec::new();
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs 分配的链表在 freeifaddrs 之前一直有效；子网掩码只读到它自己的 sa_len 为止
+    // （macOS 上掩码的 sockaddr 常被截短，末尾的 0 字节不存）。
+    unsafe {
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return out;
+        }
+        let mut p = ifap;
+        while !p.is_null() {
+            let i = &*p;
+            p = i.ifa_next;
+            if i.ifa_name.is_null() || i.ifa_addr.is_null() {
+                continue;
+            }
+            let name = std::ffi::CStr::from_ptr(i.ifa_name).to_string_lossy();
+            if !names.iter().any(|n| *n == name) {
+                continue;
+            }
+            // 地址，以及掩码里地址字节的起始位置和长度（sockaddr_in 从第 4 字节起，sockaddr_in6 从第 8 字节起）
+            let (ip, off, size) = match (*i.ifa_addr).sa_family as libc::c_int {
+                libc::AF_INET => {
+                    let sa = &*(i.ifa_addr as *const libc::sockaddr_in);
+                    (IpAddr::V4(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr))), 4, 4)
+                }
+                libc::AF_INET6 => {
+                    let sa = &*(i.ifa_addr as *const libc::sockaddr_in6);
+                    (IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr)), 8, 16)
+                }
+                _ => continue,
+            };
+            let mut prefix = 0u8;
+            if !i.ifa_netmask.is_null() {
+                let len = (*i.ifa_netmask).sa_len as usize;
+                let base = i.ifa_netmask as *const u8;
+                for k in off..(off + size).min(len) {
+                    let b = *base.add(k);
+                    prefix += b.leading_ones() as u8;
+                    if b != 0xff {
+                        break;
+                    }
+                }
+            }
+            if let Ok(net) = ipnet::IpNet::new(ip, prefix) {
+                out.push(net);
+            }
+        }
+        libc::freeifaddrs(ifap);
+    }
+    out
 }
 
 /// 把放行账户（账户名或 uid）查成 uid，去重。系统里没有的账户名跳过并记到日志里：
