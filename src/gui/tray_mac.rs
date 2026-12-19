@@ -4,7 +4,7 @@
 //! 之后的状态更新通过主队列（GCD）派发回主线程。菜单事件由 AppKit 在主线程回调，
 //! 窗口隐藏、egui 不再刷新时也能响应。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, OnceLock};
@@ -39,6 +39,8 @@ pub struct TrayCtx {
 thread_local! {
     /// 只在主线程访问。
     static TRAY: RefCell<Option<(TrayIcon, MenuItem)>> = const { RefCell::new(None) };
+    /// 已经显示的图标颜色：颜色没变时不重新生成、设置图标（提示文字、菜单第一行变得勤得多）。
+    static SHOWN_SHADE: Cell<Option<Shade>> = const { Cell::new(None) };
 }
 
 /// 再次打开应用（在 Finder / 启动台里双击）时显示主窗口。
@@ -155,6 +157,15 @@ pub fn spawn(t: TrayCtx, state_rx: Receiver<TrayState>) {
         log::error!("菜单栏图标必须在主线程创建");
         return;
     }
+    let TrayCtx { egui_ctx, show_requested, backend, .. } = t;
+    let show_window = move || {
+        show_requested.store(true, Ordering::SeqCst);
+        egui_ctx.request_repaint();
+        DispatchQueue::main().exec_async(bring_to_front);
+    };
+    // 先装上：菜单栏图标建不起来时，窗口收起后只能靠再次打开应用（在 Finder / 启动台里双击）找回来
+    install_reopen_handler(show_window.clone());
+
     let status = MenuItem::new("正在连接后台服务…", false, None);
     let show = MenuItem::new("打开 Egress Guard", true, None);
     let check = MenuItem::new("立即检测出口 IP", true, None);
@@ -170,11 +181,16 @@ pub fn spawn(t: TrayCtx, state_rx: Receiver<TrayState>) {
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(true)
         .with_tooltip("出口 IP 网络控制：启动中");
-    if let Some(i) = icon(Shade::Gray) {
+    let gray = icon(Shade::Gray);
+    let icon_ok = gray.is_some();
+    if let Some(i) = gray {
         builder = builder.with_icon(i);
     }
     match builder.build() {
-        Ok(tray) => TRAY.with(|c| *c.borrow_mut() = Some((tray, status))),
+        Ok(tray) => {
+            TRAY.with(|c| *c.borrow_mut() = Some((tray, status)));
+            SHOWN_SHADE.set(icon_ok.then_some(Shade::Gray));
+        }
         Err(e) => {
             log::error!("菜单栏图标创建失败: {e}");
             return;
@@ -182,13 +198,6 @@ pub fn spawn(t: TrayCtx, state_rx: Receiver<TrayState>) {
     }
 
     let (show_id, check_id, quit_id) = (show.id().clone(), check.id().clone(), quit.id().clone());
-    let TrayCtx { egui_ctx, show_requested, backend, .. } = t;
-    let show_window = move || {
-        show_requested.store(true, Ordering::SeqCst);
-        egui_ctx.request_repaint();
-        DispatchQueue::main().exec_async(bring_to_front);
-    };
-    install_reopen_handler(show_window.clone());
     MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
         if ev.id == show_id {
             show_window();
@@ -211,7 +220,10 @@ pub fn spawn(t: TrayCtx, state_rx: Receiver<TrayState>) {
                 DispatchQueue::main().exec_async(move || {
                     TRAY.with(|c| {
                         if let Some((tray, status)) = c.borrow().as_ref() {
-                            let _ = tray.set_icon(icon(s.shade));
+                            if SHOWN_SHADE.get() != Some(s.shade) {
+                                let ok = tray.set_icon(icon(s.shade)).is_ok();
+                                SHOWN_SHADE.set(ok.then_some(s.shade));
+                            }
                             let _ = tray.set_tooltip(Some(&s.tooltip));
                             status.set_text(&s.status_line);
                         }
