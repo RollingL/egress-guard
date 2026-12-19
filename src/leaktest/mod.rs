@@ -13,10 +13,10 @@ pub mod stun;
 pub mod webrtc;
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
@@ -190,11 +190,23 @@ pub fn dns_summary(r: &dns::DnsReport) -> (Level, String) {
 /// WebRTC 测试的一句话结论。
 ///
 /// STUN 服务器没有响应只说明「到这几个服务器的 UDP 不通」，不能证明其他 UDP 目的地也不通，
-/// 所以全部无响应记为「需要留意（覆盖不足）」，而不是「不会暴露」。
+/// 所以全部无响应记为「需要留意（覆盖不足）」，而不是「不会暴露」。STUN 服务器在局域网或 VPN 里面时
+/// 只看到内网地址，同样说明不了公网上的服务器会看到哪个 IP；超出上限没有测试的网卡地址也写进覆盖说明。
 pub fn webrtc_summary(r: &webrtc::WebRtcReport) -> (Level, String) {
     let leaked = r.leaked_ips();
     let exposed = r.exposed_hosts();
     let silent = r.paths.iter().filter(|p| p.mapped.is_none()).count();
+    let local = r.paths.iter().filter(|p| p.mapped.is_some() && p.verdict == Verdict::Local).count();
+    let mut gaps = Vec::new();
+    if silent > 0 {
+        gaps.push(format!("{silent} 条路径没有响应"));
+    }
+    if local > 0 {
+        gaps.push(format!("{local} 条路径只看到局域网地址"));
+    }
+    if !r.skipped.is_empty() {
+        gaps.push(format!("{} 个网卡地址超出上限没有测试", r.skipped.len()));
+    }
     if !leaked.is_empty() {
         let ips = leaked.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("、");
         (Level::Leak, format!("WebRTC 会暴露白名单以外的公网 IP：{ips}"))
@@ -204,8 +216,13 @@ pub fn webrtc_summary(r: &webrtc::WebRtcReport) -> (Level, String) {
         (Level::Inconclusive, "证据不足：没有可以测试的路径，无法判断".into())
     } else if !r.any_response() {
         (Level::Inconclusive, "证据不足：STUN 服务器都没有响应，只说明到这几个服务器的 UDP 不通，不能证明 WebRTC 不会暴露公网 IP".into())
-    } else if silent > 0 {
-        (Level::Ok, format!("未发现泄露：有响应的路径看到的公网 IP 都在白名单内（另有 {silent} 条路径没有响应，未覆盖）"))
+    } else if silent + local == r.paths.len() {
+        (
+            Level::Inconclusive,
+            "证据不足：STUN 服务器看到的都是局域网地址（服务器在本地网络或 VPN 里面），看不出公网上的服务器会看到哪个 IP".into(),
+        )
+    } else if !gaps.is_empty() {
+        (Level::Ok, format!("未发现泄露：有响应的路径看到的公网 IP 都在白名单内（另有 {}，未覆盖）", gaps.join("、")))
     } else {
         (Level::Ok, "未发现泄露：WebRTC 能看到的公网 IP 都在白名单内".into())
     }
@@ -281,10 +298,13 @@ impl Judge {
         }
     }
 
-    /// STUN 返回的公网地址（WebRTC srflx 候选）。
+    /// STUN 返回的映射地址（WebRTC srflx 候选）。不是公网地址时（STUN 服务器在局域网或 VPN 里面，
+    /// 中间没有 NAT）对方看到的只是内网地址，不是暴露了公网 IP。
     pub fn mapped(&self, ip: IpAddr) -> Verdict {
         if self.whitelisted(ip) {
             Verdict::Whitelisted
+        } else if !is_public(ip) {
+            Verdict::Local
         } else {
             Verdict::Leak
         }
@@ -334,6 +354,116 @@ pub fn random_u64() -> u64 {
     h.write_u128(now.as_nanos());
     h.write_u32(std::process::id());
     h.finish()
+}
+
+/// 用系统解析器解析 `host`，最多等 `wait`，期间发现取消就不再等。
+///
+/// getaddrinfo 没有超时，也不能中途取消：系统的解析器出问题时，一次解析就可能卡上十几秒到几十秒，
+/// 一个一个解析要等这些超时加起来。这里放在单独的线程里，等不到就不再等（那个线程自己结束，结果丢弃）。
+fn resolve_host(
+    host: &str,
+    port: u16,
+    wait: Duration,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    // 解析也会发出 DNS 查询：取消后不再解析
+    if cancel() {
+        bail!("测试已取消");
+    }
+    let name = host.to_owned();
+    let found = wait_for(wait, cancel, move || (name.as_str(), port).to_socket_addrs().map(|a| a.collect::<Vec<_>>()));
+    let addrs = match found {
+        Some(r) => r.with_context(|| format!("无法解析 {host}"))?,
+        None if cancel() => bail!("测试已取消"),
+        None => bail!("解析 {host} 超过 {} 秒没有结果", wait.as_secs()),
+    };
+    if addrs.is_empty() {
+        bail!("无法解析 {host}");
+    }
+    Ok(addrs)
+}
+
+/// 在单独的线程里运行 `f`（没有超时、不能中途取消的系统调用），最多等 `wait`，期间发现取消就不再等。
+/// 等到了返回结果，否则返回 None：那个线程自己结束，结果丢弃。
+fn wait_for<T: Send + 'static>(
+    wait: Duration,
+    cancel: &(dyn Fn() -> bool + Sync),
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    let deadline = Instant::now() + wait;
+    loop {
+        // 分段等待，及时发现取消
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left.min(Duration::from_millis(100))) {
+            Ok(v) => return Some(v),
+            Err(RecvTimeoutError::Timeout) if Instant::now() < deadline && !cancel() => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// 把地址按地址族交替排列（RFC 8305 第 4 节）：第一个仍是系统首选的，接着是另一个地址族的第一个，依此类推；
+/// 同一地址族内保持原来的顺序。
+fn interleave(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let Some(first) = addrs.first() else { return Vec::new() };
+    let (same, other): (Vec<SocketAddr>, Vec<SocketAddr>) = addrs.iter().partition(|a| a.is_ipv4() == first.is_ipv4());
+    let (mut same, mut other) = (same.into_iter(), other.into_iter());
+    let mut out = Vec::with_capacity(addrs.len());
+    while out.len() < addrs.len() {
+        out.extend(same.next());
+        out.extend(other.next());
+    }
+    out
+}
+
+/// 泄露测试辅助请求的连接顺序：先 IPv4，再与 IPv6 交替（见 [`Ipv4First`]）。
+fn ipv4_first(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut v = addrs.to_vec();
+    // 稳定排序：各地址族内部保持系统给的顺序
+    v.sort_by_key(SocketAddr::is_ipv6);
+    interleave(&v)
+}
+
+/// 解析出的地址先 IPv4、再与 IPv6 交替排列（见 [`ipv4_first`]）的解析器。
+///
+/// ureq 按顺序一个一个地连，把连接的时间按几何级数分给各个地址（第一个占一半以上，只有两个地址时占三分之二），
+/// 没有 Happy Eyeballs。IPv6 被悄悄丢弃时（VPN 防 IPv6 泄露常这样做），排在前面的 IPv6 地址就把时间用光了：
+/// 例如 api.ip.sb 有 3 个 IPv6、3 个 IPv4 地址，6 秒里 IPv6 用掉 5.3 秒，IPv4 只剩 0.4 秒。泄露测试的这些辅助请求
+/// 走哪个地址族都一样，所以先试 IPv4：几乎没有 IPv4 被悄悄丢弃、IPv6 却能用的网络；只有 IPv6 的网络里
+/// IPv4 地址立即报「网络不可达」，马上轮到 IPv6。
+#[derive(Debug, Default)]
+struct Ipv4First(ureq::unversioned::resolver::DefaultResolver);
+
+impl ureq::unversioned::resolver::Resolver for Ipv4First {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let mut addrs = self.0.resolve(uri, config, timeout)?;
+        let order = ipv4_first(&addrs);
+        addrs.copy_from_slice(&order);
+        Ok(addrs)
+    }
+}
+
+/// 泄露测试的 HTTP 请求（归属查询、「一次 HTTP 请求」式的 DNS 检测源）用的客户端：直连，
+/// 不用环境变量里的代理（ureq 默认会读）；`timeout` 是每个请求的总时间。连接顺序见 [`Ipv4First`]。
+fn direct_agent(timeout: Duration) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .tls_config(crate::egress::tls_config())
+        .timeout_global(Some(timeout))
+        .proxy(None)
+        .user_agent(concat!("egress-guard/", env!("CARGO_PKG_VERSION")))
+        .build();
+    ureq::Agent::with_parts(config, ureq::unversioned::transport::DefaultConnector::new(), Ipv4First::default())
 }
 
 /// IP 的归属信息（见 [`lookup_info`]）。
@@ -403,12 +533,13 @@ fn fallback_url(ip: IpAddr) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct Lookup {
     /// 与输入一一对应；没查到、不是公网地址、或者测试取消时为 None。
+    /// AS 号没查到、而主用服务给出了运营商和地区时只有这些。
     pub infos: Vec<Option<IpInfo>>,
     /// 查询的公网 IP 数（去重后）。
     pub total: usize,
     /// 其中主用服务没给出 AS 号、由备用服务补上的数目。
     pub fallback: usize,
-    /// 两个服务都没查到的数目。
+    /// 没查到 AS 号（不知道有没有）的数目：两个服务都失败，或者主用服务没给出、备用服务失败。
     pub failed: usize,
     /// 没查到的原因（只记第一个）。
     pub error: Option<String>,
@@ -421,7 +552,7 @@ impl Lookup {
     pub fn status(&self) -> dns::SourceStatus {
         let detail = if self.failed > 0 {
             format!(
-                "{} 个 IP 中有 {} 个没查到归属，按 AS 号信任和同网络判断对它们不生效。{}",
+                "{} 个 IP 中有 {} 个没查到归属（AS 号），按 AS 号信任和同网络判断对它们不生效。{}",
                 self.total,
                 self.failed,
                 self.error.as_deref().unwrap_or_default()
@@ -443,14 +574,8 @@ impl Lookup {
 /// 先问 [`PRIMARY`]；它失败或者没给出 AS 号时问 [`FALLBACK`]。两家都用 HTTPS、支持 IPv4 和 IPv6、不需要注册。
 /// `cancel` 为真时不再发出新的查询（已经发出的照常收尾）。
 pub fn lookup_info(ips: &[IpAddr], cancel: &(dyn Fn() -> bool + Sync)) -> Lookup {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(crate::egress::tls_config())
-        .timeout_global(Some(Duration::from_secs(6)))
-        // 与其他测试请求一样直连：不用环境变量里的代理（ureq 默认会读），归属查询看的是本机直连能到的服务
-        .proxy(None)
-        .user_agent(concat!("egress-guard/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into();
+    // 与其他测试请求一样直连：归属查询看的是本机直连能到的服务
+    let agent = direct_agent(Duration::from_secs(6));
     let fetch = |url: &str| -> Result<String> {
         Ok(agent
             .get(url)
@@ -536,7 +661,9 @@ fn lookup_with(
             None => fetch(&primary_url(ip)).and_then(|b| parse_ipsb(&b)),
         })
     };
-    let found = parallel_map(&uniq, LOOKUP_PARALLEL, |&ip| -> Option<Result<(IpInfo, bool)>> {
+    // 每个 IP 的结果：查到的信息（AS 号没查到时可能只有主用服务给的运营商、地区），
+    // 以及 AS 号是否由备用服务补上，或者为什么没查到（不知道有没有）。取消时为 None
+    let found = parallel_map(&uniq, LOOKUP_PARALLEL, |&ip| -> Option<(Option<IpInfo>, Result<bool>)> {
         if cancel() {
             return None;
         }
@@ -553,7 +680,7 @@ fn lookup_with(
         }
         if let Ok(info) = &primary {
             if info.asn.is_some() {
-                return Some(Ok((info.clone(), false)));
+                return Some((Some(info.clone()), Ok(false)));
             }
         }
         Some(match (primary, fetch(&fallback_url(ip)).and_then(|b| parse_ripestat(&b))) {
@@ -563,12 +690,14 @@ fn lookup_with(
                 if info.org.is_none() {
                     info.org = holder;
                 }
-                Ok((info, true))
+                (Some(info), Ok(true))
             }
-            // 主用服务查到了、只是没有 AS 号，备用服务也没有：就是没有（例如没有对外宣告的地址）
-            (Ok(info), _) => Ok((info, false)),
-            (Err(e1), Ok(None)) => Err(anyhow!("{PRIMARY}：{e1:#}；{FALLBACK}：这个地址没有自治系统宣告")),
-            (Err(e1), Err(e2)) => Err(anyhow!("{PRIMARY}：{e1:#}；{FALLBACK}：{e2:#}")),
+            // 主用服务查到了、只是没有 AS 号，备用服务也说没有：就是没有（例如没有对外宣告的地址）
+            (Ok(info), Ok(None)) => (Some(info), Ok(false)),
+            // 主用服务没给 AS 号，备用服务又失败了（超时、限速）：不知道有没有，算没查到，保留主用服务给的运营商、地区
+            (Ok(info), Err(e2)) => (Some(info), Err(anyhow!("{PRIMARY}：没有给出 AS 号；{FALLBACK}：{e2:#}"))),
+            (Err(e1), Ok(None)) => (None, Err(anyhow!("{PRIMARY}：{e1:#}；{FALLBACK}：这个地址没有自治系统宣告"))),
+            (Err(e1), Err(e2)) => (None, Err(anyhow!("{PRIMARY}：{e1:#}；{FALLBACK}：{e2:#}"))),
         })
     });
     let primary_error = primary_down.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -578,18 +707,18 @@ fn lookup_with(
     let mut out = Lookup { total: uniq.len(), primary_error, ..Default::default() };
     let mut infos: Vec<Option<IpInfo>> = Vec::with_capacity(uniq.len());
     for r in found.into_iter().map(Option::flatten) {
-        infos.push(match r {
-            Some(Ok((info, fallback))) => {
-                out.fallback += usize::from(fallback);
-                Some(info)
-            }
-            Some(Err(e)) => {
+        let Some((info, asn)) = r else {
+            infos.push(None);
+            continue;
+        };
+        match asn {
+            Ok(fallback) => out.fallback += usize::from(fallback),
+            Err(e) => {
                 out.failed += 1;
                 out.error.get_or_insert_with(|| format!("{e:#}"));
-                None
             }
-            None => None,
-        });
+        }
+        infos.push(info);
     }
     out.infos = ips.iter().map(|ip| uniq.binary_search(ip).ok().and_then(|i| infos[i].clone())).collect();
     out
@@ -757,6 +886,10 @@ mod tests {
         assert_eq!(j.mapped(ip("203.0.113.7")), Verdict::Whitelisted);
         assert_eq!(j.mapped(ip("2001:db8:1::5")), Verdict::Whitelisted);
         assert_eq!(j.mapped(ip("2001:db8:2::5")), Verdict::Leak);
+        // STUN 服务器在局域网 / VPN 里面（中间没有 NAT）：看到的是内网地址，不是暴露了公网 IP
+        assert_eq!(j.mapped(ip("192.168.1.5")), Verdict::Local);
+        assert_eq!(j.mapped(ip("100.64.3.4")), Verdict::Local);
+        assert_eq!(j.mapped(ip("fd00::5")), Verdict::Local);
         assert_eq!(j.host(ip("192.168.1.5")), Verdict::Local);
         assert_eq!(j.host(ip("2001:db8:1::5")), Verdict::Whitelisted);
         assert_eq!(j.host(ip("2001:db8:2::5")), Verdict::Exposed);
@@ -804,7 +937,7 @@ mod tests {
     #[test]
     fn summaries() {
         use super::webrtc::{HostAddr, StunPath, WebRtcReport};
-        let mut r = WebRtcReport { paths: vec![], hosts: vec![], egress: None, unresolved: vec![] };
+        let mut r = WebRtcReport { paths: vec![], hosts: vec![], egress: None, unresolved: vec![], skipped: vec![] };
         assert_eq!(webrtc_summary(&r).0, Level::Inconclusive, "没有路径时不能下结论");
         let silent = |local: &str| StunPath {
             iface: None,
@@ -825,6 +958,25 @@ mod tests {
         let (l, t) = webrtc_summary(&r);
         assert_eq!(l, Level::Ok);
         assert!(t.contains("1 条路径没有响应"), "{t}");
+        // 超出上限没测的网卡地址写进覆盖说明
+        r.paths[1] = r.paths[0].clone();
+        r.skipped = vec!["USB 172.20.10.2".into()];
+        let (l, t) = webrtc_summary(&r);
+        assert_eq!(l, Level::Ok);
+        assert!(t.contains("1 个网卡地址超出上限没有测试") && !t.contains("没有响应"), "{t}");
+        r.skipped.clear();
+        assert_eq!(webrtc_summary(&r).1, "未发现泄露：WebRTC 能看到的公网 IP 都在白名单内");
+        // STUN 服务器在局域网里，只看到内网地址：不是泄露，也说明不了公网上看到什么
+        let j = Judge::from_strings(&["203.0.113.0/24".to_owned()], &[]);
+        r.paths[1].mapped = Some("192.168.1.5:4000".parse().unwrap());
+        r.paths[1].verdict = j.mapped(ip("192.168.1.5"));
+        let (l, t) = webrtc_summary(&r);
+        assert_eq!(l, Level::Ok);
+        assert!(t.contains("1 条路径只看到局域网地址") && !t.contains("192.168"), "{t}");
+        r.paths.remove(0);
+        let (l, t) = webrtc_summary(&r);
+        assert_eq!(l, Level::Inconclusive);
+        assert!(t.contains("局域网地址"), "{t}");
         r.paths.clear();
         r.hosts.push(HostAddr { iface: "en0".into(), ip: ip("2001:db8::9"), verdict: Verdict::Exposed });
         assert_eq!(webrtc_summary(&r).0, Level::Warn);
@@ -1020,6 +1172,85 @@ mod tests {
         let l = lookup_with(&[google], &|| true, &|u| net.fetch(u), NO_WAIT);
         assert_eq!((l.infos.clone(), l.failed), (vec![None], 0));
         assert!(net.asked.lock().unwrap().is_empty());
+    }
+
+    /// 主用服务没给 AS 号、备用服务又失败了（超时、限速）：不知道有没有，算没查到（状态失败，摘要里会提示），
+    /// 保留主用服务给的运营商、地区。备用服务明确说没有宣告时才是真的没有。
+    #[test]
+    fn lookup_without_asn_and_failed_fallback_is_not_ok() {
+        let x = ip("8.8.8.8");
+        let partial = r#"{"isp":"Example ISP","country_code":"US"}"#;
+        let net = FakeNet::new(&[(primary_url(x), Ok(partial)), (fallback_url(x), Err("timed out"))]);
+        let l = lookup_with(&[x], &|| false, &|u| net.fetch(u), NO_WAIT);
+        assert_eq!((l.total, l.fallback, l.failed), (1, 0, 1));
+        assert_eq!(l.infos[0], Some(IpInfo { org: Some("Example ISP".into()), country: Some("US".into()), ..Default::default() }));
+        let st = l.status();
+        assert!(!st.ok && st.detail.contains("没有给出 AS 号") && st.detail.contains("timed out"), "{st:?}");
+
+        let net = FakeNet::new(&[(primary_url(x), Ok(partial)), (fallback_url(x), Ok(RIPE_NONE))]);
+        let l = lookup_with(&[x], &|| false, &|u| net.fetch(u), NO_WAIT);
+        assert_eq!((l.total, l.fallback, l.failed), (1, 0, 0));
+        assert!(l.status().ok, "{:?}", l.status());
+        assert_eq!(l.infos[0].as_ref().and_then(|i| i.org.as_deref()), Some("Example ISP"));
+    }
+
+    #[test]
+    fn interleaves_address_families() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let (v6a, v6b, v6c) = (a("[2001:db8::1]:443"), a("[2001:db8::2]:443"), a("[2001:db8::3]:443"));
+        let (v4a, v4b, v4c) = (a("192.0.2.1:443"), a("192.0.2.2:443"), a("192.0.2.3:443"));
+        // 像 api.ip.sb 这样 3 个 IPv6、3 个 IPv4 地址：第二个就是 IPv4
+        assert_eq!(interleave(&[v6a, v6b, v6c, v4a, v4b, v4c]), [v6a, v4a, v6b, v4b, v6c, v4c]);
+        // 系统首选 IPv4 时仍从 IPv4 开始；一个地址族多出来的排在后面
+        assert_eq!(interleave(&[v4a, v6a, v6b, v6c]), [v4a, v6a, v6b, v6c]);
+        assert_eq!(interleave(&[v4a, v4b, v6a]), [v4a, v6a, v4b]);
+        assert_eq!(interleave(&[v6a, v6b]), [v6a, v6b]);
+        assert!(interleave(&[]).is_empty());
+        // 泄露测试的辅助请求先试 IPv4：IPv6 被悄悄丢弃时不用先等它
+        assert_eq!(ipv4_first(&[v6a, v6b, v6c, v4a, v4b, v4c]), [v4a, v6a, v4b, v6b, v4c, v6c]);
+        assert_eq!(ipv4_first(&[v6a, v4a]), [v4a, v6a]);
+        assert_eq!(ipv4_first(&[v6b, v6a]), [v6b, v6a]);
+        assert_eq!(ipv4_first(&[v4b, v4a]), [v4b, v4a]);
+    }
+
+    /// 系统解析器卡住时按时结束、取消时立即结束，不会一直等下去；能马上得到结果的照常返回。
+    #[test]
+    fn bounded_wait_for_blocking_calls() {
+        let slow = || {
+            std::thread::sleep(Duration::from_secs(3));
+            1
+        };
+        let started = Instant::now();
+        assert_eq!(wait_for(Duration::from_millis(200), &|| false, slow), None);
+        assert_eq!(wait_for(Duration::from_secs(10), &|| true, slow), None);
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(wait_for(Duration::from_secs(10), &|| false, || 7), Some(7));
+        // 已经取消：不解析；IP 地址不用查询
+        let e = resolve_host("localhost", 80, Duration::from_secs(5), &|| true).unwrap_err();
+        assert!(format!("{e:#}").contains("已取消"), "{e:#}");
+        let got = resolve_host("127.0.0.1", 80, Duration::from_secs(5), &|| false).unwrap();
+        assert_eq!(got, ["127.0.0.1:80".parse::<SocketAddr>().unwrap()]);
+    }
+
+    /// 泄露测试的 HTTP 客户端（换了解析器）照常收发。
+    #[test]
+    fn direct_agent_fetches() {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Some(mut c) = l.incoming().flatten().next() {
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+        let agent = direct_agent(Duration::from_secs(5));
+        let body = agent.get(&format!("http://{addr}/")).call().unwrap().body_mut().read_to_string().unwrap();
+        assert_eq!(body, "ok");
     }
 
     /// 主用服务的假响应：HTTP 429（和 ureq 报的一样）。

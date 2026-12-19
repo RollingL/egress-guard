@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -31,6 +31,12 @@ use super::{lookup_info, IpInfo, Judge, Verdict};
 const GRACE: Duration = Duration::from_secs(3);
 /// 整个测试的上限。
 const MAX_TOTAL: Duration = Duration::from_secs(25);
+/// 解析推送服务器的域名最多等多久。
+const RESOLVE_WAIT: Duration = Duration::from_secs(10);
+/// 连接推送服务器最多等多久（各个地址一起算）。
+const CONNECT_WAIT: Duration = Duration::from_secs(8);
+/// 前一个连接还没有结果时，隔多久再同时连下一个地址（RFC 8305 建议 250 毫秒）。
+const CONNECT_STAGGER: Duration = Duration::from_millis(250);
 
 /// 推送消息（dnscheck 的 WebSocket 每收到一个查询发一条 JSON）。
 #[derive(Debug, Clone, Deserialize)]
@@ -425,13 +431,7 @@ impl HttpSource {
 
 /// HTTP 检测源用的客户端。不走代理：域名必须由本机的系统解析器解析，测的才是本机的 DNS。
 fn http_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .tls_config(crate::egress::tls_config())
-        .proxy(None)
-        .timeout_global(Some(Duration::from_secs(10)))
-        .user_agent(concat!("egress-guard/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into()
+    super::direct_agent(Duration::from_secs(10))
 }
 
 /// 随机的小写字母数字标签（以字母开头）。
@@ -450,6 +450,70 @@ fn random_label(n: usize) -> String {
     s
 }
 
+/// 连接 `addrs` 中的一个（Happy Eyeballs，RFC 8305）：按地址族交替排列，先连第一个；每隔 [`CONNECT_STAGGER`]
+/// （前一个失败时立即）再同时连下一个，第一个连上的胜出，一共最多等 `wait`。
+///
+/// 以前一个一个地连、每个最多等 8 秒：IPv6 被悄悄丢弃时（VPN 防 IPv6 泄露常这样做），要等每个 IPv6 地址都超时才轮到 IPv4。
+fn connect_any(host: &str, addrs: &[SocketAddr], wait: Duration, cancel: &(dyn Fn() -> bool + Sync)) -> Result<TcpStream> {
+    race(host, &super::interleave(addrs), wait, CONNECT_STAGGER, cancel, TcpStream::connect_timeout)
+}
+
+/// [`connect_any`] 的流程：按 `order` 依次发起连接，`connect` 在测试里换成假的。没连上的连接在各自的线程里
+/// 到时间自己结束（最晚到 `wait` 用完），胜出以后才连上的直接关掉。
+fn race<T: Send + 'static>(
+    host: &str,
+    order: &[SocketAddr],
+    wait: Duration,
+    stagger: Duration,
+    cancel: &(dyn Fn() -> bool + Sync),
+    connect: fn(&SocketAddr, Duration) -> std::io::Result<T>,
+) -> Result<T> {
+    let deadline = Instant::now() + wait;
+    let (tx, rx) = mpsc::channel();
+    let mut pending = order.iter();
+    let mut running = 0;
+    let mut next_at = Instant::now();
+    let mut last = None;
+    loop {
+        // 每次发起新的连接之前都检查取消
+        if cancel() {
+            bail!("测试已取消");
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        // 到时间了，或者前面的都失败了：再连下一个地址
+        if running == 0 || now >= next_at {
+            if let Some(&a) = pending.next() {
+                let (tx, left) = (tx.clone(), deadline - now);
+                std::thread::spawn(move || {
+                    let _ = tx.send((a, connect(&a, left)));
+                });
+                running += 1;
+                next_at = now + stagger;
+                continue;
+            }
+            if running == 0 {
+                break;
+            }
+        }
+        let until = if pending.as_slice().is_empty() { deadline } else { next_at.min(deadline) };
+        // 分段等待，及时发现取消
+        match rx.recv_timeout(until.saturating_duration_since(now).min(Duration::from_millis(100))) {
+            Ok((_, Ok(s))) => return Ok(s),
+            Ok((a, Err(e))) => {
+                running -= 1;
+                last = Some(anyhow!("无法连接 {host}（{a}）：{e}"));
+                // 失败了不用等：马上连下一个
+                next_at = Instant::now();
+            }
+            Err(_) => {}
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow!("无法连接 {host}：{} 秒内没有连上", wait.as_secs())))
+}
+
 /// 连接推送、发出查询、收集结果。ID 已被占用时返回 None。
 fn collect(
     zone: &str,
@@ -462,20 +526,8 @@ fn collect(
     // 每一步发出新的网络请求之前都检查取消：取消之后不再解析、连接、握手或发出查询
     let check = || if cancel() { Err(anyhow!("测试已取消")) } else { Ok(()) };
     check()?;
-    let addrs: Vec<_> = (host.as_str(), 443).to_socket_addrs().with_context(|| format!("无法解析 {host}"))?.collect();
-    let mut last = anyhow!("无法解析 {host}");
-    let mut stream = None;
-    for a in addrs {
-        check()?;
-        match TcpStream::connect_timeout(&a, Duration::from_secs(8)) {
-            Ok(s) => {
-                stream = Some(s);
-                break;
-            }
-            Err(e) => last = anyhow!("无法连接 {host}（{a}）：{e}"),
-        }
-    }
-    let stream = stream.ok_or(last)?;
+    let addrs = super::resolve_host(&host, 443, RESOLVE_WAIT, cancel)?;
+    let stream = connect_any(&host, &addrs, CONNECT_WAIT, cancel)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let control = stream.try_clone()?;
@@ -748,6 +800,52 @@ mod tests {
         // 一次就成功：不多试
         let mut n = 0;
         assert_eq!(retrying(3, long, &|| false, || { n += 1; Ok(n) }).unwrap(), 1);
+    }
+
+    /// 推送服务器的地址按 Happy Eyeballs 连接：IPv6 被悄悄丢弃时不用等它超时；失败了马上试下一个；
+    /// 到时间、取消了就结束。
+    #[test]
+    fn connect_races_addresses() {
+        use std::io;
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let order = super::super::interleave(&[a("[2001:db8::1]:443"), a("[2001:db8::2]:443"), a("192.0.2.1:443")]);
+        fn v6_dropped(a: &SocketAddr, t: Duration) -> io::Result<SocketAddr> {
+            if a.is_ipv6() {
+                std::thread::sleep(t);
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Ok(*a)
+        }
+        fn ok(a: &SocketAddr, _: Duration) -> io::Result<SocketAddr> {
+            Ok(*a)
+        }
+        fn refused(_: &SocketAddr, _: Duration) -> io::Result<SocketAddr> {
+            Err(io::ErrorKind::ConnectionRefused.into())
+        }
+        fn hang(_: &SocketAddr, t: Duration) -> io::Result<SocketAddr> {
+            std::thread::sleep(t);
+            Err(io::ErrorKind::TimedOut.into())
+        }
+        let wait = Duration::from_secs(8);
+        let started = Instant::now();
+        assert_eq!(race("ws.example", &order, wait, Duration::from_millis(100), &|| false, v6_dropped).unwrap(), a("192.0.2.1:443"));
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        // 首选的地址连得上：就用它
+        assert_eq!(race("ws.example", &order, wait, Duration::from_secs(5), &|| false, ok).unwrap(), order[0]);
+        // 都被拒绝：不等间隔，马上一个接一个试完，报最后一个的错误
+        let started = Instant::now();
+        let e = race("ws.example", &order, wait, Duration::from_secs(5), &|| false, refused).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(format!("{e:#}").contains("无法连接 ws.example（[2001:db8::2]:443）"), "{e:#}");
+        // 都没有结果：到时间就结束
+        let started = Instant::now();
+        let e = race("ws.example", &order, Duration::from_millis(300), Duration::from_millis(50), &|| false, hang).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(format!("{e:#}").contains("无法连接 ws.example"), "{e:#}");
+        // 取消了：不再发起连接
+        let e = race("ws.example", &order, wait, Duration::from_millis(50), &|| true, hang).unwrap_err();
+        assert!(format!("{e:#}").contains("已取消"), "{e:#}");
+        assert!(race("ws.example", &[], wait, Duration::from_millis(50), &|| false, ok).is_err());
     }
 
     #[test]
