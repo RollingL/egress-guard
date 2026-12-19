@@ -427,7 +427,7 @@ impl App {
                         if theme::minus_button(ui, p).on_hover_text("移除").clicked() {
                             remove = Some(i);
                         }
-                        if !app.exists() {
+                        if self.files.missing(app, ui.ctx()) {
                             theme::chip(ui, p.red, "文件不存在");
                         }
                     });

@@ -6,12 +6,12 @@
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText};
 
 use super::theme::{self, Palette};
-use super::{empty_state, info_card, warning_card, App};
+use super::{empty_state, info_card, number_input, warning_card, App};
 use crate::leaktest::dns::{self, DnsReport, HttpSource};
 use crate::config::LeakTestConfig;
 use crate::leaktest::webrtc::{self, WebRtcReport};
@@ -45,7 +45,8 @@ pub(super) struct JobMeta {
 pub(super) struct Outcome {
     /// DNS 测试的级别与一句话结论；测试失败时为 Err。
     pub dns: Result<(Level, String), String>,
-    pub webrtc: (Level, String),
+    /// WebRTC 测试的级别与一句话结论；测试失败时为 Err。
+    pub webrtc: Result<(Level, String), String>,
     pub egress: Option<IpAddr>,
 }
 
@@ -56,8 +57,8 @@ impl Outcome {
         if let Ok((Level::Leak, t)) = &self.dns {
             parts.push(format!("DNS：{t}"));
         }
-        if self.webrtc.0 == Level::Leak {
-            parts.push(format!("WebRTC：{}", self.webrtc.1));
+        if let Ok((Level::Leak, t)) = &self.webrtc {
+            parts.push(format!("WebRTC：{t}"));
         }
         (!parts.is_empty()).then(|| parts.join("；"))
     }
@@ -70,8 +71,10 @@ impl Outcome {
             Err(e) => parts.push(format!("DNS 测试失败：{e}")),
             _ => {}
         }
-        if matches!(self.webrtc.0, Level::Warn | Level::Inconclusive) {
-            parts.push(format!("WebRTC：{}", self.webrtc.1));
+        match &self.webrtc {
+            Ok((Level::Warn | Level::Inconclusive, t)) => parts.push(format!("WebRTC：{t}")),
+            Err(e) => parts.push(format!("WebRTC 测试失败：{e}")),
+            _ => {}
         }
         (!parts.is_empty()).then(|| parts.join("；"))
     }
@@ -83,7 +86,7 @@ type Done = Box<dyn FnOnce(Outcome) + Send>;
 #[derive(Default)]
 struct Private {
     dns: Option<Result<DnsReport, String>>,
-    webrtc: Option<WebRtcReport>,
+    webrtc: Option<Result<WebRtcReport, String>>,
 }
 
 /// 自动测试是否仍然有效。
@@ -93,7 +96,7 @@ pub(super) type Validity = Arc<dyn Fn() -> bool + Send + Sync>;
 #[derive(Clone)]
 pub(super) struct LeakJob {
     dns: Shared<Result<DnsReport, String>>,
-    webrtc: Shared<WebRtcReport>,
+    webrtc: Shared<Result<WebRtcReport, String>>,
     pub meta: Arc<Mutex<JobMeta>>,
 }
 
@@ -174,7 +177,11 @@ impl LeakJob {
                     Some(Err(e)) => Err(e.clone()),
                     None => Err("未完成".into()),
                 };
-                let webrtc = r.webrtc.as_ref().map(leaktest::webrtc_summary).unwrap_or((Level::Ok, String::new()));
+                let webrtc = match &r.webrtc {
+                    Some(Ok(r)) => Ok(leaktest::webrtc_summary(r)),
+                    Some(Err(e)) => Err(e.clone()),
+                    None => Ok((Level::Ok, String::new())),
+                };
                 drop(r);
                 if let Some(f) = done.lock().unwrap().take() {
                     f(Outcome { dns, webrtc, egress });
@@ -197,13 +204,17 @@ impl LeakJob {
                         ctx.request_repaint();
                     };
                     let zone = lt.dnscheck_zone.trim().trim_matches('.').to_ascii_lowercase();
-                    let r = if !valid() {
-                        Err(anyhow::anyhow!("测试已取消（网络或设置变了）"))
-                    } else if leaktest::valid_zone(&zone) {
-                        dns::run(&zone, &lt.dns_sources, egress, &judge, &progress, &|| !valid())
-                    } else {
-                        Err(anyhow::anyhow!("DNS 测试服务的域名有误：{:?}", lt.dnscheck_zone))
-                    };
+                    // 测试里出现 panic 也要报告结果：否则一直算作正在测试，之后手动、自动都不能再测
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if !valid() {
+                            Err(anyhow::anyhow!("测试已取消（网络或设置变了）"))
+                        } else if leaktest::valid_zone(&zone) {
+                            dns::run(&zone, &lt.dns_sources, egress, &judge, &progress, &|| !valid())
+                        } else {
+                            Err(anyhow::anyhow!("DNS 测试服务的域名有误：{:?}", lt.dnscheck_zone))
+                        }
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("测试线程异常退出")));
                     match &r {
                         Ok(r) => log::info!("DNS 泄露测试：{}", leaktest::dns_summary(r).1),
                         Err(e) => log::warn!("DNS 泄露测试失败：{e:#}"),
@@ -226,8 +237,14 @@ impl LeakJob {
             std::thread::Builder::new()
                 .name("webrtc-leak-test".into())
                 .spawn(move || {
-                    let r = webrtc::run(&lt.stun_servers, egress, &judge, &|| !valid());
-                    log::info!("WebRTC 泄露测试：{}", leaktest::webrtc_summary(&r).1);
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        webrtc::run(&lt.stun_servers, egress, &judge, &|| !valid())
+                    }))
+                    .map_err(|_| "测试线程异常退出".to_owned());
+                    match &r {
+                        Ok(r) => log::info!("WebRTC 泄露测试：{}", leaktest::webrtc_summary(r).1),
+                        Err(e) => log::warn!("WebRTC 泄露测试失败：{e}"),
+                    }
                     results.lock().unwrap().webrtc = Some(r.clone());
                     if meta.lock().unwrap().id == id {
                         let at = crate::logbuf::now_hms();
@@ -342,6 +359,27 @@ fn trust_option(x: &dns::Resolver) -> Option<(String, String)> {
     })
 }
 
+/// 距下一次自动测试还有 `secs` 秒时显示的文字。
+fn countdown_text(secs: u64) -> String {
+    match secs {
+        0 => "即将开始".to_owned(),
+        1..=59 => format!("{secs} 秒后"),
+        _ => format!("约 {} 分钟后", secs.div_ceil(60)),
+    }
+}
+
+/// 还剩 `left` 时，倒计时的文字（[`countdown_text`]）多久以后会变：最后一分钟按秒显示，每秒刷新；
+/// 更早的时候只显示分钟数，等到它要变的那一刻再刷新，而不是每秒重画整个页面。
+fn countdown_refresh(left: Duration) -> Duration {
+    let secs = left.as_secs();
+    if secs <= 60 {
+        return Duration::from_secs(1);
+    }
+    // 显示 m = ⌈secs / 60⌉ 分钟；剩余（取整到秒）降到 60·(m-1) 秒时变成 m-1，再稍等一点确保已经跨过去
+    let m = secs.div_ceil(60);
+    left.saturating_sub(Duration::from_secs(60 * (m - 1) + 1)) + Duration::from_millis(20)
+}
+
 /// 列表行：左侧主文字（等宽）+ 说明，右侧控件。
 fn item_row(ui: &mut egui::Ui, p: &Palette, main: &str, sub: &str, right: impl FnOnce(&mut egui::Ui)) {
     /// 右侧（判定标签、「信任」按钮）预留的宽度；左侧文字超出时截断，悬停看全文。
@@ -401,10 +439,13 @@ impl App {
         let w = match &*self.leak.job.webrtc.lock().unwrap() {
             Task::Idle => LeakView::Idle,
             Task::Running { since, .. } => LeakView::Running(since.elapsed().as_secs(), 0),
-            Task::Done { at, result } => {
-                let r = result.judged(&j);
+            Task::Done { at, result: Ok(r) } => {
+                let r = r.judged(&j);
                 let (l, t) = leaktest::webrtc_summary(&r);
                 LeakView::Done { at: at.clone(), level: Some(l), text: t, dns: None, rtc: Some(Box::new(r)), cancelled: false }
+            }
+            Task::Done { at, result: Err(e) } => {
+                LeakView::Done { at: at.clone(), level: None, text: format!("测试失败：{e}"), dns: None, rtc: None, cancelled: false }
             }
             Task::Cancelled { at } => LeakView::cancelled(at),
         };
@@ -414,21 +455,15 @@ impl App {
     /// 概览页「保护」卡片里的一行。
     pub(super) fn leak_overview_row(&mut self, ui: &mut egui::Ui, p: &Palette) -> bool {
         let (d, w) = self.leak_results();
-        let (text, color) = match (&d, &w) {
-            (LeakView::Running(..), _) | (_, LeakView::Running(..)) => ("测试中…".to_owned(), p.secondary),
-            (LeakView::Idle, LeakView::Idle) => ("未测试".to_owned(), p.accent),
-            (LeakView::Done { cancelled: true, .. }, LeakView::Done { cancelled: true, .. }) => ("已取消".to_owned(), p.gray),
-            _ => {
-                let worst = [d.level(), w.level()].into_iter().flatten().max_by_key(|l| *l as u8);
-                match worst {
-                    Some(Level::Leak) => ("发现泄露".to_owned(), p.red),
-                    Some(Level::Warn) => ("需要留意".to_owned(), p.orange),
-                    Some(Level::Inconclusive) => ("证据不足".to_owned(), p.orange),
-                    Some(Level::Ok) if d.level().is_none() => ("DNS 测试失败".to_owned(), p.orange),
-                    Some(Level::Ok) => ("未发现泄露".to_owned(), p.green),
-                    None => ("测试失败".to_owned(), p.orange),
-                }
-            }
+        let (text, color) = match overall(&d, &w) {
+            Overall::Running => ("测试中…", p.secondary),
+            Overall::Idle => ("未测试", p.accent),
+            Overall::Cancelled => ("已取消", p.gray),
+            Overall::Leak => ("发现泄露", p.red),
+            Overall::Warn => ("需要留意", p.orange),
+            Overall::Inconclusive => ("证据不足", p.orange),
+            Overall::Failed(t) => (t, p.orange),
+            Overall::Ok => ("未发现泄露", p.green),
         };
         let mut go = false;
         theme::row(ui, p, "DNS / WebRTC 泄露", None, |ui| {
@@ -470,15 +505,13 @@ impl App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    let title = match (d.level(), w.level()) {
-                        _ if busy => "正在测试…",
-                        _ if matches!((&d, &w), (LeakView::Done { cancelled: true, .. }, LeakView::Done { cancelled: true, .. })) => {
-                            "测试已取消"
-                        }
-                        (Some(Level::Leak), _) | (_, Some(Level::Leak)) => "发现泄露",
-                        (Some(Level::Ok), Some(Level::Ok)) => "未发现泄露",
-                        _ if matches!((&d, &w), (LeakView::Idle, LeakView::Idle)) => "尚未测试",
-                        _ => "测试完成",
+                    let title = match overall(&d, &w) {
+                        Overall::Running => "正在测试…",
+                        Overall::Cancelled => "测试已取消",
+                        Overall::Leak => "发现泄露",
+                        Overall::Ok => "未发现泄露",
+                        Overall::Idle => "尚未测试",
+                        Overall::Warn | Overall::Inconclusive | Overall::Failed(_) => "测试完成",
                     };
                     ui.label(RichText::new(title).font(theme::bold(20.0)).color(p.label));
                     ui.add_space(-4.0);
@@ -612,19 +645,24 @@ impl App {
         }
     }
 
-    fn add_trusted(&mut self, entry: String) {
+    /// 加入可信解析器，返回是否加入了。
+    fn add_trusted(&mut self, entry: String) -> bool {
         match Trusted::parse(&entry) {
             Ok(t) => {
                 let text = t.to_string();
                 if self.draft.leak_test.trusted_dns.contains(&text) {
                     self.leak.trusted_error = Some("该条目已存在".into());
+                    false
                 } else {
                     self.draft.leak_test.trusted_dns.push(text);
-                    self.leak.new_trusted.clear();
                     self.leak.trusted_error = None;
+                    true
                 }
             }
-            Err(e) => self.leak.trusted_error = Some(format!("{e}")),
+            Err(e) => {
+                self.leak.trusted_error = Some(format!("{e}"));
+                false
+            }
         }
     }
 
@@ -670,8 +708,11 @@ impl App {
                 });
             }
         });
+        // 只清空输入框里加入了的内容（点结果里的「信任」时不动输入框里正在输入的文字）
         if let Some(e) = add {
-            self.add_trusted(e);
+            if self.add_trusted(e) {
+                self.leak.new_trusted.clear();
+            }
         }
         if let Some(i) = remove {
             self.draft.leak_test.trusted_dns.remove(i);
@@ -686,6 +727,8 @@ impl App {
     fn auto_section(&mut self, ui: &mut egui::Ui, p: &Palette, s: &crate::engine::Status) {
         theme::section(ui, p, "自动测试");
         let st = self.auto_leak.lock().unwrap().clone();
+        // 倒计时的文字下一次变化的时候刷新界面
+        let mut refresh = None;
         theme::card(ui, p, |ui| {
             let lt = &mut self.draft.leak_test;
             theme::row(
@@ -705,7 +748,7 @@ impl App {
                 });
                 theme::hairline(ui, p);
                 theme::row(ui, p, "定时测试", Some("距上次测试满这么久就再测一次；0 表示不定时测试"), |ui| {
-                    ui.add(egui::DragValue::new(&mut lt.interval_mins).range(0..=1440).suffix(" 分钟"));
+                    ui.add(number_input(&mut lt.interval_mins, 0..=crate::config::MAX_LEAK_INTERVAL_MINS, " 分钟"));
                 });
                 theme::hairline(ui, p);
                 theme::row(ui, p, "发现泄露时发系统通知", Some("同一出口、同样的结论只提醒一次；结果也会写进「连接记录」"), |ui| {
@@ -717,12 +760,9 @@ impl App {
                 _ if !lt.auto || (!lt.auto_after_change && lt.interval_mins == 0) => "已关闭（可以随时手动测试）".to_owned(),
                 _ if s.simulated => "模拟模式下不自动测试".to_owned(),
                 Some(t) => {
-                    let secs = t.saturating_duration_since(Instant::now()).as_secs();
-                    match secs {
-                        0 => "即将开始".to_owned(),
-                        1..=59 => format!("{secs} 秒后"),
-                        _ => format!("约 {} 分钟后", secs.div_ceil(60)),
-                    }
+                    let left = t.saturating_duration_since(Instant::now());
+                    refresh = Some(countdown_refresh(left));
+                    countdown_text(left.as_secs())
                 }
                 None if s.running && !s.blocked => "等待出口 IP 通过检查".to_owned(),
                 None => "出口放行后进行（阻断时测试流量也被切断）".to_owned(),
@@ -732,8 +772,8 @@ impl App {
             ui.label(RichText::new(format!("下一次自动测试：{next}{last}")).size(12.5).color(p.secondary));
             ui.add_space(4.0);
         });
-        if st.next.is_some() {
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        if let Some(d) = refresh {
+            ui.ctx().request_repaint_after(d);
         }
         theme::footnote(ui, p, "自动测试在后台进行，窗口收在托盘 / 菜单栏里也照常运行；改动在保存设置后生效。");
     }
@@ -887,6 +927,43 @@ impl LeakView {
             _ => None,
         }
     }
+
+    fn is_cancelled(&self) -> bool {
+        matches!(self, LeakView::Done { cancelled: true, .. })
+    }
+}
+
+/// 两项测试合起来的结论（概览上的一行、测试页的标题）。
+#[derive(Debug, PartialEq)]
+enum Overall {
+    Running,
+    Idle,
+    /// 有一项作废了：整次测试作废（自动测试也是这样处理的：不记录、不通知），
+    /// 不能只按另一项说「未发现泄露」。
+    Cancelled,
+    Leak,
+    Warn,
+    Inconclusive,
+    /// 没发现问题，但有测试失败了（失败的是哪一项）。
+    Failed(&'static str),
+    Ok,
+}
+
+fn overall(d: &LeakView, w: &LeakView) -> Overall {
+    match (d, w) {
+        (LeakView::Running(..), _) | (_, LeakView::Running(..)) => Overall::Running,
+        (LeakView::Idle, LeakView::Idle) => Overall::Idle,
+        _ if d.is_cancelled() || w.is_cancelled() => Overall::Cancelled,
+        _ => match [d.level(), w.level()].into_iter().flatten().max_by_key(|l| *l as u8) {
+            Some(Level::Leak) => Overall::Leak,
+            Some(Level::Warn) => Overall::Warn,
+            Some(Level::Inconclusive) => Overall::Inconclusive,
+            Some(Level::Ok) if d.level().is_none() => Overall::Failed("DNS 测试失败"),
+            Some(Level::Ok) if w.level().is_none() => Overall::Failed("WebRTC 测试失败"),
+            Some(Level::Ok) => Overall::Ok,
+            None => Overall::Failed("测试失败"),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -902,6 +979,57 @@ mod tests {
             protos: vec![],
             info: asn.map(|a| IpInfo { asn: Some(a), ..Default::default() }),
             verdict: Verdict::Unknown,
+        }
+    }
+
+    fn done(level: Option<Level>) -> LeakView {
+        LeakView::Done { at: "12:00:00".into(), level, text: String::new(), dns: None, rtc: None, cancelled: false }
+    }
+
+    #[test]
+    fn one_cancelled_part_voids_the_whole_test() {
+        let cancelled = LeakView::cancelled("12:00:00");
+        // 自动测试中途网络变了：先完成的一项有结果、后完成的一项作废，整次都不算
+        assert_eq!(overall(&done(Some(Level::Ok)), &cancelled), Overall::Cancelled);
+        assert_eq!(overall(&cancelled, &done(Some(Level::Ok))), Overall::Cancelled);
+        assert_eq!(overall(&cancelled, &LeakView::cancelled("12:00:01")), Overall::Cancelled);
+        assert_eq!(overall(&LeakView::Running(3, 0), &cancelled), Overall::Running);
+        // 失败的是哪一项
+        assert_eq!(overall(&done(None), &done(Some(Level::Ok))), Overall::Failed("DNS 测试失败"));
+        assert_eq!(overall(&done(Some(Level::Ok)), &done(None)), Overall::Failed("WebRTC 测试失败"));
+        assert_eq!(overall(&done(None), &done(None)), Overall::Failed("测试失败"));
+        assert_eq!(overall(&done(None), &done(Some(Level::Leak))), Overall::Leak);
+        assert_eq!(overall(&done(Some(Level::Warn)), &done(Some(Level::Inconclusive))), Overall::Warn);
+        assert_eq!(overall(&done(Some(Level::Ok)), &done(Some(Level::Ok))), Overall::Ok);
+        assert_eq!(overall(&LeakView::Idle, &LeakView::Idle), Overall::Idle);
+    }
+
+    #[test]
+    fn failed_webrtc_test_is_reported() {
+        let o = Outcome { dns: Ok((Level::Ok, "没问题".into())), webrtc: Err("测试线程异常退出".into()), egress: None };
+        assert_eq!(o.leak_text(), None);
+        assert_eq!(o.warn_text().as_deref(), Some("WebRTC 测试失败：测试线程异常退出"));
+        let o = Outcome { dns: Ok((Level::Ok, String::new())), webrtc: Ok((Level::Leak, "看到了 198.51.100.7".into())), egress: None };
+        assert_eq!(o.leak_text().as_deref(), Some("WebRTC：看到了 198.51.100.7"));
+    }
+
+    #[test]
+    fn countdown_changes_when_refreshed() {
+        assert_eq!(countdown_text(0), "即将开始");
+        assert_eq!(countdown_text(59), "59 秒后");
+        assert_eq!(countdown_text(60), "约 1 分钟后");
+        assert_eq!(countdown_text(61), "约 2 分钟后");
+        // 最后一分钟每秒刷新
+        assert_eq!(countdown_refresh(Duration::from_secs(60)), Duration::from_secs(1));
+        assert_eq!(countdown_refresh(Duration::from_millis(500)), Duration::from_secs(1));
+        // 更早的时候：刷新时文字刚好变了，在那之前文字不变
+        assert_eq!(countdown_refresh(Duration::from_millis(60_999)), Duration::from_secs(1));
+        for ms in [61_000u64, 61_700, 119_999, 120_000, 120_500, 3_599_000, 86_400_250] {
+            let left = Duration::from_millis(ms);
+            let after = left - countdown_refresh(left);
+            let before = left - countdown_refresh(left) + Duration::from_millis(40);
+            assert_ne!(countdown_text(after.as_secs()), countdown_text(left.as_secs()), "{ms}");
+            assert_eq!(countdown_text(before.as_secs()), countdown_text(left.as_secs()), "{ms}");
         }
     }
 

@@ -844,10 +844,15 @@ pub enum Route {
     Closed,
     /// 正在确认出口 IP。
     Checking,
+    /// 出口 IP 没有确认（检测失败，或还没有结果），也没有阻断。静止显示。
+    Unknown,
 }
 
+/// 「检测中」动效的刷新间隔（约 30 帧每秒，不按屏幕刷新率）。
+const CHECKING_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
+
 /// 概览页的主视觉：本机 ── 闸门 ── 互联网。
-/// 放行时整条线贯通；阻断时闸门之后变成虚线；检测中有一个点沿线移动。
+/// 放行时整条线贯通；阻断时闸门之后变成虚线；检测中有一个点沿线移动（系统关闭动画时静止）。
 /// `labels`：三个节点下方的(主文字, 次文字)。
 pub fn route_diagram(ui: &mut Ui, p: &Palette, route: Route, color: Color32, labels: [(&str, &str); 3]) {
     let h = 112.0;
@@ -915,11 +920,12 @@ pub fn route_diagram(ui: &mut Ui, p: &Palette, route: Route, color: Color32, lab
         Route::Closed => {
             painter.extend(Shape::dashed_line(&[a + Vec2::X * 8.0, b], Stroke::new(2.0, idle), 6.0, 6.0));
         }
-        Route::Checking => {
+        Route::Checking | Route::Unknown => {
             painter.line_segment([a, b], Stroke::new(2.0, idle));
         }
     }
-    if route == Route::Checking {
+    let animate = route == Route::Checking && !reduced_motion();
+    if animate {
         // 唯一的动效：检测时一个点从本机流向互联网
         let t = (ui.input(|i| i.time) % 1.6 / 1.6) as f32;
         let start = left + Vec2::X * r_end;
@@ -928,7 +934,7 @@ pub fn route_diagram(ui: &mut Ui, p: &Palette, route: Route, color: Color32, lab
         if (pos.x - gate.x).abs() > r_gate {
             painter.circle_filled(pos, 4.0, p.accent);
         }
-        ui.ctx().request_repaint();
+        ui.ctx().request_repaint_after(CHECKING_FRAME);
     }
 
     // 两端节点
@@ -945,8 +951,11 @@ pub fn route_diagram(ui: &mut Ui, p: &Palette, route: Route, color: Color32, lab
     match route {
         Route::Open => paint_glyph(painter, g, Glyph::Check, Color32::WHITE),
         Route::Closed => paint_glyph(painter, g, Glyph::Bar, Color32::WHITE),
+        Route::Unknown => {
+            painter.text(gate, Align2::CENTER_CENTER, "?", bold(22.0), Color32::WHITE);
+        }
         Route::Checking => {
-            let t = ui.input(|i| i.time) as f32 * 4.0;
+            let t = if animate { ui.input(|i| i.time) as f32 * 4.0 } else { 0.0 };
             let pts: Vec<Pos2> = (0..=24)
                 .map(|i| {
                     let a = t + i as f32 / 24.0 * std::f32::consts::PI * 1.4;

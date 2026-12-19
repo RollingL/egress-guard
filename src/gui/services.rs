@@ -58,11 +58,15 @@ impl ServiceList {
             map.insert(url.clone(), Probe::Running);
             let (url, settings, probes, ctx) = (url.clone(), settings.clone(), self.probes.clone(), ctx.clone());
             std::thread::spawn(move || {
-                let proxy = Some(settings.proxy.as_str()).filter(|p| !p.trim().is_empty());
-                let detector = EgressDetector::with_proxy(vec![url.clone()], settings.timeout, settings.family, proxy);
-                let started = Instant::now();
-                let result = detector.query_service(&url).map_err(|e| format!("{e:#}"));
-                let ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                // 检测里出现 panic 也要有结果：否则这个服务一直显示「检测中」，再也不能检测
+                let (result, ms) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let proxy = Some(settings.proxy.as_str()).filter(|p| !p.trim().is_empty());
+                    let detector = EgressDetector::with_proxy(vec![url.clone()], settings.timeout, settings.family, proxy);
+                    let started = Instant::now();
+                    let result = detector.query_service(&url).map_err(|e| format!("{e:#}"));
+                    (result, started.elapsed().as_millis().min(u64::MAX as u128) as u64)
+                }))
+                .unwrap_or_else(|_| (Err("检测线程异常退出".to_owned()), 0));
                 probes.lock().unwrap().insert(url, Probe::Done { result, ms });
                 ctx.request_repaint();
             });

@@ -203,6 +203,52 @@ impl ProcPicker {
     }
 }
 
+/// 概览上最近一条连接记录最多多久重新读取一次（状态变化时立即读取）。
+const OVERVIEW_EVENTS_EVERY: Duration = Duration::from_secs(10);
+
+/// 列表里的程序文件还在不在（「文件不存在」标记）。在后台线程里检查，结果用一会儿：
+/// 页面每帧都要显示这一列，程序放在网络共享上、共享连不上时，一次检查可能卡上几十秒，界面也会跟着卡住。
+#[derive(Default)]
+struct FileCheck {
+    known: Arc<Mutex<std::collections::HashMap<PathBuf, FileEntry>>>,
+}
+
+#[derive(Default)]
+struct FileEntry {
+    /// 上次检查的结果（还没有结果时为 None）。
+    exists: Option<bool>,
+    /// 上次开始检查的时刻。
+    checked: Option<Instant>,
+    /// 正在后台检查（卡住时不再重复开始）。
+    pending: bool,
+}
+
+impl FileCheck {
+    /// 显示着的时候多久重新检查一次。
+    const EVERY: Duration = Duration::from_secs(5);
+
+    /// 文件不存在。还没有结果时当作存在；结果有变化时刷新界面。
+    fn missing(&self, path: &std::path::Path, ctx: &egui::Context) -> bool {
+        let mut known = self.known.lock().unwrap();
+        let e = known.entry(path.to_path_buf()).or_default();
+        if !e.pending && e.checked.is_none_or(|t| t.elapsed() >= Self::EVERY) {
+            e.pending = true;
+            e.checked = Some(Instant::now());
+            let (known, path, ctx) = (self.known.clone(), path.to_path_buf(), ctx.clone());
+            std::thread::spawn(move || {
+                let exists = path.exists();
+                if let Some(e) = known.lock().unwrap().get_mut(&path) {
+                    e.pending = false;
+                    if e.exists.replace(exists) != Some(exists) {
+                        ctx.request_repaint();
+                    }
+                }
+            });
+        }
+        e.exists == Some(false)
+    }
+}
+
 /// 每帧都要显示、但不必每帧重新取的数据（日志、连接记录）：最多每 [`Refreshing::EVERY`] 取一次，
 /// 各帧共用同一份，不再每帧复制几百行日志或上千条记录。
 struct Refreshing<T> {
@@ -220,12 +266,17 @@ impl<T> Refreshing<T> {
     const EVERY: Duration = Duration::from_millis(500);
 
     fn get(&mut self, ctx: &egui::Context, fetch: impl FnOnce() -> T) -> Arc<T> {
-        if self.at.is_none_or(|t| t.elapsed() >= Self::EVERY) {
+        self.get_every(ctx, Self::EVERY, fetch)
+    }
+
+    /// 同 [`Self::get`]，最多每 `every` 取一次。
+    fn get_every(&mut self, ctx: &egui::Context, every: Duration, fetch: impl FnOnce() -> T) -> Arc<T> {
+        if self.at.is_none_or(|t| t.elapsed() >= every) {
             self.data = Arc::new(fetch());
             self.at = Some(Instant::now());
         }
         // 页面开着时按这个间隔刷新，新内容最多晚这么久出现
-        ctx.request_repaint_after(Self::EVERY);
+        ctx.request_repaint_after(every);
         self.data.clone()
     }
 
@@ -260,12 +311,22 @@ struct App {
     message: Option<(bool, String, Instant)>,
     /// 刚保存、还没确认规则已按它更新的配置版本。
     applying: Option<u64>,
+    /// 保存后规则没能马上按新配置生效、正在重试：配置版本，以及保存栏上那条提示的时间。
+    /// 引擎重试成功后把提示换成「已生效」（否则红色的提示会一直留着）。
+    retrying: Option<(u64, Instant)>,
     load_error: Option<String>,
     picker: Option<ProcPicker>,
+    files: FileCheck,
     logs_cache: Refreshing<Vec<String>>,
     events_cache: Refreshing<Vec<crate::eventlog::ConnEvent>>,
+    /// 概览「连接记录」一行显示的最近一条阻断 / 恢复记录；状态（代次，是否阻断）和它上次变化的时刻。
+    last_event: Refreshing<Option<crate::eventlog::ConnEvent>>,
+    last_event_key: Option<((u64, bool), Instant)>,
     autostart: bool,
     hide_on_first_frame: bool,
+    /// 窗口收在托盘 / 菜单栏里。这时不画页面、不定时刷新：Windows 上隐藏的窗口每次请求刷新
+    /// 仍会把整个界面完整地画一遍（系统不告诉界面框架窗口看不见了）。后台状态照常在 `logic` 里处理。
+    hidden: bool,
     /// macOS：窗口收到菜单栏后释放画布，见 [`park`]。
     park: park::Park,
     /// macOS：主窗口（设置不透明度用，见 `tray::set_window_alpha`）。
@@ -295,7 +356,7 @@ struct App {
     auto_leak: Arc<Mutex<auto::AutoLeak>>,
     update: Arc<Mutex<auto::UpdateState>>,
     /// 「立即检查更新」。
-    update_tx: mpsc::Sender<()>,
+    update_tx: mpsc::Sender<config::UpdateConfig>,
     gui_state: auto::GuiState,
     /// 「VPN 守护」网卡名称的文本框。
     vpn_text: String,
@@ -305,36 +366,68 @@ struct App {
     event_filter: Option<Kind>,
 }
 
-pub fn run(opts: Options) -> Result<()> {
-    let (cfg, load_error) = {
-        let saved_as = |broken: &Option<std::path::PathBuf>| match broken {
-            Some(b) => format!("原文件已另存为 {}。", b.display()),
-            None => String::new(),
-        };
-        // 与后台服务共用的启动入口：配置文件丢失但最近有效的副本还在时用副本恢复，而不是当作首次启动
-        match Config::load_startup(&opts.config_path) {
-            config::Loaded::Missing => {
-                log::info!("配置文件不存在，将使用默认设置：{}", opts.config_path.display());
-                (Config::from_raw(RawConfig::default())?, None)
-            }
-            config::Loaded::Ok(c) => (c, None),
-            config::Loaded::LastGood { cfg: c, error, broken } => {
-                let msg = format!(
-                    "已改用最近一次有效的配置（受控应用、白名单等与上次成功保存时相同）。{}检查各项设置后点「保存并应用」，会覆盖有误的文件。{error}",
-                    saved_as(&broken)
-                );
-                (c, Some(msg))
-            }
-            config::Loaded::Failed { error: e, broken } => {
-                log::error!("{e}");
-                let msg = format!(
-                    "没有可用的最近有效配置，当前按默认设置运行：没有受控应用，也没有开启全局断网，出口不在白名单时不会拦截任何连接。{}请检查各项设置后点「保存并应用」。{e}",
-                    saved_as(&broken)
-                );
-                (Config::from_raw(RawConfig::default())?, Some(msg))
-            }
+/// 启动时读取配置，返回配置和要在概览上提示的问题。
+#[cfg(not(target_os = "macos"))]
+fn load_config(path: &std::path::Path) -> Result<(Config, Option<String>)> {
+    let saved_as = |broken: &Option<std::path::PathBuf>| match broken {
+        Some(b) => format!("原文件已另存为 {}。", b.display()),
+        None => String::new(),
+    };
+    // 与后台服务共用的启动入口：配置文件丢失但最近有效的副本还在时用副本恢复，而不是当作首次启动
+    Ok(match Config::load_startup(path) {
+        config::Loaded::Missing => {
+            log::info!("配置文件不存在，将使用默认设置：{}", path.display());
+            (Config::from_raw(RawConfig::default())?, None)
+        }
+        config::Loaded::Ok(c) => (c, None),
+        config::Loaded::LastGood { cfg: c, error, broken } => {
+            let msg = format!(
+                "已改用最近一次有效的配置（受控应用、白名单等与上次成功保存时相同）。{}检查各项设置后点「保存并应用」，会覆盖有误的文件。{error}",
+                saved_as(&broken)
+            );
+            (c, Some(msg))
+        }
+        config::Loaded::Failed { error: e, broken } => {
+            log::error!("{e}");
+            let msg = format!(
+                "没有可用的最近有效配置，当前按默认设置运行：没有受控应用，也没有开启全局断网，出口不在白名单时不会拦截任何连接。{}请检查各项设置后点「保存并应用」。{e}",
+                saved_as(&broken)
+            );
+            (Config::from_raw(RawConfig::default())?, Some(msg))
+        }
+    })
+}
+
+/// macOS：配置文件属于 root 运行的后台服务，界面连上服务后以服务的配置为准（见 [`start_backend`]），
+/// 这里读到的只在连不上服务时占位。所以只读：不像服务那样在它的目录里写最近有效配置的副本、
+/// 另存有误的文件（界面以登录用户运行，没有权限，每次启动都会失败）。
+/// 存了令牌或代理密码后配置文件只让 root 读写：读不了时直接用默认设置占位，不当作配置有误。
+#[cfg(target_os = "macos")]
+fn load_config(path: &std::path::Path) -> Result<(Config, Option<String>)> {
+    let default = || Config::from_raw(RawConfig::default());
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) => {
+            log::debug!("不读取配置文件 {}（{e}），以后台服务的配置为准", path.display());
+            return Ok((default()?, None));
+        }
+        Err(e) => {
+            log::warn!("无法读取配置文件 {}: {e}", path.display());
+            return Ok((default()?, None));
         }
     };
+    match Config::parse_lenient(&text) {
+        Ok(c) => Ok((c, None)),
+        Err(e) => {
+            log::warn!("配置文件 {} 有误: {e:#}", path.display());
+            let msg = format!("配置文件 {} 有误，连上后台服务后以服务正在使用的设置为准：{e:#}", path.display());
+            Ok((default()?, Some(msg)))
+        }
+    }
+}
+
+pub fn run(opts: Options) -> Result<()> {
+    let (cfg, load_error) = load_config(&opts.config_path)?;
 
     let viewport = egui::ViewportBuilder::default()
         .with_title(if UNIFIED_TITLEBAR { "Egress Guard" } else { WINDOW_TITLE })
@@ -380,7 +473,8 @@ pub fn run(opts: Options) -> Result<()> {
                     ctx.request_repaint();
                 })
             };
-            let (backend, cfg) = start_backend(cfg, &opts.config_path, reporter);
+            let (backend, cfg, from_service) = start_backend(cfg, &opts.config_path, reporter);
+            let load_error = load_error.filter(|_| !from_service);
             let show_requested = Arc::new(AtomicBool::new(false));
             tray::spawn(
                 tray::TrayCtx {
@@ -437,11 +531,16 @@ pub fn run(opts: Options) -> Result<()> {
                 lock: lock::LockUi::default(),
                 message: None,
                 applying: None,
+                retrying: None,
                 load_error,
                 picker: None,
+                files: Default::default(),
                 logs_cache: Default::default(),
                 events_cache: Default::default(),
+                last_event: Default::default(),
+                last_event_key: None,
                 hide_on_first_frame: opts.start_minimized,
+                hidden: false,
                 park: park::Park::new(window_view.is_some()),
                 window_view,
                 started: false,
@@ -540,23 +639,37 @@ pub fn clipboard_selftest(out: PathBuf, seconds: f64) -> Result<()> {
 }
 
 /// 启动引擎。Windows/Linux：在本进程中运行；macOS：连接 root 后台服务，并以服务的配置为准。
+/// 第三项：配置是不是后台服务给的（是的话，界面自己读配置文件时的问题已经过时）。
 #[cfg(not(target_os = "macos"))]
-fn start_backend(cfg: Config, config_path: &std::path::Path, reporter: engine::Reporter) -> (Arc<dyn Backend>, Config) {
+fn start_backend(cfg: Config, config_path: &std::path::Path, reporter: engine::Reporter) -> (Arc<dyn Backend>, Config, bool) {
     let learned = crate::learned_file(config_path);
     crate::eventlog::init(&crate::events_file(config_path));
     let engine = Arc::new(engine::spawn(cfg.clone(), false, false, Some(learned), reporter));
-    (Arc::new(backend::Local { engine, config_path: config_path.to_path_buf(), commit: Default::default() }), cfg)
+    (Arc::new(backend::Local { engine, config_path: config_path.to_path_buf(), commit: Default::default() }), cfg, false)
 }
 
 #[cfg(target_os = "macos")]
-fn start_backend(cfg: Config, _config_path: &std::path::Path, reporter: engine::Reporter) -> (Arc<dyn Backend>, Config) {
+fn start_backend(cfg: Config, _config_path: &std::path::Path, reporter: engine::Reporter) -> (Arc<dyn Backend>, Config, bool) {
     let remote = backend::Remote::start(reporter);
-    let cfg = remote.take_new_config().and_then(|raw| Config::from_raw(raw).ok()).unwrap_or(cfg);
-    (remote, cfg)
+    match remote.take_new_config().and_then(|raw| Config::from_raw(raw).ok()) {
+        Some(c) => (remote, c, true),
+        None => (remote, cfg, false),
+    }
+}
+
+/// 引擎在界面进程里运行（Windows）：没有「连不上后台服务」这回事，
+/// 没在运行、又报告了错误，是引擎线程异常退出了（见 `engine::spawn`）。
+const LOCAL_ENGINE: bool = !cfg!(target_os = "macos");
+
+/// 引擎线程异常退出（Windows）：已有的阻断规则保持在退出前的样子，要重新打开程序才能恢复。
+fn engine_failed(s: &Status) -> bool {
+    LOCAL_ENGINE && !s.running && s.backend_error.is_some()
 }
 
 fn tray_state(s: &Status) -> tray::TrayState {
-    let (shade, what) = if !s.running {
+    let (shade, what) = if engine_failed(s) {
+        (Shade::Amber, "引擎已停止，请退出并重新打开程序".to_string())
+    } else if !s.running {
         (Shade::Gray, if s.backend_error.is_some() { "未连接后台服务" } else { "已停止" }.to_string())
     } else if inert(s) {
         (Shade::Amber, "未拦截（网络扩展、全局断网都未启用）".to_string())
@@ -626,6 +739,51 @@ fn inert(s: &Status) -> bool {
     s.running && s.blocked && !s.per_app && !s.block_all && !s.simulated
 }
 
+/// 保存的配置（版本 `version`）现在的情况，见 [`App::poll_applying`]。
+#[derive(Debug, PartialEq)]
+enum Applied {
+    /// 引擎还没处理到这个版本。
+    Pending,
+    /// 之后又有新的配置。
+    Superseded,
+    /// 规则没能按新配置更新（引擎在重试）。
+    ConfigFailed(String),
+    /// 规则还没生效：阻断 / 放行没能切换（引擎每 5 秒重试）。
+    SwitchFailed(String),
+    /// 已按这个版本生效。
+    Done,
+}
+
+fn applied_state(s: &Status, version: u64) -> Applied {
+    if s.config_version < version {
+        Applied::Pending
+    } else if s.config_version > version {
+        Applied::Superseded
+    } else if let Some(e) = &s.config_apply_error {
+        Applied::ConfigFailed(e.clone())
+    } else if let Some(e) = &s.apply_error {
+        Applied::SwitchFailed(e.clone())
+    } else {
+        Applied::Done
+    }
+}
+
+/// 概览主视觉的闸门状态。只有真的在检测时才播放「检测中」的动效：检测失败、出口未知但没有阻断时
+/// （失败次数还没到、或者设置为失败时放行 / 保持）是静止的「未确认」，否则会一直以屏幕刷新率重画。
+fn route_state(s: &Status) -> theme::Route {
+    if inert(s) {
+        theme::Route::Open
+    } else if !s.running || s.blocked {
+        theme::Route::Closed
+    } else if s.egress_ip.is_some() {
+        theme::Route::Open
+    } else if s.checking {
+        theme::Route::Checking
+    } else {
+        theme::Route::Unknown
+    }
+}
+
 /// 概览大标题：带上阻断范围（「受控应用已阻断」），未运行或未拦截时不带。
 fn headline(s: &Status, title: &str) -> String {
     if !s.running || inert(s) { title.to_owned() } else { format!("{}{title}", scope_name(s)) }
@@ -635,6 +793,8 @@ fn headline(s: &Status, title: &str) -> String {
 fn describe(s: &Status, p: &Palette) -> (&'static str, String, Color32) {
     if !s.running {
         match &s.backend_error {
+            // 引擎自己的说明里已经写了规则保持不变、重新启动程序后恢复
+            Some(e) if engine_failed(s) => ("引擎已停止", format!("{e}。"), p.orange),
             Some(e) => ("未连接", format!("{e}。"), p.gray),
             None => ("已停止", "后台引擎没有运行。".into(), p.gray),
         }
@@ -694,23 +854,49 @@ impl App {
         }
     }
 
-    /// 保存后，引擎处理到这个版本时报告规则是否已按新配置更新。
+    /// 保存后，引擎处理到这个版本时报告规则是否已按新配置更新；没能更新时继续跟踪，
+    /// 引擎重试成功后告诉用户。
     fn poll_applying(&mut self) {
-        let Some(version) = self.applying else { return };
-        let s = self.status.lock().unwrap().clone();
-        if s.config_version < version {
+        if let Some(version) = self.applying {
+            let r = applied_state(&self.status.lock().unwrap(), version);
+            let retrying = matches!(r, Applied::ConfigFailed(_) | Applied::SwitchFailed(_));
+            match r {
+                Applied::Pending => return,
+                // 之后又有一次保存（可能来自另一个界面）：以最新状态为准
+                Applied::Superseded => self.notify(true, "已保存；之后又有新的配置，按最新配置生效"),
+                Applied::ConfigFailed(e) => self.notify(false, format!("已保存，但规则没能按新配置更新：{e}")),
+                Applied::SwitchFailed(e) => self.notify(false, format!("已保存，规则还没生效，正在每 5 秒重试：{e}")),
+                Applied::Done => self.notify(true, "已保存并生效"),
+            }
+            self.applying = None;
+            self.retrying = if retrying { self.message.as_ref().map(|m| (version, m.2)) } else { None };
             return;
         }
-        self.applying = None;
-        if s.config_version > version {
-            // 之后又有一次保存（可能来自另一个界面）：以最新状态为准
-            self.notify(true, "已保存；之后又有新的配置，按最新配置生效");
-        } else if let Some(e) = s.config_apply_error {
-            self.notify(false, format!("已保存，但规则没能按新配置更新：{e}"));
-        } else if let Some(e) = s.apply_error {
-            self.notify(false, format!("已保存，规则还没生效，正在每 5 秒重试：{e}"));
-        } else {
-            self.notify(true, "已保存并生效");
+        let Some((version, at)) = self.retrying else { return };
+        // 提示已经被别的操作换掉了（撤销、再次保存等）：不再跟踪
+        if self.message.as_ref().map(|m| m.2) != Some(at) {
+            self.retrying = None;
+            return;
+        }
+        let r = {
+            let s = self.status.lock().unwrap();
+            // 后台没在运行（例如与后台服务断开）时看不出结果，等它回来
+            if !s.running {
+                return;
+            }
+            applied_state(&s, version)
+        };
+        match r {
+            Applied::Done => {
+                self.retrying = None;
+                self.notify(true, "规则已按新配置生效");
+            }
+            // 之后又有新的配置：这条提示说的已经不是现在的配置了
+            Applied::Superseded => {
+                self.retrying = None;
+                self.message = None;
+            }
+            Applied::Pending | Applied::ConfigFailed(_) | Applied::SwitchFailed(_) => {}
         }
     }
 
@@ -850,6 +1036,17 @@ impl App {
         let (title, body, button) = match self.backend.service() {
             ServiceState::NotApplicable => return,
             ServiceState::Running { version } if version == ours => return,
+            // 后台服务比这个应用新（装了新版以后又打开了旧版的应用）：不能用这个应用里的旧版服务替换它
+            ServiceState::Running { version } if crate::update::is_newer(&version, ours) => {
+                warning_card(
+                    ui,
+                    p,
+                    "这个应用比后台服务旧",
+                    &format!("后台服务是 {version} 版，这个应用是 {ours} 版。请改用 {version} 或更新版本的 Egress Guard；不要用这个应用重新安装后台服务：旧版的服务可能读不懂新版保存的配置。"),
+                );
+                ui.add_space(4.0);
+                return;
+            }
             ServiceState::Running { version } => (
                 "后台服务需要更新",
                 format!("后台服务是 {version} 版，界面是 {ours} 版。更新时需要输入管理员密码。"),
@@ -936,10 +1133,8 @@ impl App {
             open_url(rel.download.as_deref().unwrap_or(&rel.url));
         }
         if dismiss {
-            // 后台线程也会写这个文件（已通知的版本），先读最新的再改
-            self.gui_state = auto::GuiState::load();
-            self.gui_state.dismissed_version = rel.version.clone();
-            self.gui_state.save();
+            // 后台线程也会写这个文件（已通知的版本）：在最新的内容上改
+            self.gui_state = auto::GuiState::update(|gs| gs.dismissed_version = rel.version.clone()).0;
         }
         ui.add_space(4.0);
     }
@@ -1001,13 +1196,12 @@ impl App {
             }
         });
         if check_now {
-            // 用正在编辑的仓库和令牌（尚未保存时也能先试试）
-            let mut cfg = self.shared_cfg.lock().unwrap().clone();
-            cfg.update = self.draft.update.clone();
-            cfg.update.repo = cfg.update.repo.trim().trim_matches('/').to_owned();
-            cfg.update.token = cfg.update.token.trim().to_owned();
-            *self.shared_cfg.lock().unwrap() = cfg;
-            let _ = self.update_tx.send(());
+            // 用正在编辑的仓库和令牌（尚未保存时也能先试试）。只用于这一次：
+            // 不放进已保存的配置，之后的定时检查仍按已保存的设置（没保存、撤销了的修改不会留在后台）
+            let mut u = self.draft.update.clone();
+            u.repo = u.repo.trim().trim_matches('/').to_owned();
+            u.token = u.token.trim().to_owned();
+            let _ = self.update_tx.send(u);
         }
         theme::footnote(ui, p, "只读取发布信息，不会自动下载或安装。令牌保存在配置文件里。");
     }
@@ -1033,7 +1227,7 @@ impl App {
             );
             theme::hairline(ui, p);
             theme::row(ui, p, "连着 VPN 时的检测间隔", Some("更勤地确认出口 IP，VPN 服务器一侧换了出口也能尽快发现；0 表示与平时相同"), |ui| {
-                ui.add(egui::DragValue::new(&mut v.check_interval_secs).range(0..=3600).suffix(" 秒"));
+                ui.add(number_input(&mut v.check_interval_secs, 0..=config::MAX_INTERVAL_SECS, " 秒"));
             });
             theme::hairline(ui, p);
             ui.add_space(4.0);
@@ -1205,6 +1399,7 @@ impl App {
         );
         if clear {
             self.events_cache.invalidate();
+            self.last_event.invalidate();
             match self.backend.clear_events() {
                 Ok(()) => self.notify(true, "已清空连接记录"),
                 Err(e) => self.notify(false, format!("{e:#}")),
@@ -1215,17 +1410,19 @@ impl App {
 
     // ---------------- 网络扩展（macOS） ----------------
 
-    /// 定时读取网络扩展的安装状态；在「受控应用」页时每 10 秒向系统查询一次。
+    /// 定时读取网络扩展的安装状态；「受控应用」页显示着的时候每 10 秒向系统查询一次。
+    /// 窗口收起后不再查询、不再定时刷新（`logic` 在窗口隐藏时也会被调用）。
     fn poll_netext(&mut self, ctx: &egui::Context) {
         if !crate::netext::supported() {
             return;
         }
-        if self.page == Page::Apps && self.netext_refreshed.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+        let shown = self.page == Page::Apps && !self.hidden;
+        if shown && self.netext_refreshed.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
             self.netext_refreshed = Some(Instant::now());
             crate::netext::refresh();
         }
         self.netext = crate::netext::state();
-        if self.page == Page::Apps {
+        if shown {
             ctx.request_repaint_after(Duration::from_millis(if self.netext.busy() { 300 } else { 1000 }));
         }
     }
@@ -1475,17 +1672,10 @@ impl App {
 
         // 主视觉：本机 ── 闸门 ── 互联网
         let (title, desc, color) = describe(&s, p);
-        let route = if inert(&s) {
-            theme::Route::Open
-        } else if !s.running || s.blocked {
-            theme::Route::Closed
-        } else if s.egress_ip.is_some() {
-            theme::Route::Open
-        } else {
-            theme::Route::Checking
-        };
+        let route = route_state(&s);
         let scope = if s.block_all || !s.per_app { "全部网络".to_owned() } else { format!("{} 个受控应用", self.applied.apps.len()) };
         let gate = match (s.whitelisted, s.blocked) {
+            _ if engine_failed(&s) => "引擎已停止",
             _ if !s.running => if s.backend_error.is_some() { "未连接" } else { "已停止" },
             _ if inert(&s) => "未通过，未拦截",
             // 出口命中但仍阻断：IPv6 出口未命中，或者 VPN 断开、网络变化后在等重新检测
@@ -1562,7 +1752,10 @@ impl App {
         let mut goto = None;
         theme::card(ui, p, |ui| {
             theme::row(ui, p, "拦截引擎", None, |ui| {
-                if s.backend_error.is_some() {
+                // 没在运行时的错误是连不上后台服务、或者引擎线程异常退出，不是模拟模式
+                if engine_failed(&s) {
+                    theme::chip(ui, p.orange, "已停止");
+                } else if s.running && s.backend_error.is_some() {
                     theme::chip(ui, p.orange, "模拟模式");
                 } else if s.running {
                     if let Some(v) = &s.filter_ext {
@@ -1630,10 +1823,21 @@ impl App {
                 goto = Some(Page::Leak);
             }
             theme::hairline(ui, p);
+            // 新的阻断、恢复记录总是伴随着状态变化（状态一变界面就会刷新）：状态变了马上重新读取，
+            // 其余时候每 10 秒读一次。macOS 上每次都要经过后台服务取回整个记录（最多上千条）
+            let key = (s.generation, s.blocked);
+            if self.last_event_key.is_none_or(|(k, _)| k != key) {
+                self.last_event_key = Some((key, Instant::now()));
+                self.last_event.invalidate();
+            }
+            // 状态刚变过的几秒里每 2 秒读一次：macOS 上取记录最多每 2 秒经过后台服务一次，变化后第一次读到的可能还是旧的
+            let recent = self.last_event_key.is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(5));
+            let every = if recent { Duration::from_secs(2) } else { OVERVIEW_EVENTS_EVERY };
             let backend = self.backend.clone();
-            let events = self.events_cache.get(ui.ctx(), || backend.events());
-            let last = events.iter().rev().find(|e| e.kind != Kind::Leak);
-            let sub = last.as_ref().map(|e| format!("{} {} · {}", e.time, e.kind.label(), shorten(&e.reason, 40)));
+            let last = self.last_event.get_every(ui.ctx(), every, || {
+                backend.events().into_iter().rev().find(|e| e.kind != Kind::Leak)
+            });
+            let sub = Option::as_ref(&last).map(|e| format!("{} {} · {}", e.time, e.kind.label(), shorten(&e.reason, 40)));
             theme::row(ui, p, "连接记录", sub.as_deref(), |ui| {
                 if theme::text_button(ui, p.accent, "查看  ›").clicked() {
                     goto = Some(Page::Events);
@@ -1768,7 +1972,7 @@ impl App {
                         if theme::minus_button(ui, p).on_hover_text("移除").clicked() {
                             remove = Some(i);
                         }
-                        if !app.exists() {
+                        if self.files.missing(app, ui.ctx()) {
                             theme::chip(ui, p.red, "文件不存在");
                         }
                     });
@@ -2141,7 +2345,7 @@ impl App {
                         if theme::minus_button(ui, p).on_hover_text("移除").clicked() {
                             remove = Some(i);
                         }
-                        if !app.exists() {
+                        if self.files.missing(app, ui.ctx()) {
                             theme::chip(ui, p.red, "文件不存在");
                         }
                     });
@@ -2214,11 +2418,11 @@ impl App {
         theme::card(ui, p, |ui| {
             let d = &mut self.draft.detect;
             theme::row(ui, p, "定时检测间隔", Some("网卡、地址或路由变化时还会立即检测"), |ui| {
-                ui.add(egui::DragValue::new(&mut d.interval_secs).range(5..=86400).suffix(" 秒"));
+                ui.add(number_input(&mut d.interval_secs, 5..=config::MAX_INTERVAL_SECS, " 秒"));
             });
             theme::hairline(ui, p);
             theme::row(ui, p, "单个服务超时", None, |ui| {
-                ui.add(egui::DragValue::new(&mut d.timeout_secs).range(1..=60).suffix(" 秒"));
+                ui.add(number_input(&mut d.timeout_secs, 1..=config::MAX_TIMEOUT_SECS, " 秒"));
             });
             theme::hairline(ui, p);
             theme::row(ui, p, "检测失败时", None, |ui| {
@@ -2232,7 +2436,7 @@ impl App {
             });
             theme::hairline(ui, p);
             theme::row(ui, p, "连续失败几次后执行", None, |ui| {
-                ui.add(egui::DragValue::new(&mut d.failure_threshold).range(1..=20).suffix(" 次"));
+                ui.add(number_input(&mut d.failure_threshold, 1..=20, " 次"));
             });
             theme::hairline(ui, p);
             theme::row(ui, p, "通过代理检测", Some("如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891"), |ui| {
@@ -2293,7 +2497,7 @@ impl App {
             });
             theme::hairline(ui, p);
             theme::row(ui, p, "网络变化防抖", None, |ui| {
-                ui.add(egui::DragValue::new(&mut b.debounce_ms).range(0..=30000).suffix(" 毫秒"));
+                ui.add(number_input(&mut b.debounce_ms, 0..=config::MAX_DEBOUNCE_MS, " 毫秒"));
             });
         });
 
@@ -2356,7 +2560,8 @@ impl App {
     /// 底部浮动保存栏：有未保存修改或刚保存时显示。
     fn save_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let dirty = self.dirty();
-        let recent = self.message.as_ref().filter(|m| m.2.elapsed() < Duration::from_secs(4) || !m.0).cloned();
+        // 成功的提示显示一会儿；出错的一直显示，直到下一次操作（保存后规则在重试时，见 poll_applying）
+        let recent = self.message.as_ref().filter(|m| m.2.elapsed() < MESSAGE_SHOWN || !m.0).cloned();
         let visible = dirty || recent.is_some();
         let t = theme::ease(ui.ctx(), egui::Id::unique("save-bar"), visible, 0.2);
         if !visible {
@@ -2396,10 +2601,21 @@ impl App {
                     }
                 });
             });
-        if recent.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        // 成功的提示到时候消失：那时再刷新一次。出错的提示不会自己消失，不用定时刷新
+        if let Some((true, _, at)) = &recent {
+            ui.ctx().request_repaint_after(MESSAGE_SHOWN.saturating_sub(at.elapsed()) + Duration::from_millis(20));
         }
     }
+}
+
+/// 保存栏上成功的提示显示多久。
+const MESSAGE_SHOWN: Duration = Duration::from_secs(4);
+
+/// 数值设置的输入框。拖动、输入时限制在 `range` 内（上限与配置文件的上限一致，见 `Config::from_raw`）；
+/// 已有的值不按范围改动：egui 默认每次绘制都把值夹到范围内，配置里有效、但在范围以外的值
+/// （例如手写的更短间隔）一打开页面就会被改掉，显示「有未保存的修改」，保存时被悄悄改写。
+fn number_input<'a, N: egui::emath::Numeric>(value: &'a mut N, range: std::ops::RangeInclusive<N>, suffix: &'static str) -> egui::DragValue<'a> {
+    egui::DragValue::new(value).range(range).clamp_existing_to_range(false).suffix(suffix)
 }
 
 fn fail_mode_text(m: FailMode) -> &'static str {
@@ -2513,6 +2729,7 @@ impl App {
         });
         let steps = self.park.hide(current, fullscreen, std::time::Instant::now());
         self.do_park_steps(ctx, steps);
+        self.hidden = true;
         ctx.request_repaint();
     }
 
@@ -2552,11 +2769,19 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Windows：窗口也可能不经过界面直接显示出来（再次启动程序时、托盘的兜底，见 tray::force_show）。
+        // 要在这一帧可能收起窗口之前看：收起的命令在这一帧画完后才执行
+        #[cfg(windows)]
+        if self.hidden && platform::window_shown(WINDOW_TITLE) {
+            self.hidden = false;
+        }
         self.poll_service_job();
         self.poll_netext(ctx);
         self.poll_applying();
         // macOS：连上后台服务后以服务里的配置为准（没有未保存的修改时）
         if let Some(raw) = self.backend.take_new_config() {
+            // 界面自己读配置文件时遇到的问题已经过时（服务的配置有问题时由服务报告，见 Backend::config_error）
+            self.load_error = None;
             if !self.dirty() && raw != self.applied {
                 self.set_applied(raw);
             }
@@ -2592,6 +2817,8 @@ impl eframe::App for App {
         if self.show_requested.swap(false, Ordering::SeqCst) {
             let steps = self.park.show(egui::ViewportCommand::center_on_screen(ctx));
             self.do_park_steps(ctx, steps);
+            // 这一帧就画出页面：显示窗口的命令在这一帧画完后才执行，窗口一出现就有内容
+            self.hidden = false;
             ctx.request_repaint();
         }
         // 点窗口的关闭按钮：隐藏到托盘，程序继续在后台保护
@@ -2603,6 +2830,11 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // 收在托盘 / 菜单栏里：不画页面，也就不取数据、不定时刷新。第一帧照常画：
+        // 启动时直接隐藏（--minimized）时，界面框架仍会先把画好的第一帧显示一下
+        if self.hidden && ctx.cumulative_frame_nr() > 0 {
+            return;
+        }
         if theme::center_glyphs(&ctx) {
             ctx.request_repaint();
         }
@@ -2702,12 +2934,21 @@ fn titlebar_drag_area(ui: &mut egui::Ui) {
     }
 }
 
-/// 从路径中取出不带扩展名（.exe / .app）的程序名（与运行平台无关）。
 /// 用系统默认方式打开链接（macOS 的 open，Windows 的 ShellExecute）。
 fn open_url(url: &str) {
+    if !url_allowed(url) {
+        log::warn!("不打开这个地址: {url}");
+        return;
+    }
     #[cfg(target_os = "macos")]
-    if let Err(e) = std::process::Command::new("/usr/bin/open").arg(url).spawn() {
-        log::warn!("无法打开 {url}: {e}");
+    {
+        let url = url.to_owned();
+        // 等 open 退出，不留下僵尸进程
+        std::thread::spawn(move || {
+            if let Err(e) = std::process::Command::new("/usr/bin/open").arg(&url).status() {
+                log::warn!("无法打开 {url}: {e}");
+            }
+        });
     }
     #[cfg(windows)]
     {
@@ -2715,13 +2956,17 @@ fn open_url(url: &str) {
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         let u: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
-        // 只打开 http(s) 链接，不把任意文字交给 ShellExecute
-        if url.starts_with("https://") || url.starts_with("http://") {
-            unsafe { ShellExecuteW(None, w!("open"), PCWSTR(u.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
-        }
+        unsafe { ShellExecuteW(None, w!("open"), PCWSTR(u.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     log::info!("打开 {url}");
+}
+
+/// [`open_url`] 只打开 https 链接（以及 macOS 系统设置里的页面），不把任意文字交给系统：
+/// 本地路径、其他协议会直接打开文件或启动程序，以「-」开头的文字会被 open 当成选项。
+/// 发布页、下载地址来自 GitHub 返回的发布信息。
+fn url_allowed(url: &str) -> bool {
+    url.starts_with("https://") || (cfg!(target_os = "macos") && url.starts_with("x-apple.systempreferences:"))
 }
 
 /// 已经通知过、还在待确认的浏览器（规范路径）；None 表示还没从状态文件载入。
@@ -2748,13 +2993,16 @@ fn notify_new_pending(s: &Status) {
         return;
     }
     *known = now;
-    let mut keys: Vec<String> = known.iter().cloned().collect();
-    keys.sort();
     drop(g);
     std::thread::spawn(move || {
-        let mut gs = auto::GuiState::load();
-        gs.notified_children = keys;
-        gs.save();
+        auto::GuiState::update(|gs| {
+            // 写入时的最新名单：几次变化接连写入时，不会用旧的名单覆盖新的
+            if let Some(known) = NOTIFIED_PENDING.lock().unwrap().as_ref() {
+                let mut keys: Vec<String> = known.iter().cloned().collect();
+                keys.sort();
+                gs.notified_children = keys;
+            }
+        });
         if new.is_empty() {
             return;
         }
@@ -2774,6 +3022,7 @@ fn notify_new_pending(s: &Status) {
     });
 }
 
+/// 从路径中取出不带扩展名（.exe / .app）的程序名（与运行平台无关）。
 fn exe_name(path: &str) -> String {
     let file = path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(path);
     match file.rsplit_once('.') {
@@ -2793,11 +3042,100 @@ fn shorten(s: &str, n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn exe_names() {
         assert_eq!(super::exe_name(r"C:\Program Files\App\app.EXE"), "app");
         assert_eq!(super::exe_name("/Applications/Google Chrome.app"), "Google Chrome");
         assert_eq!(super::exe_name("/Applications/Foo.app/"), "Foo");
         assert_eq!(super::exe_name("/usr/local/bin/curl"), "curl");
+    }
+
+    #[test]
+    fn number_input_keeps_valid_values_outside_its_range() {
+        // 配置里有效、但在输入框范围以外的值：打开页面时不会被改掉
+        let (mut low, mut high) = (2u64, 900u64);
+        egui::__run_test_ui(|ui| {
+            ui.add(number_input(&mut low, 5..=100, " 秒"));
+            ui.add(number_input(&mut high, 5..=100, " 秒"));
+        });
+        assert_eq!((low, high), (2, 900));
+        // 对照：egui 默认每次绘制都把值夹到范围内
+        let mut v = 2u64;
+        egui::__run_test_ui(|ui| {
+            ui.add(egui::DragValue::new(&mut v).range(5..=100));
+        });
+        assert_eq!(v, 5);
+    }
+
+    #[test]
+    fn gate_only_animates_while_checking() {
+        let base = Status { running: true, ..Default::default() };
+        assert!(route_state(&Status { checking: true, ..base.clone() }) == theme::Route::Checking);
+        // 检测失败、出口未知但还没有阻断（失败次数没到，或者设置为失败时放行）：静止
+        assert!(route_state(&base) == theme::Route::Unknown);
+        assert!(route_state(&Status { egress_ip: Some([203, 0, 113, 9].into()), ..base.clone() }) == theme::Route::Open);
+        assert!(route_state(&Status { blocked: true, per_app: true, checking: true, ..base.clone() }) == theme::Route::Closed);
+        assert!(route_state(&Status { blocked: true, ..base.clone() }) == theme::Route::Open, "没有拦截手段");
+        assert!(route_state(&Status::default()) == theme::Route::Closed);
+    }
+
+    #[test]
+    fn saved_config_is_followed_until_applied() {
+        let s = |v: u64| Status { running: true, config_version: v, ..Default::default() };
+        assert_eq!(applied_state(&s(3), 4), Applied::Pending);
+        assert_eq!(applied_state(&s(5), 4), Applied::Superseded);
+        assert_eq!(applied_state(&s(4), 4), Applied::Done);
+        let failed = Status { config_apply_error: Some("规则没能更新".into()), ..s(4) };
+        assert_eq!(applied_state(&failed, 4), Applied::ConfigFailed("规则没能更新".into()));
+        let switching = Status { apply_error: Some("放行未生效".into()), ..s(4) };
+        assert_eq!(applied_state(&switching, 4), Applied::SwitchFailed("放行未生效".into()));
+    }
+
+    #[test]
+    fn crashed_engine_is_not_shown_as_disconnected() {
+        let crashed = Status { backend_error: Some("引擎线程异常退出".into()), ..Default::default() };
+        // macOS 上没在运行、有错误是连不上后台服务
+        assert_eq!(engine_failed(&crashed), !cfg!(target_os = "macos"));
+        if engine_failed(&crashed) {
+            assert_eq!(tray_state(&crashed).shade, Shade::Amber);
+            assert_eq!(describe(&crashed, &Palette::LIGHT).0, "引擎已停止");
+        }
+        assert!(!engine_failed(&Status { running: true, backend_error: Some("模拟模式".into()), ..Default::default() }));
+        assert!(!engine_failed(&Status::default()));
+    }
+
+    #[test]
+    fn only_web_links_are_opened() {
+        assert!(url_allowed("https://github.com/RollingL/egress-guard/releases/latest"));
+        assert!(url_allowed(NETEXT_DOC));
+        for bad in ["http://example.com", "file:///Applications/Calculator.app", "/Applications/Calculator.app", "-a Calculator", r"C:\Windows\System32\calc.exe", ""] {
+            assert!(!url_allowed(bad), "{bad}");
+        }
+        assert_eq!(url_allowed("x-apple.systempreferences:com.apple.preference.security"), cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn missing_files_are_checked_in_the_background() {
+        let dir = std::env::temp_dir().join(format!("eg-file-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (present, absent) = (dir.join("a.exe"), dir.join("b.exe"));
+        std::fs::write(&present, b"").unwrap();
+        let ctx = egui::Context::default();
+        let files = FileCheck::default();
+        // 还没有结果时当作存在
+        assert!(!files.missing(&absent, &ctx));
+        assert!(!files.missing(&present, &ctx));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while files.known.lock().unwrap().values().any(|e| e.pending) {
+            assert!(Instant::now() < deadline, "后台检查没有结果");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(files.missing(&absent, &ctx));
+        assert!(!files.missing(&present, &ctx));
+        // 刚检查过：不再开始新的检查
+        assert!(files.known.lock().unwrap().values().all(|e| !e.pending));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
