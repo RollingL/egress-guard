@@ -9,7 +9,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +75,9 @@ pub struct EventLog {
     items: VecDeque<ConnEvent>,
     /// 文件里的行数（含无法解析的行），用来决定何时重写。
     file_lines: usize,
+    /// 文件末尾可能缺换行（上次写到一半中断，或者没能读到文件）：下一条记录先补一个换行，
+    /// 不能接在半截的行后面（那样两条都解析不了）。多出的空行读取时跳过。
+    unterminated: bool,
 }
 
 impl EventLog {
@@ -88,12 +91,21 @@ impl EventLog {
                 log::warn!("无法收紧连接记录的权限 {}: {e}", path.display());
             }
         }
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                me.file_lines += 1;
-                if let Ok(e) = serde_json::from_str::<ConnEvent>(line) {
-                    me.push_mem(e);
+        // 按字节读、逐行解析：个别行写坏（包括不是 UTF-8 的字节）只跳过那几行，其余的记录照常载入
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                me.unterminated = !bytes.is_empty() && !bytes.ends_with(b"\n");
+                for line in String::from_utf8_lossy(&bytes).lines().filter(|l| !l.trim().is_empty()) {
+                    me.file_lines += 1;
+                    if let Ok(e) = serde_json::from_str::<ConnEvent>(line) {
+                        me.push_mem(e);
+                    }
                 }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                me.unterminated = true;
+                log::warn!("无法读取连接记录 {}: {e}", path.display());
             }
         }
         me
@@ -119,10 +131,24 @@ impl EventLog {
         // 记录里有出口 IP 和时间：只让写入它的账户读（macOS 上是 root 后台服务，界面通过本地套接字读取）
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let r = opts.open(path).and_then(|mut f| writeln!(f, "{line}"));
+        // 连同换行一次写入（writeln! 分两次写，中间中断时下一条记录会接在这一行后面）
+        let mut data = String::with_capacity(line.len() + 2);
+        if self.unterminated {
+            data.push('\n');
+        }
+        data.push_str(&line);
+        data.push('\n');
+        let r = opts.open(path).and_then(|mut f| f.write_all(data.as_bytes()));
         match r {
-            Ok(()) => self.file_lines += 1,
-            Err(e) => log::warn!("无法写入连接记录 {}: {e}", path.display()),
+            Ok(()) => {
+                self.file_lines += 1;
+                self.unterminated = false;
+            }
+            Err(e) => {
+                // 可能写了一半
+                self.unterminated = true;
+                log::warn!("无法写入连接记录 {}: {e}", path.display());
+            }
         }
     }
 
@@ -139,6 +165,7 @@ impl EventLog {
             self.items.iter().filter_map(|e| serde_json::to_string(e).ok()).map(|l| l + "\n").collect();
         crate::config::write_atomic(path, text.as_bytes(), Some(true))?;
         self.file_lines = self.items.len();
+        self.unterminated = false;
         Ok(())
     }
 
@@ -162,9 +189,15 @@ fn global() -> &'static Mutex<EventLog> {
     LOG.get_or_init(|| Mutex::new(EventLog::default()))
 }
 
+/// 取全局记录本。别的线程拿着锁时 panic 过也照常使用：[`record`] 在引擎线程里调用，
+/// 不能因为别处的一次 panic 让引擎跟着停下。
+fn lock() -> MutexGuard<'static, EventLog> {
+    global().lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// 指定记录文件（程序启动时调用一次）。之前记在内存里的会一并写入。
 pub fn init(path: &Path) {
-    let mut g = global().lock().unwrap();
+    let mut g = lock();
     let pending: Vec<ConnEvent> = g.items.drain(..).collect();
     *g = EventLog::open(path);
     for e in pending {
@@ -175,7 +208,7 @@ pub fn init(path: &Path) {
 pub fn record(e: ConnEvent) {
     #[cfg(test)]
     TEST_RECORDED.with(|r| r.borrow_mut().push(e.clone()));
-    global().lock().unwrap().record(e);
+    lock().record(e);
 }
 
 #[cfg(test)]
@@ -185,11 +218,11 @@ thread_local! {
 }
 
 pub fn recent() -> Vec<ConnEvent> {
-    global().lock().unwrap().recent()
+    lock().recent()
 }
 
 pub fn clear() -> anyhow::Result<()> {
-    global().lock().unwrap().clear()
+    lock().clear()
 }
 
 #[cfg(test)]
@@ -236,6 +269,41 @@ mod tests {
         l.items.push_back(ConnEvent::now(Kind::Block, "x"));
         assert!(l.clear().is_err());
         assert_eq!(l.recent().len(), 1);
+    }
+
+    /// 文件里有写坏的行（包括不是 UTF-8 的字节）、最后一行缺换行（写到一半中断）：其余记录照常载入，
+    /// 新记录另起一行，不会和半截的行接在一起。
+    #[test]
+    fn damaged_file_keeps_other_records() {
+        let path = std::env::temp_dir().join(format!("eg-events-damaged-{}.jsonl", std::process::id()));
+        let line = |reason: &str| serde_json::to_string(&ConnEvent::now(Kind::Block, reason)).unwrap();
+        let mut bytes = format!("{}\n", line("first")).into_bytes();
+        bytes.extend_from_slice(b"{\"time\":\"t\",\"kind\":\"block\",\"reason\":\"\xff\"}\ngarbage\n");
+        bytes.extend_from_slice(line("last").as_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let reasons = |l: &EventLog| l.recent().into_iter().map(|e| e.reason).collect::<Vec<_>>();
+        let mut l = EventLog::open(&path);
+        assert_eq!(reasons(&l), vec!["first", "\u{fffd}", "last"]);
+        l.record(ConnEvent::now(Kind::Restore, "next"));
+        l.record(ConnEvent::now(Kind::Restore, "after"));
+        assert_eq!(reasons(&EventLog::open(&path)), vec!["first", "\u{fffd}", "last", "next", "after"]);
+        let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        assert!(!text.contains("}{") && !text.contains("\n\n") && text.ends_with("}\n"), "{text}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 别的线程拿着全局记录本的锁时 panic 过：照常记录和读取（引擎线程里记录时不会因此停下）。
+    #[test]
+    fn poisoned_global_lock_still_works() {
+        let _ = std::thread::spawn(|| {
+            let _g = lock();
+            panic!("测试：拿着连接记录的锁时 panic");
+        })
+        .join();
+        assert!(global().is_poisoned());
+        record(ConnEvent::now(Kind::Leak, "poisoned-lock-test"));
+        assert!(recent().iter().any(|e| e.reason == "poisoned-lock-test"));
+        global().clear_poison();
     }
 
     #[cfg(unix)]
