@@ -105,8 +105,14 @@ pub fn lock_interfaces(present: &[String], exclude: &[String]) -> Vec<String> {
 ///    「目的地不可达 / 包太大」ICMP 报错（放行的连接靠它们调整包的大小，只进不出）；
 /// 2. 放行名单里的远端地址（可选加上局域网），双向各一条，不建立状态：开锁之前就连着的 VPN 连接不会被切断；
 /// 3. 放行这些账户的程序往外发起的 TCP / UDP 连接（pf 按套接字属于哪个账户来认，分不清具体的程序）。
-///    只放行往外发起的，回来的包靠状态放行（`keep state`）：别人从物理网卡连进来、连到这些账户的程序
-///    （例如 root 名下的远程登录）仍然被拦。装上规则之前就连着的 TCP 连接没有状态，会断开重连一次；
+///    别人从物理网卡连进来、连到这些账户的程序（例如 root 名下的远程登录）仍然被拦：
+///    - TCP 不记连接（`no state`），每个包都按账户认：出去的都放行，进来的只放行带 ACK 或 RST 的
+///      （已有连接的回包、对方的重置），不带 ACK 的 SYN（新连进来的连接）进不来。
+///      不用 `keep state`，是因为网卡突然断开、换网（拔网线切到 Wi-Fi）、代理内核重启时，连接来不及
+///      正常收尾，pf 的状态会以「已建立」留 24 小时（`tcp.established`）。系统分配本地端口是按顺序往上数的，
+///      之后连同一台服务器、同一个端口的新连接一旦用到旧状态占着的端口，pf 认为序号对不上，悄悄丢掉握手包，
+///      程序等满超时才报错（代理内核：`dial tcp …: i/o timeout`）。代理连自己的服务器正是这种情况；
+///    - UDP 只放行往外发起的，回来的包靠状态放行（UDP 的状态不核对序号，留下旧状态也不会丢包）；
 /// 4. 其余出去的流量立即拒绝（`block return`：程序马上得到「连不上」，而不是一直等到超时），
 ///    进来的全部丢弃。
 ///
@@ -152,7 +158,9 @@ pub fn render_lock(policy: &LeakLockPolicy, ifaces: &[String], uids: &[u32], use
             line(&format!("pass in quick on {on} from <{LOCK_TABLE}> to any no state"));
         }
         if !uids.is_empty() {
-            line(&format!("pass out quick on {on} {af}proto tcp from any to any user {{ {users} }} flags S/SA keep state"));
+            line(&format!("pass out quick on {on} {af}proto tcp from any to any user {{ {users} }} no state"));
+            line(&format!("pass in quick on {on} {af}proto tcp from any to any user {{ {users} }} flags A/A no state"));
+            line(&format!("pass in quick on {on} {af}proto tcp from any to any user {{ {users} }} flags R/R no state"));
             line(&format!("pass out quick on {on} {af}proto udp from any to any user {{ {users} }} keep state"));
         }
         line(&format!("block return out quick on {on} all"));
@@ -200,6 +208,17 @@ pub fn render(policy: &BlockAllPolicy) -> String {
     line("block drop out quick all");
     line("block drop in quick all");
     s
+}
+
+/// 从 `pfctl -k` 的输出中取出清掉的状态数（"killed 3 states from 1 sources and 0 destinations"）。
+pub fn parse_killed(output: &str) -> usize {
+    output
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            (w.next()? == "killed").then(|| w.next()?.parse::<usize>().ok()).flatten()
+        })
+        .sum()
 }
 
 /// 从 `pfctl -E` 的输出中取出启用令牌（"Token : 1234…"）。
@@ -389,27 +408,36 @@ mod tests {
     }
 
     #[test]
-    fn lock_passes_listed_accounts_outbound_only() {
+    fn lock_passes_listed_accounts_without_tcp_state() {
         let ifaces = names(&["en0", "en1"]);
-        // 放行 root（代理内核）：名单可以是空的，代理自己连服务器、按分流规则直连都靠这两条
+        // 放行 root（代理内核）：名单可以是空的，代理自己连服务器、按分流规则直连都靠这几条
         let text = render_lock(&LeakLockPolicy::default(), &ifaces, &[0], true);
         for iface in ["en0", "en1"] {
             let rules = block_of(&text, iface);
             let n = rules.len();
-            assert_eq!(rules[n - 4], format!("pass out quick on {iface} proto tcp from any to any user {{ 0 }} flags S/SA keep state"));
+            assert_eq!(rules[n - 6], format!("pass out quick on {iface} proto tcp from any to any user {{ 0 }} no state"));
+            assert_eq!(rules[n - 5], format!("pass in quick on {iface} proto tcp from any to any user {{ 0 }} flags A/A no state"));
+            assert_eq!(rules[n - 4], format!("pass in quick on {iface} proto tcp from any to any user {{ 0 }} flags R/R no state"));
             assert_eq!(rules[n - 3], format!("pass out quick on {iface} proto udp from any to any user {{ 0 }} keep state"));
             assert_eq!(rules[n - 2], format!("block return out quick on {iface} all"));
             assert_eq!(rules[n - 1], format!("block drop in quick on {iface} all"));
-            // 只放行往外发起的：没有按账户放行进来的规则，别人连不进这些账户的程序
-            assert!(!rules.iter().any(|l| l.starts_with("pass in") && l.contains("user")), "{text}");
+            // TCP 不记连接：换网、代理重启后留下的旧状态会让同一端口的新连接握手包被丢掉
+            assert!(!rules.iter().any(|l| l.contains("proto tcp") && l.contains("keep state")), "{text}");
+            // 进来的只放行带 ACK 或 RST 的（已有连接的回包），不带 ACK 的 SYN 进不来：别人连不进这些账户的程序
+            let ins: Vec<&str> = rules.iter().copied().filter(|l| l.starts_with("pass in") && l.contains("user")).collect();
+            assert_eq!(ins.len(), 2, "{text}");
+            assert!(ins.iter().all(|l| l.contains("proto tcp") && (l.contains("flags A/A") || l.contains("flags R/R"))), "{text}");
+            // UDP 只放行往外发起的
+            assert!(!rules.iter().any(|l| l.starts_with("pass in") && l.contains("proto udp") && l.contains("user")));
         }
         // 多个账户写在同一条里
         let two = render_lock(&LeakLockPolicy::default(), &ifaces, &[0, 501], true);
-        assert!(two.contains("user { 0, 501 } flags S/SA keep state"), "{two}");
-        // 「始终阻断 IPv6」时这些账户只放行 IPv4：两条都限定 inet，IPv6 落到后面的兜底拦截
+        assert!(two.contains("user { 0, 501 } no state"), "{two}");
+        assert!(two.contains("user { 0, 501 } flags A/A no state"), "{two}");
+        // 「始终阻断 IPv6」时这些账户只放行 IPv4：全部限定 inet，IPv6 落到后面的兜底拦截
         let v4 = render_lock(&LeakLockPolicy::default(), &ifaces, &[0], false);
         let users: Vec<&str> = v4.lines().filter(|l| l.contains("user")).collect();
-        assert_eq!(users.len(), 4);
+        assert_eq!(users.len(), 8);
         assert!(users.iter().all(|l| l.contains(" inet proto ")), "{v4}");
         assert!(text.lines().filter(|l| l.contains("user")).all(|l| !l.contains("inet")));
     }
@@ -446,6 +474,9 @@ mod tests {
     fn token_and_anchor() {
         assert_eq!(parse_token("No ALTQ support in kernel\npf enabled\nToken : 13951471871829225487\n").as_deref(), Some("13951471871829225487"));
         assert_eq!(parse_token("pf enabled\n"), None);
+        assert_eq!(parse_killed("killed 136 states from 1 sources and 0 destinations\n"), 136);
+        assert_eq!(parse_killed("No ALTQ support in kernel\nALTQ related functions disabled\nkilled 0 states from 1 sources and 0 destinations\n"), 0);
+        assert_eq!(parse_killed(""), 0);
         let main = "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n";
         assert!(has_apple_anchor(main));
         assert!(!has_apple_anchor("scrub-anchor \"com.apple/*\" all fragment reassemble\n"));

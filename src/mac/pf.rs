@@ -10,7 +10,7 @@
 //! - 防泄露锁（见 `leaklock`）开着时，不管阻断还是放行，锚点最前面都装着锁的规则（`pfrules::render_lock`），
 //!   后面再接上面两种规则之一（或者什么都不接）。锁住的是全部物理网卡（en0、en1 …，见 `pfrules::lock_interfaces`）；
 //!   网卡有增减时按现在的网卡核对一次。与其他规则一样，退出时清空，异常退出后规则留在 pf 里（继续锁着），
-//!   服务重启后原子替换。
+//!   服务重启后原子替换。装上锁时清掉这些网卡上 pf 记着的旧连接状态（见 `kill_lock_states`）。
 //! - pf 只能按地址/端口/用户过滤，**不能按应用**区分：受控应用由网络扩展负责（见 `mac::firewall`），
 //!   例外程序在这里不生效。防泄露锁要放行代理程序时按账户放行（`allow_users`，通常是 root）；
 //!   为了让用户知道代理内核以哪个账户运行，这里会查出是哪个程序建了现在连着的 utun 虚拟网卡。
@@ -289,11 +289,38 @@ impl PfFirewall {
                 log::info!("防泄露锁已解除");
             } else {
                 log::info!("防泄露锁覆盖的网卡：{}", ifaces.join("、"));
+                // 刚装上锁（服务启动、刚打开锁）：清掉这些网卡上 pf 记着的旧连接状态（见 kill_lock_states）
+                if self.lock_ifaces.is_empty() {
+                    kill_lock_states(&ifaces);
+                }
             }
             self.lock_ifaces = ifaces;
         }
         log::info!("pf 规则已生效：{}", what.join("；"));
         Ok(())
+    }
+}
+
+/// 清掉锁住的网卡上 pf 记着的连接状态（只清这些网卡上的，VPN / TUN 虚拟网卡上的不动）。
+///
+/// 0.9.18 及更早的版本放行账户（root）的 TCP 时会记状态。网卡突然断开、换网、代理内核重启时连接来不及收尾，
+/// 状态以「已建立」留 24 小时；同一服务器、同一端口的新连接用到它占着的本地端口时握手包会被丢掉
+/// （见 `pfrules::render_lock`）。现在的锁规则不再给这些 TCP 记状态，装上锁时把留下的清掉。
+/// 清掉之后，放行的连接照样按规则放行，不会断开；名单外的、开锁前就连着的连接本来就该被锁住。
+/// 失败只记日志：不影响锁本身。
+fn kill_lock_states(ifaces: &[String]) {
+    let present: Vec<String> = present_interfaces().into_iter().map(|i| i.name).collect();
+    let mut killed = 0;
+    for name in ifaces.iter().filter(|n| present.contains(n)) {
+        for all in ["0.0.0.0/0", "::/0"] {
+            match pfctl(&["-i", name, "-k", all], None) {
+                Ok(out) => killed += pfrules::parse_killed(&out),
+                Err(e) => log::warn!("清理 {name} 上的 pf 连接状态失败: {e:#}"),
+            }
+        }
+    }
+    if killed > 0 {
+        log::info!("防泄露锁：清掉了物理网卡上 {killed} 条旧的连接状态");
     }
 }
 
