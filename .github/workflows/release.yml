@@ -1,7 +1,9 @@
 name: 发布
 
-# 合并到 main 后，如果 Cargo.toml 里的版本还没有发布过，先对同一个提交跑一遍完整的 CI（ci.yml），
+# 合并到 main 后，如果 Cargo.toml 里的版本还没有发布过，先确认这份代码跑过完整的 CI（ci.yml），
 # 通过后构建 Windows、macOS 两个安装包，创建 GitHub Release（标签 v<版本>）。
+# 代码（提交的目录树）与某次已经通过的 CI 完全相同时（通常是合并前 PR 上的那次），不再重跑一遍；
+# 否则先对这个提交跑一遍完整的 CI。发布失败或被取消时，release-retry.yml 会自动重跑一次失败的作业。
 # 界面的「检查更新」读取的就是这里的最新发布。也可以在 Actions 页面手动运行（只能针对 main）。
 
 on:
@@ -22,9 +24,14 @@ jobs:
     # 手动运行也只发布 main 上的提交
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # actions: read 用来查以前的 CI 结果
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.v.outputs.version }}
       release: ${{ steps.v.outputs.release }}
+      tested: ${{ steps.t.outputs.tested }}
     steps:
       - uses: actions/checkout@v4
       - id: v
@@ -63,17 +70,41 @@ jobs:
           fi
           echo "将发布 v$V"
           echo "release=true" >> "$GITHUB_OUTPUT"
+      # 同一份代码已经通过 CI 就不再重跑：比较的是目录树（包括工作流文件本身），不是提交号。
+      # PR 分支已经包含最新的 main 时，合并提交的目录树与 PR 最后一个提交的完全相同。
+      # 查询出错一律当作「没测过」，退回到重跑完整的 CI
+      - id: t
+        if: steps.v.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          tree=$(git rev-parse 'HEAD^{tree}')
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?status=success&per_page=30" \
+            --jq '.workflow_runs[] | "\(.id) \(.head_sha)"' 2>/dev/null) || runs=""
+          while read -r id sha; do
+            [[ -n "$sha" ]] || continue
+            t=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$sha" --jq .tree.sha 2>/dev/null) || continue
+            if [[ "$t" == "$tree" ]]; then
+              echo "同一份代码已经通过了 CI：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id ，不再重跑"
+              echo "tested=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done <<<"$runs"
+          echo "没有找到对这份代码通过的 CI，发布前先跑一遍"
+          echo "tested=false" >> "$GITHUB_OUTPUT"
 
   ci:
     name: 发布前的完整测试
     needs: check
-    if: needs.check.outputs.release == 'true'
+    if: needs.check.outputs.release == 'true' && needs.check.outputs.tested != 'true'
     uses: ./.github/workflows/ci.yml
 
   windows:
     name: Windows 安装包
     needs: [check, ci]
-    if: needs.check.outputs.release == 'true'
+    # 跳过了重复的 CI（skipped）也照常打包；CI 失败或被取消则不打包
+    if: ${{ !cancelled() && needs.check.outputs.release == 'true' && (needs.ci.result == 'success' || needs.ci.result == 'skipped') }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -113,7 +144,8 @@ jobs:
   macos:
     name: macOS 安装包
     needs: [check, ci]
-    if: needs.check.outputs.release == 'true'
+    # 跳过了重复的 CI（skipped）也照常打包；CI 失败或被取消则不打包
+    if: ${{ !cancelled() && needs.check.outputs.release == 'true' && (needs.ci.result == 'success' || needs.ci.result == 'skipped') }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -154,7 +186,7 @@ jobs:
   release:
     name: 创建 GitHub Release
     needs: [check, ci, windows, macos]
-    if: needs.check.outputs.release == 'true'
+    if: ${{ !cancelled() && needs.check.outputs.release == 'true' && needs.windows.result == 'success' && needs.macos.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -243,7 +243,7 @@ sudo grep -q '"kind":"block"' "$LOG" && echo "OK：有阻断记录" || fail "连
 sudo grep -q '"kind":"restore"' "$LOG" && echo "OK：有恢复记录" || fail "连接记录里没有恢复"
 
 step "防泄露锁：物理网卡上只放行名单里的地址，VPN 虚拟网卡不受影响"
-# 锁住期间 runner 自己也连不上 GitHub：检查结果先存进变量，解锁后再统一打印和判断，锁住的时间尽量短
+# 锁住期间 runner 新开的连接也出不去：检查结果先存进变量，解锁后再统一打印和判断，锁住的时间尽量短
 NIC=$(route -n get default | awk '/interface:/{print $2}')
 PROBE="$PWD/scripts/macos/utun-probe.py"
 # 连接测试：输出「curl 退出码 耗时秒」
@@ -276,6 +276,27 @@ PY
 # 以指定账户连接，输出 curl 的退出码
 as_user() { sudo -u "$1" curl -sS -m 8 -o /dev/null "$2" 2>/dev/null; echo $?; }
 V6_BASE=$(v6out sudo)
+# runner 和 GitHub 之间的地址：锁住期间也放行。整段要锁一两分钟，runner 和 GitHub 断联太久，
+# 作业会被当成失联取消（0.9.17、0.9.19 发布时都出现过）。取本机已建立的 TCP 连接的对端（本工具自己的连接除外，
+# 否则出口检测可能连着检测服务、被一起放行），再加上 runner 常连的几个域名当前解析到的地址；
+# 避开测试用的 1.0.0.1、1.1.1.1、8.8.8.8 和本机地址
+RUNNER_IPS=$( { sudo lsof -nP -iTCP -sTCP:ESTABLISHED -Fcn 2>/dev/null | awk '
+    /^c/ { cmd = substr($0, 2) }
+    /^n/ && cmd !~ /^egress/ && match($0, /->[0-9.]+:[0-9]+$/) { a = substr($0, RSTART + 2, RLENGTH - 2); sub(/:[0-9]+$/, "", a); print a }'
+  python3 - <<'PY' 2>/dev/null
+import socket
+for h in ("broker.actions.githubusercontent.com", "pipelines.actions.githubusercontent.com",
+          "results-receiver.actions.githubusercontent.com", "github.com", "api.github.com"):
+    try:
+        for a in socket.getaddrinfo(h, 443, socket.AF_INET, socket.SOCK_STREAM):
+            print(a[4][0])
+    except OSError:
+        pass
+PY
+} | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -vE '^(1\.0\.0\.1|1\.1\.1\.1|8\.8\.8\.8|127\..*)$' | sort -u || true)
+RUNNER_LIST=""
+for ip in $RUNNER_IPS; do RUNNER_LIST+=", \"$ip\""; done
+echo "锁住期间放行 runner 和 GitHub 的地址：${RUNNER_IPS:-（没找到）}" | tr '\n' ' '; echo
 echo "默认路由走 ${NIC}；开锁前虚拟网卡：$(sudo "$PROBE")；开锁前 IPv6 出站：$V6_BASE"
 # 旧版本（0.9.18 及更早）放行 root 的 TCP 时记状态，换网、代理重启后留下的旧状态会让同一端口的新连接握手失败。
 # 装上锁时应清掉物理网卡上的旧状态、不动其他网卡上的：用一个排在本工具锚点前面的临时锚点，
@@ -309,7 +330,7 @@ interval_secs = 10
 appearance = "light"
 [leak_lock]
 enabled = true
-allow_remote = ["1.1.1.1"]
+allow_remote = ["1.1.1.1"${RUNNER_LIST}]
 TOML
 "$CLI" apply /tmp/eg.toml || fail "apply 失败"
 wait_for "(s.get('leak_lock') or {}).get('locked') and not s['leak_lock'].get('error')" 20 || fail "防泄露锁没有生效"
@@ -339,6 +360,7 @@ appearance = "light"
 [leak_lock]
 enabled = true
 allow_users = ["root"]
+allow_remote = [${RUNNER_LIST#, }]
 TOML
 "$CLI" apply /tmp/eg.toml || fail "apply 失败"
 for _ in $(seq 1 15); do
@@ -377,7 +399,7 @@ allow_dns = true
 allow_remote = ["1.0.0.1"]
 [leak_lock]
 enabled = true
-allow_remote = ["1.1.1.1"]
+allow_remote = ["1.1.1.1"${RUNNER_LIST}]
 TOML
 "$CLI" apply /tmp/eg.toml || fail "apply 失败"
 wait_for "s.get('blocked') and s.get('block_all')" 30; B_STATE=$?
