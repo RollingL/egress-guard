@@ -162,13 +162,14 @@ struct SystemFonts {
 fn system_fonts() -> SystemFonts {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
     let fonts_dir = std::path::Path::new(&windir).join("Fonts");
-    let read = |names: &[&str]| names.iter().find_map(|n| font_file(&fonts_dir.join(n)));
-    // msyh.ttc 的第 2 个字形是 Microsoft YaHei UI：行距更紧凑，专为界面设计
+    let read = |cands: &[(&str, u32)]| cands.iter().find_map(|(n, i)| font_file(&fonts_dir.join(n)).map(|b| (b, *i)));
+    // msyh.ttc 的第 2 个字形是 Microsoft YaHei UI：行距更紧凑，专为界面设计。
+    // 备选的字体文件只有一个字形（宋体的 ttc 里第 2 个是新宋体），都用第 1 个
     let ui = if cfg!(windows) { 1 } else { 0 };
     SystemFonts {
-        regular: read(&["msyh.ttc", "msyh.ttf", "Deng.ttf", "simhei.ttf", "simsun.ttc"]).map(|b| (b, ui)),
-        bold: read(&["msyhbd.ttc", "msyhbd.ttf", "Dengb.ttf"]).map(|b| (b, ui)),
-        mono: read(&["consola.ttf"]).map(|b| (b, 0)),
+        regular: read(&[("msyh.ttc", ui), ("msyh.ttf", 0), ("Deng.ttf", 0), ("simhei.ttf", 0), ("simsun.ttc", 0)]),
+        bold: read(&[("msyhbd.ttc", ui), ("msyhbd.ttf", 0), ("Dengb.ttf", 0)]),
+        mono: read(&[("consola.ttf", 0)]),
     }
 }
 
@@ -194,8 +195,9 @@ fn system_fonts() -> SystemFonts {
 ///
 /// macOS 的冬青黑体（23.5 MB）常规、粗体在同一个文件里，以前每次都把整个文件复制进内存：
 /// 界面常驻两份，刚启动的一两分钟里（首帧居中字形时又读了一遍）是四份，占了界面内存的一大半。
-/// Unix（macOS）上改为只读映射：用到哪部分系统读哪部分，这些页面属于文件、系统随时可以丢掉再读，
-/// 不算进程序的内存；映射不了时退回读入内存。系统字体在只读的系统卷上，运行中不会被改写。
+/// 改为只读映射（macOS、Windows；Windows 的微软雅黑常规、粗体两个文件共约 35 MB）：用到哪部分系统读哪部分，
+/// 这些页面属于文件、系统随时可以丢掉再读，不算进程序的内存；映射不了时退回读入内存。
+/// 系统字体运行中不会被改写（macOS 上在只读的系统卷上；Windows 上字体目录只有系统能改，映射着的文件也不能被替换）。
 fn font_file(path: &Path) -> Option<Blob> {
     static FILES: OnceLock<Mutex<HashMap<PathBuf, Blob>>> = OnceLock::new();
     let mut files = FILES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
@@ -208,7 +210,7 @@ fn font_file(path: &Path) -> Option<Blob> {
 }
 
 fn open_font_file(path: &Path) -> Option<Blob> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let file = std::fs::File::open(path).ok()?;
         match mapped::Mapped::new(&file) {
@@ -261,6 +263,74 @@ mod mapped {
             // SAFETY: 与 new 里的 mmap 一一对应。
             unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len) };
         }
+    }
+}
+
+#[cfg(windows)]
+mod mapped {
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::NonNull;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY,
+    };
+
+    /// 只读映射的整个文件，最后一个引用释放时解除映射。
+    pub struct Mapped {
+        ptr: NonNull<u8>,
+        len: usize,
+    }
+
+    // 只读映射：本进程不会改写这段内存，可以在线程间共享。
+    unsafe impl Send for Mapped {}
+    unsafe impl Sync for Mapped {}
+
+    impl Mapped {
+        pub fn new(file: &std::fs::File) -> Option<Self> {
+            let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+            if len == 0 {
+                return None;
+            }
+            // SAFETY: 文件句柄在调用期间有效；映射整个文件、只读。视图建好后映射对象（和文件）都可以关闭，
+            // 视图仍然有效（与 unix 上关闭 fd 相同）。
+            unsafe {
+                let mapping = CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READONLY, 0, 0, PCWSTR::null()).ok()?;
+                let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len);
+                let _ = CloseHandle(mapping);
+                Some(Mapped { ptr: NonNull::new(view.Value.cast())?, len })
+            }
+        }
+    }
+
+    impl AsRef<[u8]> for Mapped {
+        fn as_ref(&self) -> &[u8] {
+            // SAFETY: ptr/len 来自成功的 MapViewOfFile，视图在 self 存活期间一直有效。
+            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        }
+    }
+
+    impl Drop for Mapped {
+        fn drop(&mut self) {
+            // SAFETY: 与 new 里的 MapViewOfFile 一一对应。
+            let _ = unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.ptr.as_ptr().cast() }) };
+        }
+    }
+}
+
+/// 字体文件里能用的字形序号。只有字体集（.ttc）里才有第 2 个以后的字形：序号超出范围时
+/// egui 解析字体会直接 panic（程序打不开），这时退回第 1 个字形。
+fn face_index(bytes: &[u8], wanted: u32) -> u32 {
+    let faces = match bytes.get(..12) {
+        // 字体集的文件头：「ttcf」、版本号（2 + 2 字节）、字形数（4 字节，大端）
+        Some(h) if h.starts_with(b"ttcf") => u32::from_be_bytes([h[8], h[9], h[10], h[11]]),
+        _ => 1,
+    };
+    if wanted < faces {
+        wanted
+    } else {
+        0
     }
 }
 
@@ -319,7 +389,10 @@ fn load_fonts(ctx: &egui::Context, regular_offset: f32, bold_offset: f32) {
     let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
 
     let SystemFonts { regular, bold: bold_font, mono } = system_fonts();
-    let ui_face = |(bytes, index): Face| egui::FontData::from_blob(bytes, index);
+    let ui_face = |(bytes, index): Face| {
+        let index = face_index((*bytes).as_ref(), index);
+        egui::FontData::from_blob(bytes, index)
+    };
     let shifted = |mut d: egui::FontData, factor: f32| {
         d.tweak.y_offset_factor = factor;
         d
@@ -995,11 +1068,36 @@ mod tests {
         let bytes: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let a = font_file(&path).expect("第一次打开");
-        // 文件被删掉后仍然用同一份（不会再去读文件），内容不变
-        std::fs::remove_file(&path).unwrap();
+        // 文件被删掉后仍然用同一份（不会再去读文件），内容不变。
+        // Windows 上映射着的文件删不掉（程序退出、解除映射以后才能删）
+        let removed = std::fs::remove_file(&path).is_ok();
+        assert!(removed || cfg!(windows), "删除测试文件");
         let b = font_file(&path).expect("第二次应来自缓存");
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!((*a).as_ref(), &bytes[..]);
+    }
+
+    #[test]
+    fn face_index_only_picks_faces_that_exist() {
+        let ttc = |faces: u32| {
+            let mut v = b"ttcf\0\x02\0\0".to_vec();
+            v.extend(faces.to_be_bytes());
+            v.extend([0u8; 8]);
+            v
+        };
+        assert_eq!(face_index(&ttc(2), 1), 1);
+        assert_eq!(face_index(&ttc(2), 0), 0);
+        assert_eq!(face_index(&ttc(1), 1), 0);
+        assert_eq!(face_index(&ttc(0), 1), 0);
+        // 普通的 ttf / otf 只有一个字形
+        assert_eq!(face_index(b"\0\x01\0\0\0\x12\x01\0\0\x04\0\x20", 1), 0);
+        assert_eq!(face_index(b"OTTO\0\x0b\0\x80\0\x03\0\x30", 1), 0);
+        assert_eq!(face_index(b"", 1), 0);
+        // egui 自带的字体（单个字形）按第 2 个字形加载时不会出错
+        let fonts = egui::FontDefinitions::default();
+        for data in fonts.font_data.values() {
+            assert_eq!(face_index(data.bytes(), 1), 0);
+        }
     }
 
     #[test]
