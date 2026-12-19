@@ -131,6 +131,33 @@ fn create_default(path: &Path) -> Result<Config> {
     Ok(cfg)
 }
 
+/// 配置版本的起点：现在的毫秒时间戳。服务重启后分配的版本也比重启前的大，界面、命令行不会一直等一个
+/// 新服务永远到不了的旧版本号（以前每次启动都从 0 数起）。
+fn version_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_millis() as u64)
+}
+
+/// 把可以同时打开的文件数（软限制）提高到 4096（不超过硬限制）：launchd 默认只给 256，
+/// 界面连接（每个占两个）、pfctl 的管道、检测的网络连接都要占用。
+fn raise_nofile_limit() {
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: 只读写这个结构体
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+            return;
+        }
+        let want = lim.rlim_max.min(4096);
+        if lim.rlim_cur < want {
+            lim.rlim_cur = want;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
+                log::debug!("无法提高文件描述符上限: {}", std::io::Error::last_os_error());
+            }
+        }
+    }
+}
+
 fn listener(socket: &Path) -> Result<std::os::unix::net::UnixListener> {
     #[cfg(target_os = "macos")]
     if let Some(l) = crate::mac::service::launchd_listener()? {
@@ -141,6 +168,7 @@ fn listener(socket: &Path) -> Result<std::os::unix::net::UnixListener> {
 
 /// 运行后台服务，直到收到 SIGTERM/SIGINT 或界面请求退出。
 pub fn run(opts: Options) -> Result<()> {
+    raise_nofile_limit();
     let saved_as = |broken: &Option<std::path::PathBuf>| match broken {
         Some(b) => format!("原文件已另存为 {}。", b.display()),
         None => String::new(),
@@ -177,13 +205,16 @@ pub fn run(opts: Options) -> Result<()> {
     let learned = crate::learned_file(&opts.config_path);
     crate::eventlog::init(&crate::events_file(&opts.config_path));
     let handle = engine::spawn(cfg.clone(), opts.dry_run, false, Some(learned), reporter);
+    // 启动时读到的配置就是这个版本；之后保存的从它往上数
+    let seed = version_seed();
+    handle.send(Event::ConfigVersion(seed));
     let daemon = Arc::new(Daemon {
         tx: Mutex::new(handle.sender()),
         config_path: opts.config_path.clone(),
         log_path: opts.log_path.clone(),
         raw: Mutex::new(cfg.to_raw()),
         config_error: Mutex::new(load_error),
-        commit: Mutex::new(0),
+        commit: Mutex::new(seed),
     });
     ipc::serve(listener, daemon, hub);
     // 告诉网络扩展服务在运行。扩展只在这个文件存在时才连接套接字，
@@ -201,8 +232,15 @@ pub fn run(opts: Options) -> Result<()> {
     }
     log::info!("后台服务 {} 已启动", env!("CARGO_PKG_VERSION"));
     let r = handle.join();
-    let _ = std::fs::remove_file(&marker);
-    log::info!("后台服务退出");
+    match &r {
+        // 正常退出（规则已经清掉）：告诉网络扩展服务不在了，不要再连
+        Ok(()) => {
+            let _ = std::fs::remove_file(&marker);
+            log::info!("后台服务退出");
+        }
+        // 引擎异常退出：规则保持不变，标记文件留着，launchd 重启服务后扩展照常重连
+        Err(e) => log::error!("后台服务异常退出，稍后由 launchd 重启: {e:#}"),
+    }
     r
 }
 

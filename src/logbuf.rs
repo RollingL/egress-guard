@@ -4,7 +4,8 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
@@ -14,22 +15,54 @@ const MAX_LINES: usize = 500;
 /// 后台服务可能几个月不重启，以前日志文件只增不减。
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
+/// 日志文件建不起来时，隔这么久再试一次。
+const REOPEN_INTERVAL: Duration = Duration::from_secs(60);
+
 /// 日志文件及已写入的字节数。
 struct FileSink {
     path: PathBuf,
     file: Option<File>,
     written: u64,
     limit: u64,
+    /// 日志文件建不起来（例如目录暂时不可写）时，下次再试的时刻。
+    retry_at: Option<Instant>,
+}
+
+/// 新建一个空的日志文件。Unix：不跟随符号链接（root 运行的后台服务写在 /Library/Logs，
+/// 不能被别人预先放的链接引到别的文件上去）；同名的文件或链接已经存在时删掉再建一次。
+#[cfg(unix)]
+fn open_new(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let open = || std::fs::OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).open(path);
+    match open() {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || e.raw_os_error() == Some(libc::ELOOP) => {
+            std::fs::remove_file(path)?;
+            open()
+        }
+        r => r,
+    }
+}
+
+#[cfg(not(unix))]
+fn open_new(path: &Path) -> std::io::Result<File> {
+    File::create(path)
 }
 
 impl FileSink {
-    fn create(path: &Path, limit: u64) -> Option<Self> {
-        let file = File::create(path).ok()?;
-        Some(Self { path: path.to_path_buf(), file: Some(file), written: 0, limit })
+    /// 打开日志文件。上一次运行的日志改名为 `<文件名>.1` 留着：后台服务崩溃、被 launchd 重启时，
+    /// 崩溃前的日志不会被新的覆盖。
+    fn create(path: &Path, limit: u64) -> Self {
+        let mut sink = Self { path: path.to_path_buf(), file: None, written: 0, limit, retry_at: None };
+        sink.rotate();
+        sink
     }
 
     fn write_line(&mut self, line: &str) {
-        if self.written >= self.limit {
+        if self.file.is_none() {
+            if self.retry_at.is_some_and(|t| Instant::now() >= t) {
+                self.reopen();
+            }
+        } else if self.written >= self.limit {
             self.rotate();
         }
         if let Some(f) = self.file.as_mut() {
@@ -39,14 +72,20 @@ impl FileSink {
         }
     }
 
+    /// 当前文件改名为 `.1`（覆盖上一份），再新建一个。
     fn rotate(&mut self) {
         self.file = None; // 先关闭（Windows 上打开的文件不能改名）
         let mut old = self.path.clone().into_os_string();
         old.push(".1");
         let _ = std::fs::rename(&self.path, &old);
-        // 新建失败时不再写文件（stderr 和界面里的日志照常）
-        self.file = File::create(&self.path).ok();
+        self.reopen();
+    }
+
+    /// 新建日志文件；失败时暂不写文件（stderr 和界面里的日志照常），过一会儿再试。
+    fn reopen(&mut self) {
         self.written = 0;
+        self.file = open_new(&self.path).ok();
+        self.retry_at = self.file.is_none().then(|| Instant::now() + REOPEN_INTERVAL);
     }
 }
 
@@ -75,12 +114,14 @@ impl Log for Logger {
         }
         let line = format!("{} {:<5} {}", now_string(), r.level(), r.args());
         if self.stderr {
-            eprintln!("{line}");
+            // 不用 eprintln!：stderr 写不进去（磁盘满、管道断开）时它会 panic，日志不能让调用的线程崩掉
+            let _ = writeln!(std::io::stderr().lock(), "{line}");
         }
-        if let Some(f) = self.file.lock().unwrap().as_mut() {
+        // 某个线程拿着锁时 panic 了也照常写日志（panic 展开时 Drop 里还在写日志）
+        if let Some(f) = self.file.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
             f.write_line(&line);
         }
-        let mut lines = self.lines.lock().unwrap();
+        let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
         if lines.len() >= MAX_LINES {
             lines.pop_front();
         }
@@ -90,14 +131,14 @@ impl Log for Logger {
     fn flush(&self) {}
 }
 
-/// 初始化全局日志。`file` 为 Some 时同时写入（覆盖）该文件，超过 5 MB 时轮转一次。
+/// 初始化全局日志。`file` 为 Some 时同时写入该文件（上一次的日志改名为 `.1`），超过 5 MB 时轮转一次。
 pub fn init(level: &str, stderr: bool, file: Option<&Path>) {
     let level = level.parse().unwrap_or(LevelFilter::Info);
-    let file = file.and_then(|p| FileSink::create(p, MAX_FILE_BYTES));
+    // 只在真正初始化时打开文件：已经初始化过（命令行会调用两次）时不能再把正在写的日志改名
     let logger = LOGGER.get_or_init(|| Logger {
         level,
         stderr,
-        file: Mutex::new(file),
+        file: Mutex::new(file.map(|p| FileSink::create(p, MAX_FILE_BYTES))),
         lines: Mutex::new(VecDeque::new()),
     });
     let _ = log::set_logger(logger);
@@ -108,13 +149,13 @@ pub fn init(level: &str, stderr: bool, file: Option<&Path>) {
 pub fn recent_lines() -> Vec<String> {
     LOGGER
         .get()
-        .map(|l| l.lines.lock().unwrap().iter().cloned().collect())
+        .map(|l| l.lines.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned().collect())
         .unwrap_or_default()
 }
 
 pub fn clear() {
     if let Some(l) = LOGGER.get() {
-        l.lines.lock().unwrap().clear();
+        l.lines.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
 
@@ -205,7 +246,7 @@ mod rotate_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.log");
-        let mut sink = FileSink::create(&path, 1024).unwrap();
+        let mut sink = FileSink::create(&path, 1024);
         for i in 0..100 {
             sink.write_line(&format!("{i:03} {}", "x".repeat(40)));
         }
@@ -216,6 +257,66 @@ mod rotate_tests {
         let total: u64 = ["t.log", "t.log.1"].iter().map(|n| std::fs::metadata(dir.join(n)).unwrap().len()).sum();
         assert!(total <= 2 * 1024 + 64, "{total}");
         assert!(std::fs::read_to_string(&path).unwrap().contains("099 "), "最新的行在当前文件里");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 重新启动时上一次的日志留作 .1，不被覆盖。
+    #[test]
+    fn previous_log_is_kept() {
+        let dir = std::env::temp_dir().join(format!("eg-logkeep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.log");
+        std::fs::write(&path, "崩溃前的日志\n").unwrap();
+        let mut sink = FileSink::create(&path, 1 << 20);
+        sink.write_line("新的一行");
+        assert_eq!(std::fs::read_to_string(dir.join("t.log.1")).unwrap(), "崩溃前的日志\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "新的一行\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 日志文件的位置被换成指向别处的符号链接：不跟着链接写，链接指向的文件不受影响。
+    #[cfg(unix)]
+    #[test]
+    fn log_file_never_follows_symlinks() {
+        let dir = std::env::temp_dir().join(format!("eg-loglink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("victim");
+        std::fs::write(&target, "原内容\n").unwrap();
+        let path = dir.join("t.log");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        // 轮转出来的 .1 也是链接：改名会替换掉链接本身
+        std::os::unix::fs::symlink(&target, dir.join("t.log.1")).unwrap();
+        let mut sink = FileSink::create(&path, 64);
+        for i in 0..10 {
+            sink.write_line(&format!("第 {i} 行 {}", "x".repeat(20)));
+        }
+        // 写的过程中又被换成链接：下一次轮转时照样不跟随
+        let _ = std::fs::remove_file(&path);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        for i in 0..10 {
+            sink.write_line(&format!("第 {i} 行 {}", "y".repeat(20)));
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "原内容\n");
+        assert!(!std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 日志文件暂时建不起来：先不写文件，过一会儿再试，而不是从此不再写。
+    #[test]
+    fn log_file_is_retried_after_failure() {
+        let dir = std::env::temp_dir().join(format!("eg-logretry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("t.log");
+        let mut sink = FileSink::create(&path, 1 << 20);
+        assert!(sink.file.is_none() && sink.retry_at.is_some(), "目录不存在");
+        std::fs::create_dir_all(&dir).unwrap();
+        sink.write_line("还没到重试的时间");
+        assert!(!path.exists());
+        sink.retry_at = Some(Instant::now());
+        sink.write_line("目录有了");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "目录有了\n");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

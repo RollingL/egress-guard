@@ -6,8 +6,9 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::RawConfig;
 use crate::engine::Status;
 use crate::eventlog::{self, ConnEvent};
-use crate::filterfeed::{self, FilterHello, FilterState};
+use crate::filterfeed::{self, FilterHello, FilterHub, FilterState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", content = "arg", rename_all = "snake_case")]
@@ -207,6 +208,9 @@ fn write_reply(w: &mut impl Write, r: &Reply) -> std::io::Result<()> {
 const MAX_REQUEST: u64 = 1 << 20;
 /// 空闲连接在这么久没有新请求后关闭（界面每个请求都用新连接，Watch 只写不读）。
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// 同时处理的连接数上限。本机任何账户都能连接套接字，不设上限时开一大堆连接就能耗光服务的线程和文件描述符；
+/// root 的连接（网络扩展、sudo 运行的命令行）不受限。
+const MAX_CONNS: usize = 64;
 
 fn handle_conn(stream: UnixStream, handler: &dyn Handler, hub: &StatusHub) -> std::io::Result<()> {
     use std::io::Read;
@@ -300,7 +304,7 @@ fn handle_conn(stream: UnixStream, handler: &dyn Handler, hub: &StatusHub) -> st
                 handler.stop();
                 return Ok(());
             }
-            Request::FilterWatch(hello) => return filter_watch(w, reader, hello),
+            Request::FilterWatch(hello) => return filter_watch(w, reader, hello, filterfeed::hub()),
             Request::FilterApplied(_) => Reply::Err("filter_applied 只能在 filter_watch 连接里发送".into()),
             Request::Watch => {
                 let mut seen = 0;
@@ -323,16 +327,17 @@ fn handle_conn(stream: UnixStream, handler: &dyn Handler, hub: &StatusHub) -> st
 
 /// 网络扩展的连接：登记后持续推送规则，至少每 5 秒一次（心跳）。
 /// 支持确认的扩展在同一连接上回复 `filter_applied`，由单独的线程读取。
-fn filter_watch(mut w: UnixStream, reader: BufReader<UnixStream>, hello: FilterHello) -> std::io::Result<()> {
-    let hub = filterfeed::hub();
+fn filter_watch(mut w: UnixStream, reader: BufReader<UnixStream>, hello: FilterHello, hub: &FilterHub) -> std::io::Result<()> {
     log::info!(
         "网络扩展已连接（{}{}）",
         if hello.version.is_empty() { "版本未知" } else { &hello.version },
         if hello.caps.is_empty() { String::new() } else { format!("，支持 {}", hello.caps.join("、")) }
     );
     let reg = hub.register(hello);
+    // 读取线程发现扩展断开时置位：还没有规则可发时写入的循环不写，自己发现不了断开
+    let closed = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let reg = &reg;
+        let (reg, closed) = (&reg, &closed);
         scope.spawn(move || {
             let mut reader = reader;
             loop {
@@ -349,11 +354,15 @@ fn filter_watch(mut w: UnixStream, reader: BufReader<UnixStream>, hello: FilterH
                     Err(_) => break,
                 }
             }
+            closed.store(true, Ordering::Release);
         });
         // 引擎还没写入过规则时先不发：扩展收到第一条规则前保持原来的状态
         let mut seen = 0;
         let r = loop {
             let (v, mut s) = hub.wait_newer(seen, Duration::from_secs(5));
+            if closed.load(Ordering::Acquire) {
+                break Ok(());
+            }
             if v == 0 {
                 continue;
             }
@@ -373,19 +382,62 @@ fn filter_watch(mut w: UnixStream, reader: BufReader<UnixStream>, hello: FilterH
     })
 }
 
+/// 正在处理的连接数；连接结束（包括线程没开起来）时减一。
+struct ConnSlot(Arc<AtomicUsize>);
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 同一类问题最多每分钟记一次日志。
+fn log_limited(last: &mut Option<Instant>, f: impl FnOnce()) {
+    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+        *last = Some(Instant::now());
+        f();
+    }
+}
+
 /// 在后台线程中接受连接，每个连接一个线程。
 pub fn serve(listener: UnixListener, handler: Arc<dyn Handler>, hub: Arc<StatusHub>) {
     std::thread::Builder::new()
         .name("ipc".into())
         .spawn(move || {
+            let active = Arc::new(AtomicUsize::new(0));
+            let (mut accept_logged, mut busy_logged, mut spawn_logged) = (None, None, None);
             for conn in listener.incoming() {
-                let Ok(stream) = conn else { continue };
+                let stream = match conn {
+                    Ok(s) => s,
+                    Err(e) => {
+                        // 例如文件描述符用完（EMFILE）：稍等再接受，不空转占满 CPU
+                        log_limited(&mut accept_logged, || log::warn!("接受界面连接失败: {e}"));
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                };
+                if active.load(Ordering::Acquire) >= MAX_CONNS && peer_uid(&stream) != Some(0) {
+                    log_limited(&mut busy_logged, || log::warn!("同时连接的界面太多（{MAX_CONNS} 个），拒绝新连接"));
+                    let mut s = stream;
+                    // 不能让对方卡住接受连接的线程
+                    let _ = s.set_nonblocking(true);
+                    let _ = write_reply(&mut s, &Reply::Err("连接太多，请稍后再试".into()));
+                    continue;
+                }
+                active.fetch_add(1, Ordering::AcqRel);
+                let slot = ConnSlot(active.clone());
                 let (handler, hub) = (handler.clone(), hub.clone());
-                let _ = std::thread::Builder::new().name("ipc-conn".into()).spawn(move || {
+                let spawned = std::thread::Builder::new().name("ipc-conn".into()).spawn(move || {
+                    let _slot = slot;
                     if let Err(e) = handle_conn(stream, handler.as_ref(), &hub) {
                         log::debug!("界面连接断开: {e}");
                     }
                 });
+                // 线程没开起来：连接随之关闭、计数减一，稍等再接受
+                if let Err(e) = spawned {
+                    log_limited(&mut spawn_logged, || log::warn!("无法为界面连接创建线程: {e}"));
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
         })
         .expect("无法创建通信线程");
@@ -706,6 +758,28 @@ mod tests {
         }
         assert_eq!(hub.connected(), None);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 引擎还没写入过规则（没有东西可发）时扩展断开：服务端也要发现、注销，不能一直显示「已连接」。
+    #[test]
+    fn filter_watch_notices_disconnect_before_first_rules() {
+        let hub: &'static FilterHub = Box::leak(Box::default());
+        let (server, client) = UnixStream::pair().unwrap();
+        let w = server.try_clone().unwrap();
+        let t = std::thread::spawn(move || filter_watch(w, BufReader::new(server), FilterHello { version: "1".into(), ..Default::default() }, hub));
+        let t0 = std::time::Instant::now();
+        while hub.connected().is_none() {
+            assert!(t0.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(client);
+        let t0 = std::time::Instant::now();
+        while hub.connected().is_some() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "扩展断开后没有注销");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(t.join().unwrap().is_ok());
+        assert_eq!(hub.version(), 0);
     }
 
     #[test]
