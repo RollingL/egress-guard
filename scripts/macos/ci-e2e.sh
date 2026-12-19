@@ -277,6 +277,30 @@ PY
 as_user() { sudo -u "$1" curl -sS -m 8 -o /dev/null "$2" 2>/dev/null; echo $?; }
 V6_BASE=$(v6out sudo)
 echo "默认路由走 ${NIC}；开锁前虚拟网卡：$(sudo "$PROBE")；开锁前 IPv6 出站：$V6_BASE"
+# 旧版本（0.9.18 及更早）放行 root 的 TCP 时记状态，换网、代理重启后留下的旧状态会让同一端口的新连接握手失败。
+# 装上锁时应清掉物理网卡上的旧状态、不动其他网卡上的：用一个排在本工具锚点前面的临时锚点，
+# 在物理网卡和回环上各造一条状态（root 连着 1.0.0.1:443 和本机的一个端口），造好就撤掉临时规则（状态还在）
+EG_T=$(sudo pfctl -E 2>&1 | awk '/Token/{print $NF}')
+printf '%s\n' "pass out quick on $NIC inet proto tcp from any to 1.0.0.1 port 443 flags S/SA keep state" \
+  "pass out quick on lo0 inet proto tcp from any to 127.0.0.1 port 39998 flags S/SA keep state" \
+  | sudo pfctl -a com.apple/100.eg-test -f - 2>/dev/null
+sudo python3 - <<'HOLD' >/tmp/eg-hold.out 2>&1 &
+import signal, socket, time
+signal.alarm(50)
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 39998))
+srv.listen(1)
+lo = socket.create_connection(("127.0.0.1", 39998), timeout=5)
+peer, _ = srv.accept()
+ext = socket.create_connection(("1.0.0.1", 443), timeout=8)
+print("connected", flush=True)
+time.sleep(40)
+HOLD
+sleep 3
+S_NIC0=$(sudo pfctl -ss 2>/dev/null | grep -c '1\.0\.0\.1:443')
+S_LO0=$(sudo pfctl -ss 2>/dev/null | grep -c '127\.0\.0\.1:39998')
+sudo pfctl -a com.apple/100.eg-test -F rules 2>/dev/null
 cat > /tmp/eg.toml <<TOML
 whitelist = ["$WL"]
 [detect]
@@ -289,6 +313,8 @@ allow_remote = ["1.1.1.1"]
 TOML
 "$CLI" apply /tmp/eg.toml || fail "apply 失败"
 wait_for "(s.get('leak_lock') or {}).get('locked') and not s['leak_lock'].get('error')" 20 || fail "防泄露锁没有生效"
+S_NIC1=$(sudo pfctl -ss 2>/dev/null | grep -c '1\.0\.0\.1:443')
+S_LO1=$(sudo pfctl -ss 2>/dev/null | grep -c '127\.0\.0\.1:39998')
 L_IN=$(timed https://1.1.1.1)
 L_OUT=$(timed https://1.0.0.1)
 L_TUN=$(sudo "$PROBE")
@@ -320,6 +346,8 @@ for _ in $(seq 1 15); do
   sleep 1
 done
 U_ROOT=$(as_user root https://1.0.0.1)
+# root 的 TCP 不记状态：连过之后 pf 里不该有到 1.0.0.1:443 的状态（开锁时已经清掉了之前的）
+U_STATES=$(sudo pfctl -ss 2>/dev/null | grep -c '1\.0\.0\.1:443')
 U_USER=$(timed https://1.0.0.1)
 U_NOBODY=$(as_user nobody https://1.0.0.1)
 U_DNS_ROOT=$(sudo dig +short +time=2 +tries=1 example.com @8.8.8.8 2>/dev/null | grep -E '^[0-9.]+$' | head -1)
@@ -370,10 +398,17 @@ TOML
 wait_for "not s.get('leak_lock') and not s.get('blocked')" 40 || fail "关掉防泄露锁后没有恢复"
 can_reach https://example.com && echo "OK：关掉锁后网络恢复" || fail "关掉锁后仍不能联网"
 [[ -z "$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)" ]] && echo "OK：关掉锁后锚点里没有规则" || fail "关掉锁后锚点里仍有规则"
+[[ -n "$EG_T" ]] && sudo pfctl -X "$EG_T" >/dev/null 2>&1
 # 每块网卡一段规则，内容一样：只打印 en0 那一段
 echo "$L_RULES" | grep ' on en0 '
 echo "规则共 $(echo "$L_RULES" | wc -l | tr -d ' ') 条"
 echo "被锁的网卡：${L_LOCKED}；不受影响的网卡：${L_EXEMPT}"
+echo "开锁前造的旧状态：物理网卡 ${S_NIC0} 条 → 开锁后 ${S_NIC1} 条；回环 ${S_LO0} 条 → ${S_LO1} 条（$(tr '\n' ' ' </tmp/eg-hold.out 2>/dev/null)）"
+[[ "$S_NIC0" -ge 1 ]] || fail "没能在物理网卡上造出 pf 状态（测试本身的问题）"
+[[ "$S_NIC1" == 0 ]] && echo "OK：装上锁时清掉了物理网卡上的旧状态" || fail "装上锁后物理网卡上的旧状态还在（${S_NIC1} 条）"
+[[ "$S_LO0" -ge 1 ]] || fail "没能在回环上造出 pf 状态（测试本身的问题）"
+[[ "$S_LO1" -ge 1 ]] && echo "OK：装上锁时其他网卡上的状态不受影响" || fail "装上锁时把回环上的状态也清掉了"
+sudo grep '旧的连接状态' /Library/Logs/egress-guard.log | tail -1
 echo "只开锁：名单内 1.1.1.1（退出码 耗时）${L_IN}；名单外 1.0.0.1 ${L_OUT}；虚拟网卡 $L_TUN"
 [[ " $L_LOCKED " == *" $NIC "* ]] && echo "OK：默认路由所在的网卡 $NIC 被锁住" || fail "状态里被锁的网卡没有 $NIC"
 [[ "$L_IN" == 0\ * ]] && echo "OK：名单内的地址可以连" || fail "开锁后名单内的地址 1.1.1.1 连不上"
@@ -391,13 +426,16 @@ else
   echo "跳过 IPv6 出站检查：开锁前就抓不到这块网卡上的 IPv6 包（网卡没有 IPv6 地址）"
 fi
 echo "放行 root：root ${U_ROOT}；当前用户 ${U_USER}；nobody ${U_NOBODY}；root 的 DNS ${U_DNS_ROOT:-不通}；当前用户的 DNS ${U_DNS_USER:-不通}；root 的 IPv6 $U_V6_ROOT"
-echo "$U_RULES" | head -4
+echo "$U_RULES" | head -8
 [[ "$U_ROOT" == 0 ]] && echo "OK：放行 root 后 root 的连接出得去（代理的直连）" || fail "放行 root 后 root 的连接仍被拦"
 [[ "$U_USER" != 0\ * ]] && echo "OK：放行 root 后当前用户的连接仍被锁住" || fail "放行 root 后当前用户也能连上名单外的地址"
 [[ "$U_NOBODY" != 0 ]] && echo "OK：放行 root 后 nobody（出口检测）的连接仍被锁住" || fail "放行 root 后 nobody 也能连上名单外的地址"
 [[ -n "$U_DNS_ROOT" ]] && echo "OK：放行 root 后 root 的 UDP 出得去" || fail "放行 root 后 root 的 UDP 仍被拦"
 [[ -z "$U_DNS_USER" ]] && echo "OK：放行 root 后当前用户的 UDP 仍被锁住" || fail "放行 root 后当前用户的 UDP 也出去了"
-echo "$U_RULES" | grep -q 'pass in' && fail "按账户放行的规则里有放行进来的" || echo "OK：按账户只放行往外发起的连接"
+echo "$U_RULES" | grep 'pass in' | grep -v -e 'proto tcp .*flags A/A' -e 'proto tcp .*flags R/R' | grep -q . \
+  && fail "按账户放行进来的规则里有会放进新连接的" || echo "OK：按账户放行进来的只有已有 TCP 连接的回包（带 ACK / RST），新连接进不来"
+echo "$U_RULES" | grep 'proto tcp' | grep -q 'keep state' && fail "按账户放行的 TCP 规则仍然记状态" || echo "OK：按账户放行的 TCP 不记状态"
+[[ "$U_STATES" == 0 ]] && echo "OK：root 的 TCP 连接在物理网卡上没有留下 pf 状态" || fail "root 的 TCP 连接留下了 ${U_STATES} 条 pf 状态"
 echo "建了虚拟网卡的程序：${U_OWNERS}；$(cat /tmp/eg-probe.out 2>/dev/null)"
 [[ "$U_OWNER" == 0 ]] && echo "OK：认出了建虚拟网卡的程序和它的账户（root）" || fail "没有认出建虚拟网卡的程序"
 [[ "$L_DETECT" == 0 ]] && echo "OK：开锁后出口 IP 检测不从物理网卡出去（检测失败）" || fail "开锁后出口 IP 检测仍然成功"
