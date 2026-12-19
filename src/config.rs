@@ -4,7 +4,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Serialize};
 
 use crate::blockall::BlockAllPolicy;
@@ -752,24 +752,43 @@ fn userinfo_range(url: &str, start: usize) -> Option<(usize, usize)> {
     Some((start, start + at))
 }
 
+/// 代理地址开头 `scheme://` 的长度；没有（或不是合法的协议名，例如密码里带着 `://`）时为 0。
+fn scheme_len(proxy: &str) -> usize {
+    let Some(i) = proxy.find("://") else { return 0 };
+    let name = &proxy.as_bytes()[..i];
+    let valid = name.first().is_some_and(u8::is_ascii_alphabetic)
+        && name.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'));
+    if valid {
+        i + 3
+    } else {
+        0
+    }
+}
+
+/// 代理地址里用户名密码部分（不含 `@`）的范围：协议之后、最后一个 `@` 之前的全部。
+/// 代理地址没有路径，密码里的 `/`、`?`、`#`、空格等字符也算在内（宁可多遮，不能露出半截密码）。
+fn proxy_userinfo(proxy: &str) -> Option<(usize, usize)> {
+    let start = scheme_len(proxy);
+    let at = proxy[start..].rfind('@')?;
+    Some((start, start + at))
+}
+
 /// 代理地址是否带用户名或密码。
 pub fn proxy_has_credentials(proxy: &str) -> bool {
-    let p = proxy.trim();
-    let start = p.find("://").map_or(0, |i| i + 3);
-    userinfo_range(p, start).is_some()
+    proxy_userinfo(proxy.trim()).is_some()
 }
 
 /// 把代理地址里的用户名和密码换成 `***`，用于显示、日志和错误信息。
 pub fn redact_proxy(proxy: &str) -> String {
     let p = proxy.trim();
-    let start = p.find("://").map_or(0, |i| i + 3);
-    match userinfo_range(p, start) {
+    match proxy_userinfo(p) {
         Some((a, b)) => format!("{}***{}", &p[..a], &p[b..]),
         None => p.to_owned(),
     }
 }
 
-/// 遮掉文本里所有 URL 的用户名密码，以及 `token = ...` 这样的行（TOML 出错时的原文片段）。
+/// 遮掉文本里所有 URL 的用户名密码、不带协议的 `用户名:密码@主机`（例如没写协议的代理地址），
+/// 以及 `token = ...`、`proxy = ...` 这样的行（TOML 出错时的原文片段）。
 pub fn redact_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -788,24 +807,52 @@ pub fn redact_text(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    out.lines()
-        .map(|line| match line.find("token") {
-            Some(i) if line[i..].contains('=') => {
-                let eq = i + line[i..].find('=').unwrap_or(0);
-                format!("{} ***", &line[..=eq])
+    redact_bare_userinfo(&out)
+        .lines()
+        .map(|line| {
+            // 等号前有这些键名的行：等号之后全部遮掉（值可能没写完、跨行，或者带着各种字符）
+            let eq = ["token", "proxy"]
+                .iter()
+                .filter_map(|k| {
+                    let i = line.find(k)?;
+                    line[i..].find('=').map(|j| i + j)
+                })
+                .min();
+            match eq {
+                Some(eq) => format!("{} ***", &line[..=eq]),
+                None => line.to_owned(),
             }
-            _ => line.to_owned(),
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
+/// 遮掉文本里不带协议的 `用户名:密码@主机`：按空白、引号、括号等分隔，`@` 前（到最后一个 `@`）带 `:` 的部分
+/// 算作用户名密码。带协议的地址已经按 URL 处理过（路径里可以有 `@`），这里跳过；只有用户名的（如邮件地址）不遮。
+fn redact_bare_userinfo(text: &str) -> String {
+    let is_sep = |c: char| c.is_whitespace() || "\"'`=|,;()[]{}<>（）：，；".contains(c);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (word, tail) = rest.split_at(rest.find(is_sep).unwrap_or(rest.len()));
+        match word.rfind('@') {
+            Some(at) if word[..at].contains(':') && !word.contains("://") && !word[..at].ends_with("***") => {
+                out.push_str("***");
+                out.push_str(&word[at..]);
+            }
+            _ => out.push_str(word),
+        }
+        let sep = tail.chars().next().map_or(0, char::len_utf8);
+        out.push_str(&tail[..sep]);
+        rest = &tail[sep..];
+    }
+    out
+}
+
 /// 遮掉文本里出现的这个代理的用户名密码（包括第三方库只打印出密码、或解码后的形式）。
 pub fn scrub_proxy(text: &str, proxy: &str) -> String {
-    let mut out = redact_text(text);
     let p = proxy.trim();
-    let start = p.find("://").map_or(0, |i| i + 3);
-    let Some((a, b)) = userinfo_range(p, start) else { return out };
+    let Some((a, b)) = proxy_userinfo(p) else { return redact_text(text) };
     let userinfo = &p[a..b];
     let password = userinfo.split_once(':').map(|(_, pw)| pw).unwrap_or("");
     let mut secrets = vec![userinfo.to_owned(), percent_decode(userinfo)];
@@ -814,10 +861,13 @@ pub fn scrub_proxy(text: &str, proxy: &str) -> String {
         secrets.push(percent_decode(password));
     }
     secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    // 先按这个代理地址的规则换掉整段用户名密码，再按一般规则遮掉其余的：一般规则可能只遮掉其中一截
+    // （例如密码里带 `/` 或 `://`），之后就找不到完整的原文了
+    let mut out = text.to_owned();
     for s in secrets.iter().filter(|s| !s.is_empty()) {
         out = out.replace(s.as_str(), "***");
     }
-    out
+    redact_text(&out)
 }
 
 fn percent_decode(s: &str) -> String {
@@ -943,11 +993,19 @@ fn create_new_private(path: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
-/// 解析单个 IP 或 CIDR。
+/// 解析单个 IP 或 CIDR。IPv4 映射的 IPv6 地址和网段（`::ffff:a.b.c.d`、`::ffff:a.b.c.0/120`）换成 IPv4：
+/// 比较前地址也会还原成 IPv4（见 [`normalize`]），留作 IPv6 网段就永远匹配不上。
 pub fn parse_net(s: &str) -> Result<IpNet> {
     let s = s.trim();
     if let Ok(net) = s.parse::<IpNet>() {
-        return Ok(net.trunc());
+        let net = net.trunc();
+        // 网段在 ::ffff:0:0/96 之内（前缀至少 96 位、网络地址是映射地址）时，后 32 位就是 IPv4 网段
+        if let IpNet::V6(v6) = net {
+            if let (Some(v4), Some(len)) = (v6.network().to_ipv4_mapped(), v6.prefix_len().checked_sub(96)) {
+                return Ok(Ipv4Net::new(v4, len)?.into());
+            }
+        }
+        return Ok(net);
     }
     if let Ok(ip) = s.parse::<IpAddr>() {
         return Ok(IpNet::from(normalize(ip)));
@@ -998,12 +1056,34 @@ mod tests {
         assert!(proxy_has_credentials("socks5://u@h:1"));
         assert!(proxy_has_credentials("u:p@h:1"));
         assert!(!proxy_has_credentials("http://127.0.0.1:8080"));
-        assert!(!proxy_has_credentials("http://127.0.0.1:8080/a@b"));
+        assert!(!proxy_has_credentials(""));
+        // 代理地址没有路径：最后一个 `@` 之前都算用户名密码（宁可多遮，配置文件也按含凭据处理）
+        assert!(proxy_has_credentials("http://127.0.0.1:8080/a@b"));
         assert_eq!(redact_proxy("http://alice:pa@ss@127.0.0.1:8080"), "http://***@127.0.0.1:8080");
         assert_eq!(redact_proxy(" u:p@h:1 "), "***@h:1");
         assert_eq!(redact_proxy("http://127.0.0.1:8080"), "http://127.0.0.1:8080");
+        // 密码里有 `/`、`?`、`#`、空格：不能在这些字符处截断（其中带 `/`、`?` 的 ureq 会把 `u` 当主机接受下来），
+        // 整段密码都要遮掉
+        for (p, shown) in [
+            ("http://u:pa/ss@h:1", "http://***@h:1"),
+            ("socks5://u:pa?ss@h:1", "socks5://***@h:1"),
+            ("http://u:pa#ss@h:1", "http://***@h:1"),
+            ("http://u:pa ss@h:1", "http://***@h:1"),
+            // 密码里带 `://`：前面不是合法的协议名，从头算起
+            ("u:p://x@h:1", "***@h:1"),
+        ] {
+            assert!(proxy_has_credentials(p), "{p}");
+            assert_eq!(redact_proxy(p), shown);
+            let msg = scrub_proxy(&format!("bad proxy {p}"), p);
+            assert!(!msg.contains("pa") && !msg.contains("ss") && !msg.contains("u:p"), "{msg}");
+        }
         let text = "connect http://alice:s3cret@proxy:1/x failed; also https://ok.example/a@b";
         assert_eq!(redact_text(text), "connect http://***@proxy:1/x failed; also https://ok.example/a@b");
+        // 不带协议的用户名密码也遮掉；只有用户名的（邮件地址等）不动
+        let text = "connect alice:s3cret@127.0.0.1:7890 failed（alice:pa@ss@h:1）; mail admin@example.org";
+        assert_eq!(redact_text(text), "connect ***@127.0.0.1:7890 failed（***@h:1）; mail admin@example.org");
+        // 已经遮过的不再改动
+        assert_eq!(redact_text("通过代理 http://***@h:1 检测：***@h:1"), "通过代理 http://***@h:1 检测：***@h:1");
         // 第三方库只打印密码或解码后的用户名密码
         let p = "http://alice:p%40ss@proxy:1";
         let msg = scrub_proxy("auth failed for alice:p@ss (p%40ss)", p);
@@ -1017,10 +1097,26 @@ mod tests {
         let err = Config::parse(&format!("{SAMPLE}\n[detect]\nproxy=\"ftp://alice:s3cret@x\"")).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("ftp://***@x") && !msg.contains("s3cret"), "{msg}");
-        // TOML 语法错误时的原文片段里不带令牌、代理密码
-        for bad in ["[update]\ntoken = \"ghp_abcdef", "[detect]\nproxy = \"http://alice:s3cret@h:1\" x"] {
+        // ureq 不接受的写法：错误信息里的代理地址同样不带密码
+        for p in ["http://u:pa ss@h:1", "u:p://s3cret@h:1"] {
+            let msg = format!("{:#}", Config::parse(&format!("{SAMPLE}\n[detect]\nproxy={p:?}")).unwrap_err());
+            assert!(msg.contains("代理地址有误") && !msg.contains("pa ss") && !msg.contains("s3cret"), "{msg}");
+        }
+        // ureq 接受、但密码里有 `/` 的写法：配置文件按含凭据处理
+        let c = Config::parse(&format!("{SAMPLE}\n[detect]\nproxy=\"http://u:pa/ss@h:1\"")).unwrap();
+        assert!(c.has_secrets());
+        // TOML 语法错误时的原文片段里不带令牌、代理密码：包括没写协议、引号没写完、跨行的值
+        for bad in [
+            "[update]\ntoken = \"ghp_abcdef",
+            "[detect]\nproxy = \"http://alice:s3cret@h:1\" x",
+            "[detect]\nproxy = \"alice:s3cret@127.0.0.1:7890",
+            "[detect]\nproxy = 'alice:s3cret@127.0.0.1:7890",
+            "[detect]\nproxy = \"http://alice:pa/s3cret@h:1\" x",
+            "[detect]\nproxy = \"\"\"\nalice:s3cret@127.0.0.1:7890\n",
+            "detect = { proxy = \"alice:s3cret@h:1\" x }",
+        ] {
             let msg = format!("{:#}", Config::parse_lenient(&format!("{SAMPLE}\n{bad}")).unwrap_err());
-            assert!(!msg.contains("ghp_abcdef") && !msg.contains("s3cret"), "{msg}");
+            assert!(msg.contains("TOML") && !msg.contains("ghp_abcdef") && !msg.contains("s3cret"), "{msg}");
         }
     }
 
@@ -1043,6 +1139,35 @@ apps = ['C:\Program Files\App\app.exe']
         assert!(cfg.is_whitelisted("::ffff:203.0.113.10".parse().unwrap()));
         assert_eq!(cfg.detect.interval_secs, 60);
         assert!(cfg.behavior.start_blocked);
+    }
+
+    /// IPv4 映射的 IPv6 网段换成 IPv4 网段：地址比较前会还原成 IPv4，留作 IPv6 网段就永远匹配不上。
+    #[test]
+    fn ipv4_mapped_networks_become_ipv4() {
+        let net = |s: &str| s.parse::<IpNet>().unwrap();
+        assert_eq!(parse_net("::ffff:203.0.113.0/120").unwrap(), net("203.0.113.0/24"));
+        assert_eq!(parse_net(" ::ffff:203.0.113.77/120 ").unwrap(), net("203.0.113.0/24"));
+        assert_eq!(parse_net("::ffff:198.51.100.7/128").unwrap(), net("198.51.100.7/32"));
+        assert_eq!(parse_net("::ffff:198.51.100.7").unwrap(), net("198.51.100.7/32"));
+        assert_eq!(parse_net("::ffff:0:0/96").unwrap(), net("0.0.0.0/0"));
+        // 不在映射范围内、或者比它大的 IPv6 网段不变
+        for s in ["::/0", "::ffff:0:0/95", "::fffe:0:0/96", "2001:db8::/32", "::1/128"] {
+            assert_eq!(parse_net(s).unwrap(), net(s).trunc(), "{s}");
+        }
+        // 用到地址名单的各处：白名单、全局断网和防泄露锁的放行地址、可信 DNS
+        let cfg = Config::parse(
+            "whitelist = [\"::ffff:203.0.113.0/120\"]\napps = []\n[block_all]\nallow_remote = [\"::ffff:198.51.100.0/120\"]\n\
+             [leak_lock]\nenabled = true\nallow_remote = [\"::ffff:192.0.2.1/128\"]\n[leak_test]\ntrusted_dns = [\"::ffff:9.9.9.0/120\"]",
+        )
+        .unwrap();
+        assert!(cfg.is_whitelisted("203.0.113.9".parse().unwrap()));
+        assert!(cfg.is_whitelisted("::ffff:203.0.113.9".parse().unwrap()));
+        assert!(!cfg.is_whitelisted("203.0.114.9".parse().unwrap()));
+        assert_eq!(cfg.to_raw().whitelist, vec!["203.0.113.0/24"]);
+        assert_eq!(cfg.block_all.allow_remote, vec!["198.51.100.0/24"]);
+        assert_eq!(cfg.leak_lock.allow_remote, vec!["192.0.2.1"]);
+        assert_eq!(cfg.leak_lock_policy().unwrap().allow_remote, vec![net("192.0.2.1/32")]);
+        assert_eq!(cfg.leak_test.trusted_dns, vec!["9.9.9.0/24"]);
     }
 
     #[test]
