@@ -20,6 +20,7 @@ jobs:
   linux:
     name: 单元测试（Linux）
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -36,6 +37,7 @@ jobs:
   windows:
     name: Windows 构建
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -67,12 +69,13 @@ jobs:
         run: |
           # 固定版本（不用 latest），避免第三方发布新版本改变测试环境；下载后按 GitHub 记录的摘要校验
           $tag = '26.3.1'
-          $rel = Invoke-RestMethod -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } "https://api.github.com/repos/pal1000/mesa-dist-win/releases/tags/$tag"
+          # github.com 偶尔返回 503：下载都重试几次，不让一次出错就让整个作业失败
+          $rel = Invoke-RestMethod -MaximumRetryCount 4 -RetryIntervalSec 15 -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } "https://api.github.com/repos/pal1000/mesa-dist-win/releases/tags/$tag"
           $asset = $rel.assets | Where-Object { $_.name -eq "mesa3d-$tag-release-msvc.7z" } | Select-Object -First 1
           if (-not $asset) { $rel.assets.name; Write-Error '找不到 Mesa 发布包' }
           "Mesa $($rel.tag_name)：$($asset.name)（$($asset.digest)）"
           $dir = Join-Path $env:RUNNER_TEMP 'mesa'
-          Invoke-WebRequest $asset.browser_download_url -OutFile "$dir.7z"
+          Invoke-WebRequest -MaximumRetryCount 4 -RetryIntervalSec 15 $asset.browser_download_url -OutFile "$dir.7z"
           if ($asset.digest) {
             $sha = (Get-FileHash -Algorithm SHA256 "$dir.7z").Hash.ToLower()
             if ("sha256:$sha" -ne $asset.digest) { Write-Error "Mesa 发布包摘要不符：$sha" }
@@ -108,7 +111,7 @@ jobs:
       - name: 泄露测试（命令行，DNS 与 WebRTC）
         shell: pwsh
         run: |
-          $ip = (Invoke-RestMethod https://api.ipify.org).Trim()
+          $ip = (Invoke-RestMethod -MaximumRetryCount 4 -RetryIntervalSec 15 https://api.ipify.org).Trim()
           $cfg = Join-Path $env:RUNNER_TEMP 'leak.toml'
           "whitelist = [`"$ip`"]`n[ui]`nappearance = `"light`"" | Set-Content -Encoding utf8 $cfg
           target\release\egress-guard.exe -c $cfg leak-test
@@ -223,9 +226,11 @@ jobs:
           if (-not (Select-String -Quiet -Path $log -Pattern '"kind":"restore"')) { Write-Error '连接记录里没有恢复' }
           # 系统通知（Toast）：发一条测试通知，截全屏看右下角
           $err = Join-Path $env:RUNNER_TEMP 'notify.err'
-          $n = Start-Process $gui -ArgumentList '--notify-selftest' -PassThru -Wait -RedirectStandardError $err
+          $n = Start-Process $gui -ArgumentList '--notify-selftest' -PassThru -RedirectStandardError $err
+          $null = $n.Handle
+          if (-not $n.WaitForExit(60000)) { $n.Kill(); Write-Warning '通知自检 60 秒没有结束' }
           Get-Content $err -ErrorAction SilentlyContinue
-          if ($n.ExitCode -ne 0) { Write-Warning "通知自检失败（退出码 $($n.ExitCode)）" }
+          if ($n.HasExited -and $n.ExitCode -ne 0) { Write-Warning "通知自检失败（退出码 $($n.ExitCode)）" }
           Start-Sleep 2
           Capture 'notification.png' $false
           Get-ChildItem $shots | Select-Object Name, Length
@@ -245,6 +250,7 @@ jobs:
   macos:
     name: macOS 构建与端到端测试
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
