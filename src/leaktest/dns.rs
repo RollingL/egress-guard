@@ -194,7 +194,7 @@ pub fn run(
             .iter()
             .map(|src| {
                 let agent = agent.clone();
-                (*src, s.spawn(move || if cancel() { Err(anyhow!("测试已取消")) } else { src.run(&agent) }))
+                (*src, s.spawn(move || if cancel() { Err(anyhow!("测试已取消")) } else { retrying(HTTP_ATTEMPTS, HTTP_RETRY_WITHIN, cancel, || src.run(&agent)) }))
             })
             .collect();
         let d = d.map(|j| j.join().unwrap_or_else(|_| Err(anyhow!("检测线程异常退出"))));
@@ -276,6 +276,29 @@ pub fn run(
     // 发现次数多的排前面
     resolvers.sort_by(|a, b| (b.queries, b.sources.len()).cmp(&(a.queries, a.sources.len())).then(a.ip.cmp(&b.ip)));
     Ok(DnsReport { resolvers, client_subnets, egress, egress_info, queries: total, sources: statuses, lookup: lookup_status }.judged(judge))
+}
+
+/// 「一次 HTTP 请求」式的检测源每个最多试几次。每次 [`HttpSource::url`] 都换一个新的随机子域名。
+///
+/// 这些检测源本来就不稳：browserleaks 的权威 DNS 对一大半随机名字回答「不存在」，fastly 经常对不上号
+/// （回答 not found）；经过 TUN 模式的代理时，同时发出的连接里偶尔有一条被代理掐断
+/// （「peer disconnected」「通过错误关闭连接」）。换个名字再试一次多半就好了。
+const HTTP_ATTEMPTS: u32 = 3;
+/// 从第一次开始过了这么久就不再重试（单次请求的超时是 10 秒；整个测试不为重试多等太久）。
+const HTTP_RETRY_WITHIN: Duration = Duration::from_secs(8);
+
+/// 失败时再试，最多 `attempts` 次；取消了、或者从开始已经过了 `within`，就不再试，报最后一次的错误。
+fn retrying<T>(attempts: u32, within: Duration, cancel: &(dyn Fn() -> bool + Sync), mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let start = Instant::now();
+    let mut n = 1;
+    loop {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) if n >= attempts || cancel() || start.elapsed() >= within => return Err(e),
+            Err(e) => log::debug!("检测源第 {n} 次失败，换一个子域名再试：{e:#}"),
+        }
+        n += 1;
+    }
 }
 
 /// 全部检测源的名称（配置文件默认值）。
@@ -699,6 +722,32 @@ mod tests {
         // 断开连接，服务器那边才会结束
         drop(ws);
         serving.join().unwrap();
+    }
+
+    #[test]
+    fn retries_failed_sources() {
+        let calls = std::cell::Cell::new(0);
+        let mut flaky = || {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 { Err(anyhow!("peer disconnected")) } else { Ok(calls.get()) }
+        };
+        let long = Duration::from_secs(60);
+        // 前两次失败、第三次成功
+        assert_eq!(retrying(3, long, &|| false, &mut flaky).unwrap(), 3);
+        // 次数用完：报最后一次的错误
+        calls.set(0);
+        assert!(retrying(2, long, &|| false, &mut flaky).is_err());
+        assert_eq!(calls.get(), 2);
+        // 取消了、或者时间用完：不再试
+        calls.set(0);
+        assert!(retrying(3, long, &|| true, &mut flaky).is_err());
+        assert_eq!(calls.get(), 1);
+        calls.set(0);
+        assert!(retrying(3, Duration::ZERO, &|| false, &mut flaky).is_err());
+        assert_eq!(calls.get(), 1);
+        // 一次就成功：不多试
+        let mut n = 0;
+        assert_eq!(retrying(3, long, &|| false, || { n += 1; Ok(n) }).unwrap(), 1);
     }
 
     #[test]
