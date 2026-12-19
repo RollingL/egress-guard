@@ -139,32 +139,60 @@ echo "$SELF" | python3 -c "import json,sys; s=json.load(sys.stdin); print('bundl
 sudo rm -rf "/Applications/Egress Guard.app"
 
 step "复制粘贴：界面与系统剪贴板互通（⌘C / ⌘V）"
+# 自检窗口复制好文字、拿到焦点后写出 $CLIP_OUT.ready，输入框一有内容就写出 $CLIP_OUT 并退出（最多开 60 秒）。
+# 窗口不一定在前台，这时 ⌘V 会送到别的程序：最多按 3 次，每次之前先把它调到前台
 CLIP_OUT=/tmp/eg-clipboard.json
-rm -f "$CLIP_OUT"
+rm -f "$CLIP_OUT" "$CLIP_OUT.ready"
 printf 'before' | pbcopy
-"$GUI" --clipboard-selftest "$CLIP_OUT" 10 >/tmp/eg-clipboard.log 2>&1 &
+"$GUI" --clipboard-selftest "$CLIP_OUT" 60 >/tmp/eg-clipboard.log 2>&1 &
 CPID=$!
-sleep 5
+for _ in $(seq 1 100); do
+  [[ -e "$CLIP_OUT.ready" ]] && break
+  kill -0 "$CPID" 2>/dev/null || break
+  sleep 0.2
+done
+[[ -e "$CLIP_OUT.ready" ]] || echo "WARN：自检窗口 20 秒内没有拿到焦点，下面先把它调到前台再按键"
 COPIED=$(pbpaste)
 [[ "$COPIED" == "egress-guard-copy-ok" ]] && echo "OK：界面里复制的文字到了系统剪贴板" \
   || fail "界面里复制的文字没有到系统剪贴板（pbpaste：${COPIED}）"
 printf '203.0.113.7' | pbcopy
+screencapture -x "$SHOTS/10-clipboard-ready.png" || true
+# 前台程序的名字（不需要辅助功能权限）
+front_app() { lsappinfo info -only name "$(lsappinfo front 2>/dev/null)" 2>/dev/null | tr -d '\n'; }
 # 模拟按下 ⌘V（发给前台程序，需要辅助功能权限；GitHub 的 macOS 虚拟机一般已授予）
 KEYED=0
-if osascript -e 'tell application "System Events" to keystroke "v" using command down' 2>/tmp/eg-key.err; then
-  KEYED=1
-else
-  echo "System Events 发送按键失败：$(cat /tmp/eg-key.err)；改用 CGEvent"
-  osascript -l JavaScript -e "ObjC.import('CoreGraphics');
-    for (const down of [true, false]) {
-      const e = \$.CGEventCreateKeyboardEvent(null, 9, down);
-      \$.CGEventSetFlags(e, \$.kCGEventFlagMaskCommand);
-      \$.CGEventPost(\$.kCGHIDEventTap, e);
-    }" && KEYED=2
+for attempt in 1 2 3; do
+  osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $CPID) to true" >/dev/null 2>&1
+  sleep 0.5
+  if osascript -e 'tell application "System Events" to keystroke "v" using command down' 2>/tmp/eg-key.err; then
+    KEYED=1
+  else
+    echo "System Events 发送按键失败：$(cat /tmp/eg-key.err)；改用 CGEvent"
+    osascript -l JavaScript -e "ObjC.import('CoreGraphics');
+      for (const down of [true, false]) {
+        const e = \$.CGEventCreateKeyboardEvent(null, 9, down);
+        \$.CGEventSetFlags(e, \$.kCGEventFlagMaskCommand);
+        \$.CGEventPost(\$.kCGHIDEventTap, e);
+      }" && KEYED=2
+  fi
+  for _ in $(seq 1 15); do
+    [[ -e "$CLIP_OUT" ]] && break
+    sleep 0.2
+  done
+  [[ -e "$CLIP_OUT" ]] && break
+  kill -0 "$CPID" 2>/dev/null || break
+  echo "第 ${attempt} 次按 ⌘V 后 3 秒内没有粘贴进去；前台程序：$(front_app)"
+done
+# 粘贴进来后自检窗口马上自己退出（最多等 10 秒）；没有粘贴进来就直接结束它
+if [[ -e "$CLIP_OUT" ]]; then
+  for _ in $(seq 1 50); do
+    kill -0 "$CPID" 2>/dev/null || break
+    sleep 0.2
+  done
 fi
-sleep 2
-screencapture -x "$SHOTS/10-clipboard-paste.png" || true
-wait "$CPID"
+kill "$CPID" 2>/dev/null
+wait "$CPID" 2>/dev/null
+CPID=""
 PASTED=$(python3 -c "import json; print(json.load(open('$CLIP_OUT'))['pasted'])" 2>/dev/null)
 echo "输入框内容：${PASTED}（按键方式 ${KEYED}）"
 if [[ "$PASTED" == "203.0.113.7" ]]; then

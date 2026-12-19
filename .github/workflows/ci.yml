@@ -86,24 +86,77 @@ jobs:
           Copy-Item target\release\egress-guard-gui.exe $gui
           Copy-Item (Join-Path $dir 'x64\*.dll') $gui
           Get-ChildItem $gui | Select-Object Name, Length
+      # 自检窗口复制好文字、拿到焦点后写出 clipboard.json.ready，输入框一有内容就写出 clipboard.json 并退出。
+      # 窗口不一定在前台（Windows 的前台锁），这时 Ctrl+V 会送到别的窗口：最多按 3 次，每次之前确认它在前台
       - name: 复制粘贴：界面与系统剪贴板互通（Ctrl+C / Ctrl+V）
         shell: pwsh
         env:
           GALLIUM_DRIVER: llvmpipe
         run: |
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class Clip {
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
+            [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
+            public static string Title(IntPtr h) { var s = new StringBuilder(256); GetWindowText(h, s, s.Capacity); return s.ToString(); }
+          }
+          '@
           $out = Join-Path $env:RUNNER_TEMP 'clipboard.json'
+          $ready = "$out.ready"
+          Remove-Item $out, $ready -ErrorAction SilentlyContinue
           Set-Clipboard -Value 'before'
           $err = Join-Path $env:RUNNER_TEMP 'clipboard.err'
-          $p = Start-Process (Join-Path $env:RUNNER_TEMP 'gui\egress-guard-gui.exe') -ArgumentList '--clipboard-selftest', $out, '16' -PassThru -RedirectStandardError $err
-          Start-Sleep 8
+          # 最后一个参数是最长运行秒数（粘贴进来就提前退出）
+          $p = Start-Process (Join-Path $env:RUNNER_TEMP 'gui\egress-guard-gui.exe') -ArgumentList '--clipboard-selftest', $out, '90' -PassThru -RedirectStandardError $err
+          # 留住进程句柄，退出后才读得到退出码
+          $null = $p.Handle
+          $t = (Get-Date).AddSeconds(30)
+          while (-not (Test-Path $ready) -and -not $p.HasExited -and (Get-Date) -lt $t) { Start-Sleep -Milliseconds 200 }
           if ($p.HasExited) { Get-Content $err -ErrorAction SilentlyContinue; Write-Error "自检窗口启动失败（退出码 $($p.ExitCode)）" }
+          if (-not (Test-Path $ready)) { Write-Warning '自检窗口 30 秒内没有拿到焦点，下面把它调到前台' }
           $copied = Get-Clipboard -Raw
           if ($copied -ne 'egress-guard-copy-ok') { Write-Error "界面里复制的文字没有到系统剪贴板：$copied" }
           else { 'OK：界面里复制的文字到了系统剪贴板' }
           Set-Clipboard -Value '203.0.113.7'
-          Add-Type -AssemblyName System.Windows.Forms
-          [System.Windows.Forms.SendKeys]::SendWait('^v')
-          if (-not $p.WaitForExit(30000)) { $p.Kill(); Write-Error '自检窗口没有按时退出' }
+          $h = [Clip]::FindWindow([NullString]::Value, 'Egress Guard 剪贴板自检')
+          if ($h -eq [IntPtr]::Zero) { Write-Warning '按标题找不到自检窗口，没法把它调到前台' }
+          for ($i = 1; $i -le 3 -and -not (Test-Path $out) -and -not $p.HasExited; $i++) {
+            $fg = [Clip]::GetForegroundWindow()
+            if ($h -ne [IntPtr]::Zero -and $fg -ne $h) {
+              "第 $i 次：前台窗口是「$([Clip]::Title($fg))」，先把自检窗口调到前台"
+              [Clip]::SetForegroundWindow($h) | Out-Null
+              Start-Sleep -Milliseconds 300
+              $r = New-Object Clip+RECT
+              if ([Clip]::GetForegroundWindow() -ne $h -and [Clip]::GetWindowRect($h, [ref]$r)) {
+                # 系统不让切换（前台锁）：把窗口置顶，再点一下它的中间（点击总能激活窗口）
+                [Clip]::SetWindowPos($h, [IntPtr]::new(-1), 0, 0, 0, 0, 0x43) | Out-Null
+                [Clip]::SetCursorPos([int](($r.Left + $r.Right) / 2), [int](($r.Top + $r.Bottom) / 2)) | Out-Null
+                [Clip]::mouse_event(0x2, 0, 0, 0, [UIntPtr]::Zero)
+                [Clip]::mouse_event(0x4, 0, 0, 0, [UIntPtr]::Zero)
+                Start-Sleep -Milliseconds 300
+              }
+            }
+            [System.Windows.Forms.SendKeys]::SendWait('^v')
+            $t = (Get-Date).AddSeconds(3)
+            while (-not (Test-Path $out) -and -not $p.HasExited -and (Get-Date) -lt $t) { Start-Sleep -Milliseconds 100 }
+            if (-not (Test-Path $out)) { "第 $i 次按 Ctrl+V 后 3 秒内没有粘贴进去，前台窗口是「$([Clip]::Title([Clip]::GetForegroundWindow()))」" }
+          }
+          if (-not (Test-Path $out)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            Get-Content $err -ErrorAction SilentlyContinue
+            Write-Error 'Ctrl+V 没有把系统剪贴板的内容粘贴进输入框（按了 3 次）'
+          }
+          if (-not $p.WaitForExit(15000)) { $p.Kill(); Write-Error '自检窗口没有按时退出' }
           $pasted = (Get-Content $out -Raw | ConvertFrom-Json).pasted
           "输入框内容：$pasted"
           if ($pasted -ne '203.0.113.7') { Write-Error 'Ctrl+V 没有把系统剪贴板的内容粘贴进输入框' }

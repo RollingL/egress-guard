@@ -576,8 +576,6 @@ fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
 /// 剪贴板自检（CI 用）：程序启动时复制的文字。
 pub const CLIPBOARD_PROBE_COPY: &str = "egress-guard-copy-ok";
 
-/// 剪贴板自检（CI 用）：打开一个只有输入框的窗口并让它获得焦点。
-///
 /// 发一条测试通知，打印使用的方式（CI 用：之后截图看通知有没有出现）。
 pub fn notify_selftest() -> Result<()> {
     let how = notify::try_show("Egress Guard 通知测试", "自动泄露测试发现泄露、发现新版本时会这样提醒你。")?;
@@ -585,33 +583,56 @@ pub fn notify_selftest() -> Result<()> {
     Ok(())
 }
 
-/// 第一帧把 [`CLIPBOARD_PROBE_COPY`] 复制到系统剪贴板（检查「复制」能到达其他程序）；
-/// 之后 CI 往系统剪贴板放一段文字、模拟按下 ⌘V / Ctrl+V，`seconds` 秒后把输入框里的内容
-/// 写入 `out`（JSON：`{"pasted": "..."}`）并退出（检查「粘贴」能从其他程序拿到内容）。
+/// 剪贴板自检（CI 用）：打开一个只有输入框的窗口并让它获得焦点。
+///
+/// 第一帧把 [`CLIPBOARD_PROBE_COPY`] 复制到系统剪贴板（检查「复制」能到达其他程序）；复制完、窗口也拿到焦点后
+/// 写出空文件 `<out>.ready`。CI 看到它再往系统剪贴板放一段文字、模拟按下 ⌘V / Ctrl+V，输入框里一有内容
+/// 就写入 `out`（JSON：`{"pasted": "..."}`）并退出（检查「粘贴」能从其他程序拿到内容）；按键没送到这个窗口时
+/// CI 可以把窗口调到前台再按。`seconds` 秒后还没有粘贴进来也照样写入（内容为空）并退出。
+///
+/// 窗口不在前台时每 0.5 秒再要一次焦点：Windows 不一定答应把窗口放到前台（前台锁），只要一次的话
+/// 窗口可能一直在后面，按键就送到了别的窗口。
 pub fn clipboard_selftest(out: PathBuf, seconds: f64) -> Result<()> {
     struct Probe {
         text: String,
         out: PathBuf,
         deadline: f64,
         started: bool,
+        /// 上次要焦点的时间。
+        focus_asked: f64,
+        ready: bool,
         done: bool,
+    }
+    /// 先写临时文件再改名：CI 看到文件时内容已经完整。
+    fn write_file(path: &std::path::Path, text: &str) {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)) {
+            eprintln!("无法写入 {}: {e}", path.display());
+        }
     }
     impl eframe::App for Probe {
         fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+            let (now, focused) = ctx.input(|i| (i.time, i.viewport().focused == Some(true)));
             if !self.started {
                 self.started = true;
                 ctx.copy_text(CLIPBOARD_PROBE_COPY.to_owned());
+            } else if focused && !self.ready {
+                // 第一帧结束时复制的文字已经交给了系统剪贴板
+                self.ready = true;
+                let mut ready = self.out.as_os_str().to_owned();
+                ready.push(".ready");
+                write_file(std::path::Path::new(&ready), "");
+            }
+            if !focused && now - self.focus_asked >= 0.5 {
+                self.focus_asked = now;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 #[cfg(target_os = "macos")]
                 tray::bring_to_front();
             }
-            let now = ctx.input(|i| i.time);
-            if now >= self.deadline && !self.done {
+            if !self.done && (!self.text.is_empty() || now >= self.deadline) {
                 self.done = true;
-                let json = serde_json::json!({ "pasted": self.text });
-                if let Err(e) = std::fs::write(&self.out, json.to_string()) {
-                    eprintln!("无法写入 {}: {e}", self.out.display());
-                }
+                write_file(&self.out, &serde_json::json!({ "pasted": self.text }).to_string());
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -632,7 +653,15 @@ pub fn clipboard_selftest(out: PathBuf, seconds: f64) -> Result<()> {
         native_options(viewport),
         Box::new(move |cc| {
             theme::setup_fonts(&cc.egui_ctx);
-            Ok(Box::new(Probe { text: String::new(), out, deadline: seconds, started: false, done: false }))
+            Ok(Box::new(Probe {
+                text: String::new(),
+                out,
+                deadline: seconds,
+                started: false,
+                focus_asked: f64::NEG_INFINITY,
+                ready: false,
+                done: false,
+            }))
         }),
     )
     .map_err(|e| anyhow::anyhow!("界面启动失败: {e}"))
