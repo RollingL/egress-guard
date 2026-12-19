@@ -21,7 +21,7 @@ ANCHOR = "com.apple/eg-stress"
 PHASE = 30
 THREADS = 8
 TARGET = ("1.1.1.1", 443)
-DL_HOST = "speed.cloudflare.com"
+DL_HOST = "ash-speed.hetzner.com"
 DL_IP = socket.gethostbyname(DL_HOST)  # 上锁前解析好：上锁后 mDNSResponder 出不去
 
 
@@ -119,12 +119,16 @@ def downloader(stop, res):
         try:
             s.connect((DL_IP, 443))
             t = CTX.wrap_socket(s, server_hostname=DL_HOST)
-            t.sendall(f"GET /__down?bytes=2000000000 HTTP/1.1\r\nHost: {DL_HOST}\r\nConnection: close\r\n\r\n".encode())
+            first = True
+            t.sendall(f"GET /10GB.bin HTTP/1.1\r\nHost: {DL_HOST}\r\nUser-Agent: curl/8.7\r\nConnection: close\r\n\r\n".encode())
             while not stop.is_set():
                 chunk = t.recv(65536)
                 if not chunk:
                     res["kinds"]["dl_eof"] += 1
                     break
+                if first:
+                    first = False
+                    res["dl_status"] = chunk[:15].decode(errors="replace")
                 res["dl_bytes"] += len(chunk)
             t.close()
         except Exception as e:  # noqa: BLE001
@@ -171,6 +175,7 @@ def phase(kind):
         "connect_max_ms": round(ms[-1], 1) if ms else None,
         "connect_over_900ms": slow,
         "download_MB": round(res["dl_bytes"] / 1e6, 1),
+        "download_status": res.get("dl_status"),
         "state_mismatch": mismatch() - m0,
         "failures": res["samples"][:15],
     }
