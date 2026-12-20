@@ -141,7 +141,7 @@ impl ServiceList {
         theme::card(ui, p, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                let w = ui.available_width() - 80.0;
+                let w = theme::field_width_before(ui, "添加");
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.new_url)
                         .id_salt((id, "new"))
@@ -156,12 +156,12 @@ impl ServiceList {
                 }
             });
             if let Some(e) = &self.error {
-                ui.label(RichText::new(e).size(12.0).color(p.red));
+                ui.label(RichText::new(e).size(12.0).color(p.text_of(p.red)));
             }
             if list.is_empty() {
                 theme::hairline(ui, p);
                 ui.add_space(6.0);
-                ui.label(RichText::new("至少需要一个服务才能保存").size(13.0).color(p.red));
+                ui.label(RichText::new("至少需要一个服务才能保存").size(13.0).color(p.text_of(p.red)));
                 ui.add_space(6.0);
             }
             let n = list.len();
@@ -229,7 +229,7 @@ fn service_row(ui: &mut egui::Ui, p: &Palette, i: usize, n: usize, url: &str, pr
         None => (String::new(), p.secondary),
         Some(Probe::Running) => ("检测中…".to_owned(), p.secondary),
         Some(Probe::Done { result: Ok(ip), .. }) => (format!("返回 {ip}"), p.secondary),
-        Some(Probe::Done { result: Err(e), .. }) => (friendly_error(e), p.orange),
+        Some(Probe::Done { result: Err(e), .. }) => (friendly_error(e), p.text_of(p.orange)),
     };
     let raw_error = match probe {
         Some(Probe::Done { result: Err(e), .. }) => Some(e.as_str()),

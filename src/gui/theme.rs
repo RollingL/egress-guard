@@ -39,51 +39,47 @@ pub struct Palette {
     pub indigo: Color32,
     pub gray: Color32,
     pub teal: Color32,
-    pub purple: Color32,
 }
 
 impl Palette {
     pub const LIGHT: Palette = Palette {
         dark: false,
-        bg: Color32::from_rgb(0xF3, 0xF3, 0xF6),
-        card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        sidebar: Color32::from_rgb(0xEA, 0xEA, 0xEE),
-        separator: Color32::from_rgb(0xE3, 0xE3, 0xE8),
-        label: Color32::from_rgb(0x17, 0x18, 0x1C),
-        secondary: Color32::from_rgb(0x6B, 0x6E, 0x76),
-        tertiary: Color32::from_rgb(0xB0, 0xB2, 0xB8),
-        fill: Color32::from_rgb(0xEE, 0xEE, 0xF2),
-        fill_hover: Color32::from_rgb(0xE2, 0xE2, 0xE8),
-        accent: Color32::from_rgb(0x00, 0x6E, 0xE6),
-        // 状态色比 iOS 系统色略深，作为文字时在白底上更易读
-        green: Color32::from_rgb(0x1F, 0xA8, 0x4F),
-        red: Color32::from_rgb(0xE5, 0x3A, 0x30),
-        orange: Color32::from_rgb(0xE8, 0x8A, 0x00),
-        indigo: Color32::from_rgb(0x58, 0x56, 0xD6),
-        gray: Color32::from_rgb(0x8E, 0x8E, 0x93),
-        teal: Color32::from_rgb(0x30, 0xB0, 0xC7),
-        purple: Color32::from_rgb(0xA2, 0x4E, 0xD6),
+        bg: Color32::from_rgb(0xE8, 0xEB, 0xE7),
+        card: Color32::from_rgb(0xF8, 0xF9, 0xF7),
+        sidebar: Color32::from_rgb(0xE8, 0xEB, 0xE7),
+        separator: Color32::from_rgb(0xCD, 0xD3, 0xCD),
+        label: Color32::from_rgb(0x1C, 0x23, 0x20),
+        secondary: Color32::from_rgb(0x5C, 0x66, 0x61),
+        tertiary: Color32::from_rgb(0x9A, 0xA2, 0x9D),
+        fill: Color32::from_rgb(0xE6, 0xE9, 0xE5),
+        fill_hover: Color32::from_rgb(0xDA, 0xDF, 0xD9),
+        accent: Color32::from_rgb(0x1F, 0x5E, 0x8A),
+        green: Color32::from_rgb(0x17, 0x91, 0x4F),
+        red: Color32::from_rgb(0xCF, 0x3A, 0x2C),
+        orange: Color32::from_rgb(0xC9, 0x85, 0x00),
+        indigo: Color32::from_rgb(0x4F, 0x55, 0xB8),
+        gray: Color32::from_rgb(0x8A, 0x91, 0x8C),
+        teal: Color32::from_rgb(0x2A, 0x93, 0xA6),
     };
 
     pub const DARK: Palette = Palette {
         dark: true,
-        bg: Color32::from_rgb(0x1B, 0x1B, 0x1E),
-        card: Color32::from_rgb(0x2A, 0x2A, 0x2E),
-        sidebar: Color32::from_rgb(0x22, 0x22, 0x25),
-        separator: Color32::from_rgb(0x3A, 0x3A, 0x3C),
-        label: Color32::from_rgb(0xF5, 0xF5, 0xF7),
-        secondary: Color32::from_rgb(0x98, 0x98, 0x9D),
-        tertiary: Color32::from_rgb(0x63, 0x63, 0x66),
-        fill: Color32::from_rgb(0x3A, 0x3A, 0x3C),
-        fill_hover: Color32::from_rgb(0x48, 0x48, 0x4A),
-        accent: Color32::from_rgb(0x0A, 0x84, 0xFF),
-        green: Color32::from_rgb(0x30, 0xD1, 0x58),
-        red: Color32::from_rgb(0xFF, 0x45, 0x3A),
-        orange: Color32::from_rgb(0xFF, 0x9F, 0x0A),
-        indigo: Color32::from_rgb(0x5E, 0x5C, 0xE6),
-        gray: Color32::from_rgb(0x8E, 0x8E, 0x93),
-        teal: Color32::from_rgb(0x40, 0xC8, 0xE0),
-        purple: Color32::from_rgb(0xBF, 0x5A, 0xF2),
+        bg: Color32::from_rgb(0x17, 0x1B, 0x19),
+        card: Color32::from_rgb(0x20, 0x25, 0x22),
+        sidebar: Color32::from_rgb(0x17, 0x1B, 0x19),
+        separator: Color32::from_rgb(0x34, 0x3B, 0x37),
+        label: Color32::from_rgb(0xE4, 0xE9, 0xE5),
+        secondary: Color32::from_rgb(0x9A, 0xA3, 0x9E),
+        tertiary: Color32::from_rgb(0x5F, 0x68, 0x63),
+        fill: Color32::from_rgb(0x2B, 0x31, 0x2E),
+        fill_hover: Color32::from_rgb(0x35, 0x3C, 0x38),
+        accent: Color32::from_rgb(0x7F, 0xB4, 0xDE),
+        green: Color32::from_rgb(0x3C, 0xCB, 0x7A),
+        red: Color32::from_rgb(0xFF, 0x5F, 0x4F),
+        orange: Color32::from_rgb(0xF2, 0xA9, 0x3B),
+        indigo: Color32::from_rgb(0x8E, 0x93, 0xF0),
+        gray: Color32::from_rgb(0x8A, 0x91, 0x8C),
+        teal: Color32::from_rgb(0x4C, 0xC3, 0xD6),
     };
 
     pub fn of(ui: &Ui) -> Palette {
@@ -168,13 +164,13 @@ fn system_fonts() -> SystemFonts {
     let ui = if cfg!(windows) { 1 } else { 0 };
     SystemFonts {
         regular: read(&[("msyh.ttc", ui), ("msyh.ttf", 0), ("Deng.ttf", 0), ("simhei.ttf", 0), ("simsun.ttc", 0)]),
-        bold: read(&[("msyhbd.ttc", ui), ("msyhbd.ttf", 0), ("Dengb.ttf", 0)]),
+        bold: first_with_bold([("msyhbd.ttc", ui), ("msyhbd.ttf", 0), ("Dengb.ttf", 0)].iter().filter_map(|(n, i)| font_file(&fonts_dir.join(n)).map(|b| (b, *i)))),
         mono: read(&[("consola.ttf", 0)]),
     }
 }
 
 /// macOS：冬青黑体简体中文（Hiragino Sans GB，W3 / W6 两个字重在同一个 ttc 里），
-/// 找不到时退回华文黑体；等宽字体用 Menlo。
+/// 找不到时（或里面没有粗字重时）退回华文黑体；等宽字体用 Menlo。
 #[cfg(target_os = "macos")]
 fn system_fonts() -> SystemFonts {
     let read = |cands: &[(&str, u32)]| cands.iter().find_map(|(p, i)| font_file(Path::new(p)).map(|b| (b, *i)));
@@ -183,10 +179,11 @@ fn system_fonts() -> SystemFonts {
             ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
             ("/System/Library/Fonts/STHeiti Light.ttc", 0),
         ]),
-        bold: read(&[
-            ("/System/Library/Fonts/Hiragino Sans GB.ttc", 1),
-            ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
-        ]),
+        bold: first_with_bold(
+            [("/System/Library/Fonts/Hiragino Sans GB.ttc", 1), ("/System/Library/Fonts/STHeiti Medium.ttc", 0)]
+                .iter()
+                .filter_map(|(p, i)| font_file(Path::new(p)).map(|b| (b, *i))),
+        ),
         mono: read(&[("/System/Library/Fonts/Menlo.ttc", 0)]),
     }
 }
@@ -334,6 +331,64 @@ fn face_index(bytes: &[u8], wanted: u32) -> u32 {
     }
 }
 
+/// 粗体要多重：OS/2 表的字重（usWeightClass）不低于这个值才算粗体（600 = Semibold）。
+const BOLD_WEIGHT: u16 = 600;
+
+/// 字体文件里各字形的字重（OS/2 表的 usWeightClass；读不出来的为 None）。
+/// 普通 ttf / otf 只有一个字形；字体集（.ttc）按文件头里的偏移逐个读。
+fn face_weights(bytes: &[u8]) -> Vec<Option<u16>> {
+    let be32 = |o: usize| bytes.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let be16 = |o: usize| bytes.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    let offsets: Vec<usize> = if bytes.starts_with(b"ttcf") {
+        let n = be32(8).unwrap_or(0).min(64);
+        (0..n).filter_map(|i| be32(12 + 4 * i)).collect()
+    } else {
+        vec![0]
+    };
+    offsets
+        .into_iter()
+        .map(|o| {
+            // 表目录：表数（偏移 4，2 字节），之后每项 16 字节：标签、校验和、偏移、长度
+            let tables = be16(o + 4)? as usize;
+            let os2 = (0..tables.min(256)).find_map(|k| {
+                let rec = o + 12 + 16 * k;
+                (bytes.get(rec..rec + 4)? == b"OS/2").then(|| be32(rec + 8)).flatten()
+            })?;
+            be16(os2 + 4)
+        })
+        .collect()
+}
+
+/// 实际要用的字形序号。粗体要字重不低于 [`BOLD_WEIGHT`]，常规要低于它：给定的序号符合时照用
+/// （Windows 的雅黑 UI 是第 2 个），不符合时换成文件里最合适的一个（粗体取最重的，常规取最接近 400 的）。
+/// 字体集里各字重的顺序以文件里标的字重为准，不靠固定序号；字重读不出来时照旧用给定的序号。
+fn pick_face(bytes: &[u8], wanted: u32, bold: bool) -> u32 {
+    let wanted = face_index(bytes, wanted);
+    let weights = face_weights(bytes);
+    let fits = |w: u16| (w >= BOLD_WEIGHT) == bold;
+    match weights.get(wanted as usize).copied().flatten() {
+        Some(w) if !fits(w) => weights
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| w.filter(|w| fits(*w)).map(|w| (i, w)))
+            .min_by_key(|(_, w)| if bold { u16::MAX - w } else { w.abs_diff(400) })
+            .map_or(wanted, |(i, _)| i as u32),
+        _ => wanted,
+    }
+}
+
+/// 粗体候选里第一个真有粗字重字形的文件；都没有时用第一个找得到的。
+fn first_with_bold(found: impl Iterator<Item = Face>) -> Option<Face> {
+    let mut fallback = None;
+    for (bytes, index) in found {
+        if face_weights((*bytes).as_ref()).into_iter().flatten().any(|w| w >= BOLD_WEIGHT) {
+            return Some((bytes, index));
+        }
+        fallback.get_or_insert((bytes, index));
+    }
+    fallback
+}
+
 /// 字形图集（egui 把画过的字存成一张贴图）的边长上限。
 ///
 /// egui 默认用显卡支持的最大宽度（Mac 上 16384 像素），高度不够就翻倍，满 80% 才清空：
@@ -389,8 +444,13 @@ fn load_fonts(ctx: &egui::Context, regular_offset: f32, bold_offset: f32) {
     let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
 
     let SystemFonts { regular, bold: bold_font, mono } = system_fonts();
-    let ui_face = |(bytes, index): Face| {
-        let index = face_index((*bytes).as_ref(), index);
+    let ui_face = |(bytes, index): Face, bold: bool, what: &str| {
+        let index = pick_face((*bytes).as_ref(), index, bold);
+        if regular_offset == 0.0 && bold_offset == 0.0 {
+            let weight = face_weights((*bytes).as_ref()).get(index as usize).copied().flatten();
+            let weight = weight.map_or_else(|| "未知".to_owned(), |w| w.to_string());
+            log::info!("界面字体：{what}用第 {} 个字形（字重 {weight}）", index + 1);
+        }
         egui::FontData::from_blob(bytes, index)
     };
     let shifted = |mut d: egui::FontData, factor: f32| {
@@ -398,17 +458,17 @@ fn load_fonts(ctx: &egui::Context, regular_offset: f32, bold_offset: f32) {
         d
     };
     if let Some(face) = mono {
-        fonts.font_data.insert("consolas".into(), ui_face(face).into());
+        fonts.font_data.insert("consolas".into(), ui_face(face, false, "等宽").into());
         fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "consolas".into());
     }
     if let Some(bytes) = regular {
-        fonts.font_data.insert("cjk".into(), shifted(ui_face(bytes), regular_offset).into());
+        fonts.font_data.insert("cjk".into(), shifted(ui_face(bytes, false, "常规"), regular_offset).into());
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "cjk".into());
         fonts.families.entry(FontFamily::Monospace).or_default().push("cjk".into());
     }
     let mut bold_family = Vec::new();
     if let Some(bytes) = bold_font {
-        fonts.font_data.insert("cjk-bold".into(), shifted(ui_face(bytes), bold_offset).into());
+        fonts.font_data.insert("cjk-bold".into(), shifted(ui_face(bytes, true, "粗体"), bold_offset).into());
         bold_family.push("cjk-bold".to_owned());
     } else if fonts.font_data.contains_key("cjk") {
         bold_family.push("cjk".to_owned());
@@ -470,7 +530,7 @@ pub fn apply_style(ctx: &egui::Context) {
             v.selection.bg_fill = p.accent.gamma_multiply(0.35);
             v.selection.stroke = Stroke::new(1.5, p.accent);
 
-            let r = CornerRadius::same(7);
+            let r = CornerRadius::same(6);
             let w = &mut v.widgets;
             w.noninteractive.bg_fill = p.card;
             w.noninteractive.weak_bg_fill = p.card;
@@ -491,7 +551,8 @@ pub fn apply_style(ctx: &egui::Context) {
                 wv.corner_radius = r;
                 wv.expansion = 0.0;
             }
-            w.hovered.bg_stroke = Stroke::new(1.0, p.separator);
+            w.inactive.bg_stroke = Stroke::new(1.0, p.separator);
+            w.hovered.bg_stroke = Stroke::new(1.0, p.secondary);
             w.active.bg_stroke = Stroke::new(1.5, p.accent);
         });
     }
@@ -529,7 +590,8 @@ pub fn footnote(ui: &mut Ui, p: &Palette, text: &str) {
 pub fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
         .fill(p.card)
-        .corner_radius(CornerRadius::same(12))
+        .stroke(Stroke::new(1.0, p.separator))
+        .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(16, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -573,6 +635,25 @@ pub fn row(ui: &mut Ui, p: &Palette, title: &str, sub: Option<&str>, right: impl
     });
 }
 
+/// 前面带一盏小灯的列表行（标题 + 一行说明），灯和标题对齐。
+pub fn lamp_row(ui: &mut Ui, p: &Palette, color: Color32, title: &str, sub: &str, right: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(44.0);
+        let (slot, _) = ui.allocate_exact_size(Vec2::new(12.0, 18.0), Sense::hover());
+        let title_rect = ui
+            .vertical(|ui| {
+                ui.add_space(4.0);
+                let t = ui.label(RichText::new(title).color(p.label)).rect;
+                ui.add_space(-6.0);
+                ui.label(RichText::new(sub).size(12.0).color(p.secondary));
+                t
+            })
+            .inner;
+        lamp(ui.painter(), Pos2::new(slot.center().x, title_rect.center().y), 4.0, color, true);
+        ui.with_layout(Layout::right_to_left(Align::Center), right);
+    });
+}
+
 // ---------------- 控件 ----------------
 
 /// iOS 风格开关。
@@ -584,28 +665,30 @@ pub fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool) -> Response {
         resp.mark_changed();
     }
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
-    let off_fill = if p.dark { Color32::from_rgb(0x39, 0x39, 0x3D) } else { Color32::from_rgb(0xE5, 0xE5, 0xEA) };
+    let off_fill = if p.dark { p.fill } else { Color32::from_rgb(0xD5, 0xDA, 0xD4) };
     let fill = lerp_color(off_fill, p.green, t);
     let radius = rect.height() / 2.0;
-    ui.painter().rect_filled(rect, CornerRadius::same(radius as u8), fill);
-    let knob_r = radius - 2.0;
+    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+    let knob_r = radius - 3.0;
     let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
     let c = Pos2::new(x, rect.center().y);
-    ui.painter().circle_filled(c + Vec2::new(0.0, 1.0), knob_r, Color32::from_black_alpha(30));
-    ui.painter().circle_filled(c, knob_r, Color32::WHITE);
+    let knob = Rect::from_center_size(c, Vec2::splat(knob_r * 2.0));
+    ui.painter().rect_filled(knob.translate(Vec2::new(0.0, 1.0)), CornerRadius::same(5), Color32::from_black_alpha(30));
+    ui.painter().rect_filled(knob, CornerRadius::same(5), Color32::WHITE);
     resp
 }
 
 /// 带悬停与按下反馈的填充按钮：悬停时颜色渐变，按下时略微收缩、变暗。
-fn push_button(
-    ui: &mut Ui,
-    text: &str,
-    font: FontId,
-    text_color: Color32,
+/// 按钮的颜色：文字、底色、悬停时的底色、边框（没有边框为 None）。
+struct ButtonColors {
+    text: Color32,
     fill: Color32,
-    hover_fill: Color32,
-    enabled: bool,
-) -> Response {
+    hover: Color32,
+    border: Option<Color32>,
+}
+
+fn push_button(ui: &mut Ui, text: &str, font: FontId, colors: ButtonColors, enabled: bool) -> Response {
+    let ButtonColors { text: text_color, fill, hover: hover_fill, border } = colors;
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, text_color);
     let pad = ui.spacing().button_padding;
     let size = Vec2::new(galley.size().x + pad.x * 2.0, (galley.size().y + pad.y * 2.0).max(28.0));
@@ -622,7 +705,10 @@ fn push_button(
         }
         let r = rect.shrink(pr * 1.2);
         let painter = ui.painter();
-        painter.rect_filled(r, CornerRadius::same(7), bg);
+        painter.rect_filled(r, CornerRadius::same(6), bg);
+        if let Some(b) = border {
+            painter.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, b), egui::StrokeKind::Inside);
+        }
         painter.galley_with_override_text_color(r.center() - galley.size() / 2.0, galley, fg);
         if resp.has_focus() {
             painter.rect_stroke(rect.expand(2.0), CornerRadius::same(9), Stroke::new(2.0, ACCENT_FOCUS), egui::StrokeKind::Outside);
@@ -638,15 +724,23 @@ fn push_button(
 /// 键盘焦点环颜色。
 const ACCENT_FOCUS: Color32 = Color32::from_rgb(0x4C, 0x9A, 0xFF);
 
-/// 实心强调色按钮（主要操作）。
-pub fn accent_button(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Response {
-    let hover = lerp_color(p.accent, if p.dark { Color32::WHITE } else { Color32::BLACK }, 0.12);
-    push_button(ui, text, bold(14.0), Color32::WHITE, p.accent, hover, enabled)
+/// 一行「输入框 + 主要操作按钮」里输入框的宽度：按钮贴住右边，输入框占满剩下的宽度。
+pub fn field_width_before(ui: &Ui, button_text: &str) -> f32 {
+    let galley = ui.painter().layout_no_wrap(button_text.to_owned(), bold(14.0), Color32::WHITE);
+    let button = galley.size().x + ui.spacing().button_padding.x * 2.0;
+    (ui.available_width() - button - ui.spacing().item_spacing.x).max(80.0)
 }
 
-/// 灰色填充按钮（次要操作）。
+/// 主要操作按钮：墨色实心（深色模式下是浅色实心）。
+pub fn accent_button(ui: &mut Ui, p: &Palette, text: &str, enabled: bool) -> Response {
+    let hover = lerp_color(p.label, if p.dark { Color32::BLACK } else { Color32::WHITE }, 0.15);
+    push_button(ui, text, bold(14.0), ButtonColors { text: p.card, fill: p.label, hover, border: None }, enabled)
+}
+
+/// 次要操作按钮：浅底 + 细边框。
 pub fn gray_button(ui: &mut Ui, p: &Palette, text: &str) -> Response {
-    push_button(ui, text, FontId::proportional(14.0), p.label, p.fill, p.fill_hover, true)
+    let colors = ButtonColors { text: p.label, fill: p.fill, hover: p.fill_hover, border: Some(p.separator) };
+    push_button(ui, text, FontId::proportional(14.0), colors, true)
 }
 
 /// 无边框的文字按钮（链接样式）：悬停时颜色渐淡。
@@ -680,12 +774,41 @@ pub fn minus_button(ui: &mut Ui, p: &Palette) -> Response {
 
 /// 胶囊标签（固定高度，不随行高拉伸）。
 pub fn chip(ui: &mut Ui, color: Color32, text: &str) -> Response {
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(12.0), color);
-    let size = Vec2::new(galley.size().x + 16.0, 20.0);
+    let fg = status_text(ui.visuals().dark_mode, color);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(13.0), fg);
+    let size = Vec2::new(galley.size().x + 14.0, 20.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(10), color.gamma_multiply(0.16));
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+    let c = Pos2::new(rect.left() + 4.0, rect.center().y);
+    lamp(ui.painter(), c, 3.5, color, true);
+    ui.painter().galley(Pos2::new(rect.left() + 14.0, rect.center().y - galley.size().y / 2.0), galley, fg);
     resp
+}
+
+/// 状态色用作文字时的颜色：浅色模式下压暗 30%，在浅底上对比度不低于 4.5:1
+/// （灯、开关、线路图仍用原来的亮色）；深色模式下原色已经够亮。
+pub fn status_text(dark: bool, color: Color32) -> Color32 {
+    if dark {
+        color
+    } else {
+        lerp_color(color, Color32::BLACK, 0.30)
+    }
+}
+
+impl Palette {
+    /// 见 [`status_text`]。
+    pub fn text_of(&self, color: Color32) -> Color32 {
+        status_text(self.dark, color)
+    }
+}
+
+/// 信号灯：亮着时实心 + 一圈淡光，熄灭时空心圈。
+pub fn lamp(painter: &egui::Painter, c: Pos2, r: f32, color: Color32, lit: bool) {
+    if lit {
+        painter.circle_filled(c, r + 3.0, color.gamma_multiply(0.18));
+        painter.circle_filled(c, r, color);
+    } else {
+        painter.circle_stroke(c, r - 0.5, Stroke::new(1.5, color));
+    }
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -712,6 +835,8 @@ pub enum Glyph {
     Clock,
     /// 挂锁（防泄露锁）。
     Lock,
+    /// 表格（pf 规则）。
+    Table,
 }
 
 /// 盾牌轮廓的多边形（凸多边形，坐标归一化到 0..1）。
@@ -813,6 +938,14 @@ pub fn paint_glyph(painter: &egui::Painter, rect: Rect, glyph: Glyph, color: Col
             let body = Rect::from_min_max(at(0.22, 0.46), at(0.78, 0.86));
             painter.rect_filled(body, CornerRadius::same((s * 0.08) as u8), color);
         }
+        Glyph::Table => {
+            let st = Stroke::new(s * 0.09, color);
+            let r = Rect::from_min_max(at(0.18, 0.22), at(0.82, 0.78));
+            painter.rect_stroke(r, CornerRadius::same((s * 0.08) as u8), st, egui::StrokeKind::Middle);
+            painter.line_segment([at(0.18, 0.41), at(0.82, 0.41)], st);
+            painter.line_segment([at(0.18, 0.59), at(0.82, 0.59)], st);
+            painter.line_segment([at(0.40, 0.41), at(0.40, 0.78)], st);
+        }
         Glyph::Lines => {
             for (i, w) in [0.56, 0.44, 0.56].iter().enumerate() {
                 let y = 0.30 + i as f32 * 0.20;
@@ -820,19 +953,6 @@ pub fn paint_glyph(painter: &egui::Painter, rect: Rect, glyph: Glyph, color: Col
             }
         }
     }
-}
-
-/// 彩色圆角方块 + 白色符号（类似"系统设置"侧边栏图标）。
-pub fn app_icon(ui: &mut Ui, size: f32, bg: Color32, glyph: Glyph) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    paint_app_icon(ui.painter(), rect, bg, glyph);
-    resp
-}
-
-pub fn paint_app_icon(painter: &egui::Painter, rect: Rect, bg: Color32, glyph: Glyph) {
-    painter.rect_filled(rect, CornerRadius::same((rect.width() * 0.24) as u8), bg);
-    let inner = rect.shrink(rect.width() * 0.18);
-    paint_glyph(painter, inner, glyph, Color32::WHITE);
 }
 
 /// 出口通路的状态。
@@ -971,36 +1091,63 @@ pub fn route_diagram(ui: &mut Ui, p: &Palette, route: Route, color: Color32, lab
     for (i, c) in [left, gate, right].into_iter().enumerate() {
         let (main, sub) = labels[i];
         let is_ip = i == 2;
-        let main_font = if is_ip { bold(17.0) } else { FontId::proportional(13.5) };
-        painter.text(Pos2::new(c.x, ty), Align2::CENTER_TOP, main, main_font, p.label);
-        let sub_y = ty + if is_ip { 24.0 } else { 20.0 };
-        let sub_color = if i == 1 { color } else { p.secondary };
-        painter.text(Pos2::new(c.x, sub_y), Align2::CENTER_TOP, sub, FontId::proportional(12.0), sub_color);
+        let main_font = if is_ip { FontId::monospace(15.0) } else { FontId::proportional(13.5) };
+        let main_g = painter.layout_no_wrap(main.to_owned(), main_font, p.label);
+        let x = if is_ip { c.x.min(rect.right() - main_g.size().x / 2.0) } else { c.x };
+        painter.galley(Pos2::new(x - main_g.size().x / 2.0, ty), main_g, p.label);
+        let sub_y = ty + if is_ip { 22.0 } else { 20.0 };
+        let sub_color = if i == 1 { p.text_of(color) } else { p.secondary };
+        painter.text(Pos2::new(x, sub_y), Align2::CENTER_TOP, sub, FontId::proportional(12.0), sub_color);
     }
 }
 
 /// 侧边栏导航项。
 pub struct NavItem<'a> {
+    /// 这一项之前空出一段（分组）。
+    pub gap: bool,
+    /// 状态灯（颜色，是否亮）；没有灯的项画单色图标。
+    pub lamp: Option<(Color32, bool)>,
+    /// 这一项是「本机 → 互联网」线路上的一层保护。
+    pub on_route: bool,
+    /// 这一层正在拦截：线从这里往后变成虚线。
+    pub stop: bool,
     pub glyph: Glyph,
-    pub icon_bg: Color32,
     pub text: &'a str,
     pub badge: Option<&'a str>,
 }
 
-/// 侧边栏导航列表。选中项的蓝色高亮会从旧位置滑到新位置，文字颜色随之过渡。
+/// 侧边栏导航列表。选中项的底板会从旧位置滑到新位置。
+/// 线路上的各层画在一条「本机 → 互联网」的竖线上：`all_clear`（全部放行）时线是绿色。
 /// 返回被点击的序号。
-pub fn nav_list(ui: &mut Ui, p: &Palette, items: &[NavItem], selected: usize) -> Option<usize> {
+pub fn nav_list(ui: &mut Ui, p: &Palette, items: &[NavItem], selected: usize, all_clear: bool) -> Option<usize> {
     let w = ui.available_width();
     let mut rects = Vec::with_capacity(items.len());
     let mut clicked = None;
-    for (i, _) in items.iter().enumerate() {
+    let mut line_top = None;
+    let mut line_bottom = None;
+    for (i, item) in items.iter().enumerate() {
+        if item.gap {
+            ui.add_space(14.0);
+        }
+        let on_line = item.on_route;
+        if on_line && line_top.is_none() {
+            // 线的起点：「本机」
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+            line_top = Some(r);
+        }
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         if resp.clicked() {
             clicked = Some(i);
         }
         rects.push((rect, resp));
-        ui.add_space(-4.0);
+        let next_on_line = items.get(i + 1).is_some_and(|n| n.on_route && !n.gap);
+        if on_line && !next_on_line {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+            line_bottom = Some(r);
+        } else {
+            ui.add_space(-4.0);
+        }
     }
     let ctx = ui.ctx().clone();
     let target = rects[selected.min(rects.len() - 1)].0;
@@ -1015,20 +1162,56 @@ pub fn nav_list(ui: &mut Ui, p: &Palette, items: &[NavItem], selected: usize) ->
     for (i, (rect, resp)) in rects.iter().enumerate() {
         let h = ease(&ctx, resp.id.with("hover"), resp.hovered() && i != selected, 0.12);
         if h > 0.0 {
-            painter.rect_filled(*rect, CornerRadius::same(7), p.fill_hover.gamma_multiply(0.7 * h));
+            painter.rect_filled(*rect, CornerRadius::same(6), p.fill_hover.gamma_multiply(0.7 * h));
         }
     }
-    painter.rect_filled(hl, CornerRadius::same(7), p.accent);
+    // 选中项：像按下去的键，底板 + 刻线
+    painter.rect_filled(hl, CornerRadius::same(6), p.card);
+    painter.rect_stroke(hl, CornerRadius::same(6), Stroke::new(1.0, p.separator), egui::StrokeKind::Inside);
+
+    // 「本机 → 互联网」的线：拦截的那一层之前是实线，之后是虚线
+    let lx = rects[0].0.left() + 18.0;
+    if let (Some(top), Some(bottom)) = (line_top, line_bottom) {
+        painter.text(Pos2::new(lx - 6.0, top.center().y), Align2::LEFT_CENTER, "本机", FontId::proportional(11.5), p.tertiary);
+        painter.text(Pos2::new(lx - 6.0, bottom.center().y), Align2::LEFT_CENTER, "互联网", FontId::proportional(11.5), p.tertiary);
+        let start = Pos2::new(lx, top.bottom() - 2.0);
+        let end = Pos2::new(lx, bottom.top() + 2.0);
+        let stop_y = items
+            .iter()
+            .zip(&rects)
+            .find(|(it, _)| it.stop)
+            .map(|(_, (r, _))| r.center().y);
+        let solid = if stop_y.is_none() && all_clear { p.green } else { p.secondary };
+        match stop_y {
+            Some(sy) => {
+                painter.line_segment([start, Pos2::new(lx, sy)], Stroke::new(2.0, solid));
+                painter.extend(Shape::dashed_line(&[Pos2::new(lx, sy), end], Stroke::new(1.5, p.tertiary), 4.0, 4.0));
+            }
+            None => {
+                painter.line_segment([start, end], Stroke::new(2.0, solid));
+            }
+        }
+    }
+
     for (item, (rect, _)) in items.iter().zip(&rects) {
-        // 高亮覆盖本行的比例决定文字颜色，滑动时平滑过渡
         let cover = (1.0 - (hl.top() - rect.top()).abs() / rect.height()).clamp(0.0, 1.0);
-        let icon = Rect::from_min_size(Pos2::new(rect.left() + 8.0, rect.center().y - 10.0), Vec2::splat(20.0));
-        paint_app_icon(painter, icon, item.icon_bg, item.glyph);
-        let fg = lerp_color(p.label, Color32::WHITE, cover);
-        painter.text(Pos2::new(icon.right() + 9.0, rect.center().y), Align2::LEFT_CENTER, item.text, FontId::proportional(14.0), fg);
+        let text_x = rect.left() + 34.0;
+        match item.lamp {
+            Some((col, lit)) => {
+                let c = Pos2::new(lx, rect.center().y);
+                // 灯后面垫一块底色，盖住线
+                painter.circle_filled(c, 7.5, lerp_color(p.sidebar, p.card, cover));
+                lamp(painter, c, if item.on_route { 5.0 } else { 6.0 }, col, lit);
+            }
+            None => {
+                let icon = Rect::from_center_size(Pos2::new(lx, rect.center().y), Vec2::splat(18.0));
+                paint_glyph(painter, icon, item.glyph, p.secondary);
+            }
+        }
+        let font = if cover > 0.5 { bold(14.0) } else { FontId::proportional(14.0) };
+        painter.text(Pos2::new(text_x, rect.center().y), Align2::LEFT_CENTER, item.text, font, p.label);
         if let Some(b) = item.badge {
-            let col = lerp_color(p.secondary, Color32::from_gray(235), cover);
-            painter.text(Pos2::new(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, b, FontId::proportional(12.5), col);
+            painter.text(Pos2::new(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, b, FontId::proportional(12.5), p.secondary);
         }
     }
     clicked
@@ -1039,7 +1222,8 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, p: &Palette, value: &mut T, o
     let mut changed = false;
     egui::Frame::new()
         .fill(p.fill)
-        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::new(1.0, p.separator))
+        .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::same(2))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -1050,13 +1234,11 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, p: &Palette, value: &mut T, o
                     let size = Vec2::new(galley.size().x + 24.0, 24.0);
                     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
                     if selected {
-                        let bg = if p.dark { Color32::from_rgb(0x63, 0x63, 0x66) } else { Color32::WHITE };
-                        ui.painter().rect_filled(rect.translate(Vec2::new(0.0, 0.5)), CornerRadius::same(6), Color32::from_black_alpha(20));
-                        ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+                        ui.painter().rect_filled(rect, CornerRadius::same(5), p.label);
                     } else if resp.hovered() {
                         ui.painter().rect_filled(rect, CornerRadius::same(6), p.fill_hover);
                     }
-                    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p.label);
+                    ui.painter().galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, if selected { p.card } else { p.label });
                     if resp.clicked() && !selected {
                         *value = *v;
                         changed = true;
@@ -1107,6 +1289,75 @@ mod tests {
         for data in fonts.font_data.values() {
             assert_eq!(face_index(data.bytes(), 1), 0);
         }
+    }
+
+    /// 造一个只有文件头、表目录和 OS/2 表（字重）的字体集；字重为 None 的字形没有 OS/2 表。
+    fn fake_ttc(weights: &[Option<u16>]) -> Vec<u8> {
+        let n = weights.len();
+        let mut v = b"ttcf\0\x02\0\0".to_vec();
+        v.extend((n as u32).to_be_bytes());
+        let first = 12 + 4 * n;
+        // 每个字形：12 字节表目录头 + 1 项表记录（16 字节）+ 6 字节 OS/2 表（版本、平均宽度、字重）
+        let face_len = 12 + 16 + 6;
+        for i in 0..n {
+            v.extend(((first + i * face_len) as u32).to_be_bytes());
+        }
+        for (i, w) in weights.iter().enumerate() {
+            let o = first + i * face_len;
+            v.extend([0, 1, 0, 0]);
+            v.extend((w.is_some() as u16).to_be_bytes());
+            v.extend([0u8; 6]);
+            v.extend(if w.is_some() { *b"OS/2" } else { *b"name" });
+            v.extend([0u8; 4]);
+            v.extend(((o + 28) as u32).to_be_bytes());
+            v.extend(6u32.to_be_bytes());
+            v.extend([0, 4, 0, 0]);
+            v.extend(w.unwrap_or(0).to_be_bytes());
+        }
+        v
+    }
+
+    #[test]
+    fn faces_are_picked_by_weight() {
+        // 冬青黑体的常见顺序：W3、W6
+        let hiragino = fake_ttc(&[Some(300), Some(600)]);
+        assert_eq!(face_weights(&hiragino), vec![Some(300), Some(600)]);
+        assert_eq!(pick_face(&hiragino, 0, false), 0);
+        assert_eq!(pick_face(&hiragino, 1, true), 1);
+        // 顺序反过来时也拿到对的字重
+        let reversed = fake_ttc(&[Some(600), Some(300)]);
+        assert_eq!(pick_face(&reversed, 1, true), 0);
+        assert_eq!(pick_face(&reversed, 0, false), 1);
+        // 多个字重：粗体取最重的，常规取最接近 400 的
+        let many = fake_ttc(&[Some(300), Some(400), Some(600), Some(800)]);
+        assert_eq!(pick_face(&many, 0, true), 3);
+        assert_eq!(pick_face(&many, 3, false), 1);
+        // 给定的序号已经合适：照用（雅黑的第 2 个字形是 UI 版）
+        let yahei = fake_ttc(&[Some(400), Some(400)]);
+        assert_eq!(pick_face(&yahei, 1, false), 1);
+        // 没有粗字重、读不出字重：照旧用给定的序号（超出范围时用第 1 个）
+        assert_eq!(pick_face(&fake_ttc(&[Some(300), Some(300)]), 1, true), 1);
+        assert_eq!(pick_face(&fake_ttc(&[None, None]), 1, true), 1);
+        assert_eq!(pick_face(&fake_ttc(&[Some(300)]), 1, true), 0);
+        assert_eq!(face_weights(b""), vec![None]);
+        assert_eq!(face_weights(b"ttcf\0\x02\0\0\xff\xff\xff\xff"), Vec::<Option<u16>>::new());
+        // egui 自带的字体读得出字重
+        let fonts = egui::FontDefinitions::default();
+        for data in fonts.font_data.values() {
+            assert!(face_weights(data.bytes())[0].is_some());
+        }
+    }
+
+    #[test]
+    fn bold_candidates_skip_files_without_a_bold_face() {
+        let blob = |w: &[Option<u16>]| -> Blob { Arc::new(fake_ttc(w)) };
+        let light = blob(&[Some(300), Some(300)]);
+        let medium = blob(&[Some(600)]);
+        let picked = first_with_bold([(light.clone(), 1), (medium.clone(), 0)].into_iter()).unwrap();
+        assert!(Arc::ptr_eq(&picked.0, &medium));
+        let picked = first_with_bold([(light.clone(), 1)].into_iter()).unwrap();
+        assert!(Arc::ptr_eq(&picked.0, &light));
+        assert!(first_with_bold(std::iter::empty()).is_none());
     }
 
     #[test]

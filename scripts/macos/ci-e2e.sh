@@ -126,8 +126,27 @@ sw_vers
 sudo pfctl -s info | head -3
 sudo pfctl -s rules 2>/dev/null | head -20
 
+step "界面字体（各字形的字重，600 以上算粗体）"
+python3 - <<'PY'
+import struct
+for path in ["/System/Library/Fonts/Hiragino Sans GB.ttc", "/System/Library/Fonts/STHeiti Medium.ttc"]:
+    try:
+        b = open(path, "rb").read()
+    except OSError as e:
+        print(path, "读不了：", e)
+        continue
+    offs = [struct.unpack(">I", b[12 + 4 * i:16 + 4 * i])[0] for i in range(struct.unpack(">I", b[8:12])[0])] if b[:4] == b"ttcf" else [0]
+    for i, o in enumerate(offs):
+        n = struct.unpack(">H", b[o + 4:o + 6])[0]
+        tables = {b[o + 12 + 16 * k:o + 16 + 16 * k]: struct.unpack(">I", b[o + 20 + 16 * k:o + 24 + 16 * k])[0] for k in range(n)}
+        os2 = tables.get(b"OS/2")
+        weight = struct.unpack(">H", b[os2 + 4:os2 + 6])[0] if os2 is not None else None
+        print(f"{path} 第 {i + 1} 个字形：字重 {weight}")
+PY
+
 step "未安装服务时的界面"
 shot 0-not-installed overview 5
+grep '界面字体' "$HOME/Library/Logs/egress-guard-gui.log" | tail -3 || echo "界面日志里没有字体信息"
 
 step "网络扩展自检（未签名：预期系统拒绝安装，这里只确认桥接代码能运行并给出原因）"
 sudo rm -rf "/Applications/Egress Guard.app"
