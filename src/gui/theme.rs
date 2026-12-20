@@ -616,6 +616,14 @@ pub fn hairline_inset(ui: &mut Ui, p: &Palette, inset: f32) {
     ui.add_space(3.0);
 }
 
+/// 两头都留边的分隔线（读数格子之间）：只画在内容宽度内，不伸到卡片右边。
+pub fn rule(ui: &mut Ui, p: &Palette) {
+    let rect = ui.available_rect_before_wrap();
+    let y = ui.cursor().top() + 1.0;
+    ui.painter().line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(0.7, p.separator));
+    ui.add_space(3.0);
+}
+
 /// 列表行首图标的宽度 + 间距，用于缩进分隔线。
 pub const ICON_INSET: f32 = 38.0;
 

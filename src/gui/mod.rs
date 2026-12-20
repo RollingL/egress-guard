@@ -1906,7 +1906,7 @@ impl App {
         theme::card(ui, p, |ui| {
             for (ri, row) in cells.iter().enumerate() {
                 if ri > 0 {
-                    theme::hairline(ui, p);
+                    theme::rule(ui, p);
                 }
                 ui.add_space(4.0);
                 ui.columns(3, |cols| {
