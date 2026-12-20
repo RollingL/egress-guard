@@ -38,8 +38,8 @@ impl Handler for Daemon {
             log_path: self.log_path.display().to_string(),
             autostart: autostart_enabled(),
             config_error: self.config_error.lock().unwrap().clone(),
-            // 由 ipc::serve 填写
-            features: Vec::new(),
+            // ipc::serve 再加上通信本身支持的（save_config）
+            features: if cfg!(target_os = "macos") { vec![ipc::FEATURE_PF_REPORT.into()] } else { Vec::new() },
         }
     }
 
@@ -92,6 +92,11 @@ impl Handler for Daemon {
     fn stop(&self) {
         log::info!("界面请求退出：移除阻断规则并停止后台服务");
         self.send(Event::Shutdown);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pf_report(&self) -> Result<crate::pfreport::PfReport> {
+        Ok(crate::mac::pf::report())
     }
 }
 

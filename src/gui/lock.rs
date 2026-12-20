@@ -14,31 +14,19 @@ use crate::engine::Status;
 /// macOS 的说明文字（pf）。
 #[cfg(target_os = "macos")]
 mod text {
-    pub const TOGGLE_SUB: &str = "Wi-Fi、网线、USB 网卡等全部一起锁，之后插上的网卡也会自动锁住";
-    pub const FOOTNOTE: &str = "VPN 断开、流量改走物理网卡的那一刻就出不去，不用等出口 IP 检测。\
-        锁开着时，全局断网的例外和出口 IP 检测在物理网卡上都不放行：VPN 没连上时概览会显示检测失败，这是正常的。\
-        退出程序、停止后台服务会解除锁。";
-    pub const LOCKED_SUB: &str = "物理网卡：只放行下面列出的连接";
-    pub const EXEMPT_SUB: &str = "VPN / TUN 等虚拟网卡：不受锁影响";
-    pub const NICS_HINT: &str = "名字是 en 加数字的网卡（en0、en1 …）都算物理网卡：Wi-Fi、网线、USB 或雷雳网卡、iPhone USB 共享网络。";
-    pub const ADDR_HINT: &str = "填 VPN 或代理服务器的 IP。服务器是域名时，还要把用来解析它的 DNS 服务器的 IP 也加进来，否则连不上。\
-        打开了上面的「放行以 root 运行的程序」也建议把代理服务器的 IP 填在这里：只靠放行 root 时，\
-        连代理服务器的新连接偶尔会卡住几秒（代理内核报 i/o timeout）；按地址放行不受影响。";
+    pub const TOGGLE_SUB: &str = "包括之后插上的网卡";
+    pub const FOOTNOTE: &str = "物理网卡上不放行全局断网的例外和出口检测（VPN 未连接时检测会失败）。退出程序或停止后台服务后解除。";
+    pub const NICS_HINT: &str = "名字为 en 加数字的网卡都按物理网卡锁住。";
+    pub const ADDR_HINT: &str = "填 VPN / 代理服务器的 IP；服务器用域名时，还要加上解析它的 DNS 服务器。";
 }
 
 /// Windows 的说明文字（WFP）。其他平台只用来预览界面，也用这一份。
 #[cfg(not(target_os = "macos"))]
 mod text {
-    pub const TOGGLE_SUB: &str = "有线、无线、USB 网卡、手机共享等全部一起锁，之后出现的网卡也会自动锁住";
-    pub const FOOTNOTE: &str = "VPN 断开、流量改走物理网卡的那一刻就出不去，不用等出口 IP 检测。\
-        锁开着时，全局断网的例外和出口 IP 检测在物理网卡上都不放行：VPN 没连上时概览会显示检测失败，这是正常的。\
-        只在 Egress Guard 运行期间生效，退出程序即解除。";
-    pub const LOCKED_SUB: &str = "已上锁：只放行下面列出的连接";
-    pub const EXEMPT_SUB: &str = "识别为 VPN / TUN 的虚拟网卡：不受锁影响";
-    pub const NICS_HINT: &str = "硬件网卡（有线、无线、USB 网卡、手机共享、移动宽带）一定上锁。虚拟网卡里只有识别为 VPN / TUN 的不上锁，\
-        其余的（例如虚拟机的网卡、宽带拨号）也会上锁。VPN 网卡被误锁时，把它的名称填到「设置 → VPN 守护 → 守护的网卡」。";
-    pub const ADDR_HINT: &str = "填 VPN 或代理服务器的 IP。服务器是域名时，还要把用来解析它的 DNS 服务器的 IP 也加进来。\
-        用 TUN 模式的代理软件时，改为把它的内核程序（如 mihomo、sing-box）加为上面的放行程序：节点的 IP 不用一个个填，分流规则里的直连（direct）也才能通。";
+    pub const TOGGLE_SUB: &str = "包括之后出现的网卡";
+    pub const FOOTNOTE: &str = "物理网卡上不放行全局断网的例外和出口检测（VPN 未连接时检测会失败）。退出程序后解除。";
+    pub const NICS_HINT: &str = "VPN 网卡被误锁时，到「设置 → VPN 守护 → 守护的网卡」填上它的名称。";
+    pub const ADDR_HINT: &str = "填 VPN / 代理服务器的 IP；服务器用域名时，还要加上解析它的 DNS 服务器。TUN 模式的代理改为放行它的内核程序。";
 }
 
 /// 能不能按账户放行（macOS 的 pf 分不清程序，只分得清程序以哪个账户运行）。
@@ -109,7 +97,7 @@ impl App {
                     self.lock.error = None;
                 }
             }
-            Err(_) => self.lock.error = Some(format!("无法解析为 IP 或 CIDR：{entry}（这里只能填 IP，不能填域名）")),
+            Err(_) => self.lock.error = Some(format!("无法解析：{entry}（只能填 IP 或网段）")),
         }
     }
 
@@ -133,7 +121,7 @@ impl App {
         } else {
             p.accent
         };
-        theme::row(ui, p, "防泄露锁", Some("物理网卡上始终只放行名单里的地址"), |ui| {
+        theme::row(ui, p, "防泄露锁", Some("物理网卡只放行名单内的地址"), |ui| {
             if theme::text_button(ui, color, &format!("{text}  ›")).clicked() {
                 go = true;
             }
@@ -143,19 +131,14 @@ impl App {
 
     pub(super) fn leak_lock_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.status.lock().unwrap().clone();
-        theme::page_title(
-            ui,
-            p,
-            "防泄露锁",
-            "不管出口 IP 在不在白名单，物理网卡上始终只放行下面名单里的地址。VPN、TUN 的虚拟网卡不受影响。",
-        );
+        theme::page_title(ui, p, "防泄露锁", "物理网卡只放行下面的名单，VPN / TUN 虚拟网卡不受影响。");
 
         // 已经保存为开启、却没有生效：说明原因
         if self.applied.leak_lock.enabled && s.running {
             let problem = match &s.leak_lock {
-                Some(st) => st.error.clone().map(|e| format!("{e}。后台每 5 秒重试一次，生效后这条提示会消失。")),
-                None if s.simulated => Some("拦截引擎不可用（模拟模式），锁的规则没有装上。".to_owned()),
-                None => Some("后台没有报告锁的状态，可能还是旧版本：请更新后台服务。".to_owned()),
+                Some(st) => st.error.clone().map(|e| format!("{e}（每 5 秒重试）")),
+                None if s.simulated => Some("拦截引擎不可用（模拟模式），规则未装上。".to_owned()),
+                None => Some("后台服务没有报告锁的状态，可能版本过旧：请更新后台服务。".to_owned()),
             };
             if let Some(body) = problem {
                 warning_card(ui, p, "防泄露锁没有生效", &body);
@@ -173,9 +156,9 @@ impl App {
         if l.enabled && l.allow_remote.is_empty() && !by_program {
             ui.add_space(4.0);
             let body = if l.allow_lan {
-                "保存后物理网卡上只能连局域网，VPN 也连不上它的服务器。请先在下面添加 VPN 或代理服务器的地址。"
+                "保存后物理网卡只能连局域网，VPN 也连不上服务器。请先添加 VPN / 代理服务器的地址。"
             } else {
-                "保存后物理网卡上什么都连不出去，VPN 也连不上它的服务器。请先在下面添加 VPN 或代理服务器的地址。"
+                "保存后物理网卡无法联网，VPN 也连不上服务器。请先添加 VPN / 代理服务器的地址。"
             };
             warning_card(ui, p, "放行名单是空的", body);
         }
@@ -186,7 +169,7 @@ impl App {
             theme::section(ui, p, "现在的网卡");
             theme::card(ui, p, |ui| {
                 if st.locked.is_empty() && st.exempt.is_empty() {
-                    empty_state(ui, p, "现在没有连着的网卡", "网卡连上后会自动锁住。");
+                    empty_state(ui, p, "没有连着的网卡", "连上后自动锁住");
                     return;
                 }
                 let rows = st.locked.iter().map(|n| (n, true)).chain(st.exempt.iter().map(|n| (n, false)));
@@ -194,7 +177,7 @@ impl App {
                     if i > 0 {
                         theme::hairline(ui, p);
                     }
-                    theme::row(ui, p, name, Some(if locked { text::LOCKED_SUB } else { text::EXEMPT_SUB }), |ui| {
+                    theme::row(ui, p, name, None, |ui| {
                         if locked {
                             theme::chip(ui, p.indigo, "已锁住");
                         } else {
@@ -208,16 +191,12 @@ impl App {
 
         theme::section(ui, p, "始终放行");
         theme::card(ui, p, |ui| {
-            let fixed = [
-                ("DHCP", "自动获取 IP 地址，否则网卡拿不到地址"),
-                ("IPv6 邻居发现", "同一网段内的地址解析与路由通告，否则 IPv6 无法工作"),
-                ("VPN / TUN 虚拟网卡、本机回环", "这些网卡上的流量不归锁管，照旧按受控应用、全局断网的规则处理"),
-            ];
-            for (i, (title, sub)) in fixed.iter().enumerate() {
+            let fixed = ["DHCP、DHCPv6", "IPv6 邻居发现", "VPN / TUN 虚拟网卡、回环"];
+            for (i, title) in fixed.iter().enumerate() {
                 if i > 0 {
                     theme::hairline(ui, p);
                 }
-                theme::row(ui, p, title, Some(sub), |ui| {
+                theme::row(ui, p, title, None, |ui| {
                     theme::chip(ui, p.green, "放行");
                 });
             }
@@ -225,15 +204,9 @@ impl App {
 
         theme::section(ui, p, "可选放行");
         theme::card(ui, p, |ui| {
-            theme::row(
-                ui,
-                p,
-                "局域网",
-                Some("路由器、打印机、共享文件夹等。系统 DNS 是路由器时，域名查询会经它发出去"),
-                |ui| {
-                    theme::toggle(ui, p, &mut self.draft.leak_lock.allow_lan);
-                },
-            );
+            theme::row(ui, p, "局域网", Some("私有网段、链路本地、组播（含路由器上的 DNS）"), |ui| {
+                theme::toggle(ui, p, &mut self.draft.leak_lock.allow_lan);
+            });
         });
 
         if ALLOW_APPS {
@@ -260,7 +233,7 @@ impl App {
                 let w = ui.available_width() - 80.0;
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.lock.new_remote)
-                        .hint_text("VPN 或代理服务器的 IP，例如 198.51.100.7 或 198.51.100.0/24")
+                        .hint_text("IP 或网段，如 198.51.100.7、198.51.100.0/24")
                         .desired_width(w)
                         .margin(Margin::symmetric(8, 5)),
                 );
@@ -306,18 +279,12 @@ impl App {
         let was_root = root;
         let mut remove = None;
         theme::card(ui, p, |ui| {
-            theme::row(
-                ui,
-                p,
-                "放行以 root 运行的程序",
-                Some("sing-box、mihomo 等 TUN 模式代理的内核以 root 运行，打开后它的连接不受锁限制"),
-                |ui| {
-                    theme::toggle(ui, p, &mut root);
-                },
-            );
+            theme::row(ui, p, "放行以 root 运行的程序", Some("TUN 模式代理内核（sing-box、mihomo 等）"), |ui| {
+                theme::toggle(ui, p, &mut root);
+            });
             for (i, user) in self.draft.leak_lock.allow_users.iter().enumerate().filter(|(_, u)| !is_root(u)) {
                 theme::hairline(ui, p);
-                theme::row(ui, p, &format!("账户 {user}"), Some("以这个账户运行的程序不受锁限制"), |ui| {
+                theme::row(ui, p, &format!("账户 {user}"), None, |ui| {
                     if theme::minus_button(ui, p).on_hover_text("移除").clicked() {
                         remove = Some(i);
                     }
@@ -350,16 +317,14 @@ impl App {
                         theme::hairline(ui, p);
                     }
                     let name = if o.program.is_empty() { "未知程序".to_owned() } else { exe_name(&o.program) };
-                    let sub = format!("建了虚拟网卡 {}，以账户 {} 运行", o.iface, o.user);
+                    let sub = format!("{} · 账户 {}", o.iface, o.user);
                     theme::row(ui, p, &shorten(&name, 40), Some(&sub), |ui| {
                         if o.allowed_by(&self.applied.leak_lock.allow_users) && o.allowed_by(&self.draft.leak_lock.allow_users) {
                             theme::chip(ui, p.green, "已放行");
                         } else if o.allowed_by(&self.draft.leak_lock.allow_users) {
                             theme::chip(ui, p.accent, "保存后放行");
                         } else if Some(o.uid) == me {
-                            theme::chip(ui, p.orange, "无法单独放行").on_hover_text(
-                                "它和你平时用的应用是同一个账户，防火墙分不开它们：放行这个账户就等于不锁。",
-                            );
+                            theme::chip(ui, p.orange, "无法单独放行").on_hover_text("与登录账户相同：放行它等于不锁");
                         } else if theme::text_button(ui, p.accent, "放行这个账户").on_hover_text(&o.program).clicked() {
                             add = Some(if crate::leaklock::valid_user(&o.user) { o.user.clone() } else { o.uid.to_string() });
                         }
@@ -373,18 +338,9 @@ impl App {
                 list.push(user);
             }
         }
-        let mut note = String::from(
-            "打开后，代理内核按分流规则直连（direct）的连接能从物理网卡出去。代理服务器的 IP 仍建议填到下面的放行地址里：\
-             只靠放行 root 时，连代理服务器的新连接偶尔会卡住几秒（代理内核报 i/o timeout）。\
-             macOS 的防火墙只认得程序是用哪个账户运行的，分不清具体是哪个程序。放行 root 以后，其他以 root 运行的系统后台程序\
-             （如苹果推送、系统更新）在 VPN 断开时也能直接联网；你自己打开的应用（浏览器、聊天、下载软件）用的是登录账户，仍然被锁住。\
-             只放行往外发起的连接，别人从物理网卡连进来的照样拦。IPv6 设置为「始终阻断」时（默认），这些账户也只放行 IPv4。",
-        );
+        let mut note = String::from("其他以 root 运行的系统程序也会被放行。代理服务器的 IP 仍建议填到放行地址。");
         if owners.iter().any(|o| Some(o.uid) == me && !is_root(&o.user)) {
-            note.push_str(
-                "上面标着「无法单独放行」的程序和你的应用是同一个账户，它按分流规则直连的流量会被锁拦住：\
-                 可以换用内核以 root 运行的版本（带系统扩展或后台服务的版本），或者把要直连的地址填到放行地址里。",
-            );
+            note.push_str("标「无法单独放行」的程序与登录账户相同：改用以 root 运行的内核，或把直连地址加到放行地址。");
         }
         theme::footnote(ui, p, &note);
     }
@@ -407,7 +363,7 @@ impl App {
         theme::card(ui, p, |ui| {
             let list = &self.draft.leak_lock.allow_apps;
             if list.is_empty() {
-                empty_state(ui, p, "暂无放行程序", "例如 VPN / 代理客户端：它要从物理网卡连上服务器，其他程序才能走 VPN。");
+                empty_state(ui, p, "暂无放行程序", "如 VPN / 代理客户端");
                 return;
             }
             let n = list.len();

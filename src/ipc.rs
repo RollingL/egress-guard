@@ -1,7 +1,7 @@
 //! 后台服务与界面之间的本地通信（Unix 域套接字，每行一个 JSON）。
 //!
 //! macOS 上引擎运行在 root 后台服务里，界面以普通用户运行，通过这里查询状态、修改配置。
-//! 只读请求（状态、配置、日志）任何本机用户都可以发；修改类请求只接受 root 和管理员组成员。
+//! 只读请求（状态、配置、日志、pf 规则概览）任何本机用户都可以发；修改类请求只接受 root 和管理员组成员。
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -18,6 +18,7 @@ use crate::config::RawConfig;
 use crate::engine::Status;
 use crate::eventlog::{self, ConnEvent};
 use crate::filterfeed::{self, FilterHello, FilterHub, FilterState};
+use crate::pfreport::PfReport;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", content = "arg", rename_all = "snake_case")]
@@ -51,6 +52,8 @@ pub enum Request {
     FilterWatch(FilterHello),
     /// 网络扩展（在 filter_watch 连接里）确认已应用这个版本的规则。
     FilterApplied(u64),
+    /// 「pf 规则」页：本工具装进 pf 的规则和 pf 现在的情况。服务在 Hello 里声明支持 [`FEATURE_PF_REPORT`] 时才发送。
+    PfReport,
 }
 
 impl Request {
@@ -65,6 +68,7 @@ impl Request {
                 | Request::Events
                 | Request::FilterWatch(_)
                 | Request::FilterApplied(_)
+                | Request::PfReport
         )
     }
 }
@@ -86,6 +90,9 @@ pub struct HelloInfo {
 /// 支持 [`Request::SaveConfig`]（回复配置版本）。
 pub const FEATURE_SAVE_CONFIG: &str = "save_config";
 
+/// 支持 [`Request::PfReport`]（macOS 的后台服务）。
+pub const FEATURE_PF_REPORT: &str = "pf_report";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum Reply {
@@ -98,6 +105,7 @@ pub enum Reply {
     Filter(FilterState),
     /// 配置已保存，值是分配的配置版本（引擎应用后出现在状态的 config_version 里）。
     Saved(u64),
+    PfReport(Box<PfReport>),
     Ok,
     Err(String),
 }
@@ -113,6 +121,10 @@ pub trait Handler: Send + Sync + 'static {
     fn confirm_child(&self, path: PathBuf);
     fn set_autostart(&self, on: bool) -> Result<()>;
     fn stop(&self);
+    /// 「pf 规则」页的报告。支持时在 [`Handler::hello`] 的 features 里列出 [`FEATURE_PF_REPORT`]。
+    fn pf_report(&self) -> Result<PfReport> {
+        bail!("这个后台服务不能查看 pf 规则")
+    }
 }
 
 /// 最新状态，供多个 Watch 连接等待变化。
@@ -255,7 +267,9 @@ fn handle_conn(stream: UnixStream, handler: &dyn Handler, hub: &StatusHub) -> st
         let reply = match req {
             Request::Hello => {
                 let mut h = handler.hello();
-                h.features = vec![FEATURE_SAVE_CONFIG.into()];
+                if !h.features.iter().any(|f| f == FEATURE_SAVE_CONFIG) {
+                    h.features.insert(0, FEATURE_SAVE_CONFIG.into());
+                }
                 Reply::Hello(h)
             }
             Request::GetStatus => Reply::Status(Box::new(hub.state.lock().unwrap().1.clone())),
@@ -310,6 +324,10 @@ fn handle_conn(stream: UnixStream, handler: &dyn Handler, hub: &StatusHub) -> st
             }
             Request::FilterWatch(hello) => return filter_watch(w, reader, hello, filterfeed::hub()),
             Request::FilterApplied(_) => Reply::Err("filter_applied 只能在 filter_watch 连接里发送".into()),
+            Request::PfReport => match handler.pf_report() {
+                Ok(r) => Reply::PfReport(Box::new(r)),
+                Err(e) => Reply::Err(format!("{e:#}")),
+            },
             Request::Watch => {
                 let mut seen = 0;
                 loop {
@@ -589,6 +607,15 @@ impl Client {
         }
     }
 
+    /// 「pf 规则」页的报告。服务要运行几次 pfctl（每次最长 20 秒），等得久一些。
+    pub fn pf_report(&self) -> Result<PfReport> {
+        match self.request(&Request::PfReport, Duration::from_secs(90))? {
+            Reply::PfReport(r) => Ok(*r),
+            Reply::Err(e) => Err(anyhow!(e)),
+            other => bail!("意外的回复: {other:?}"),
+        }
+    }
+
     /// 以网络扩展的身份接收规则，直到连接断开（返回错误）。测试与 `filter-watch` 子命令使用。
     pub fn filter_watch(&self, hello: FilterHello, mut on_state: impl FnMut(FilterState) -> bool) -> Result<()> {
         let mut s = self.connect(Some(Duration::from_secs(15)))?;
@@ -689,7 +716,7 @@ mod tests {
 
     impl Handler for TestHandler {
         fn hello(&self) -> HelloInfo {
-            HelloInfo { version: "test".into(), ..Default::default() }
+            HelloInfo { version: "test".into(), features: vec![FEATURE_PF_REPORT.into()], ..Default::default() }
         }
         fn get_config(&self) -> RawConfig {
             self.cfg.lock().unwrap().clone()
@@ -707,6 +734,9 @@ mod tests {
         }
         fn stop(&self) {
             self.stopped.store(true, Ordering::SeqCst);
+        }
+        fn pf_report(&self) -> Result<PfReport> {
+            Ok(PfReport { version: "test".into(), pf_enabled: Some(true), states: Some(3), ..Default::default() })
         }
     }
 
@@ -735,7 +765,11 @@ mod tests {
         // 旧版本的 Reply 只有 ok，没有 saved：旧请求的回复必须能被它解析
         let text = serde_json::to_string(&Reply::Ok).unwrap();
         assert_eq!(text, r#"{"kind":"ok"}"#);
-        assert!(c.hello().unwrap().features.iter().any(|f| f == FEATURE_SAVE_CONFIG));
+        let features = c.hello().unwrap().features;
+        assert!(features.iter().any(|f| f == FEATURE_SAVE_CONFIG) && features.iter().any(|f| f == FEATURE_PF_REPORT), "{features:?}");
+        // pf 规则概览：只读请求，原样传回
+        let pf = c.pf_report().unwrap();
+        assert_eq!((pf.version.as_str(), pf.pf_enabled, pf.states), ("test", Some(true), Some(3)));
         c.set_config(raw.clone(), Duration::from_secs(5)).unwrap();
         // 校验失败的配置被拒绝，原配置不变
         let mut bad = raw.clone();
@@ -857,7 +891,9 @@ mod tests {
     fn request_json_shape() {
         assert_eq!(serde_json::to_string(&Request::Watch).unwrap(), "{\"cmd\":\"watch\"}");
         assert_eq!(serde_json::to_string(&Request::SetAutostart(true)).unwrap(), "{\"cmd\":\"set_autostart\",\"arg\":true}");
-        assert!(Request::Stop.mutating() && !Request::Logs.mutating());
+        assert!(Request::Stop.mutating() && !Request::Logs.mutating() && !Request::PfReport.mutating());
+        // 旧版本的后台服务不认识它：界面先看 Hello 里的 features，再发（见 FEATURE_PF_REPORT）
+        assert_eq!(serde_json::to_string(&Request::PfReport).unwrap(), "{\"cmd\":\"pf_report\"}");
         assert_eq!(serde_json::to_string(&Request::FilterApplied(3)).unwrap(), "{\"cmd\":\"filter_applied\",\"arg\":3}");
         assert_eq!(
             serde_json::to_string(&Request::FilterWatch(FilterHello { version: "0.7.0".into(), ..Default::default() })).unwrap(),

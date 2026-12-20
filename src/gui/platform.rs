@@ -71,3 +71,62 @@ pub mod autostart {
         Ok(())
     }
 }
+
+/// 让用户选择把文本文件存到哪里（「pf 规则」页的导出记录）；取消时为 None。
+#[cfg(any(windows, target_os = "macos"))]
+pub fn save_text_file(default_name: &str) -> Option<PathBuf> {
+    let mut d = rfd::FileDialog::new().set_title("导出记录").set_file_name(default_name).add_filter("文本文件", &["txt"]);
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let desktop = PathBuf::from(home).join("Desktop");
+        if desktop.is_dir() {
+            d = d.set_directory(desktop);
+        }
+    }
+    d.save_file()
+}
+
+/// 其他平台（开发时预览界面）：直接存到临时目录。
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn save_text_file(default_name: &str) -> Option<PathBuf> {
+    Some(std::env::temp_dir().join(default_name))
+}
+
+/// 其他平台（开发时预览界面）没有 pf：「pf 规则」页显示一份示例。
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn sample_pf_report() -> crate::pfreport::PfReport {
+    use crate::blockall::BlockAllPolicy;
+    use crate::leaklock::LeakLockPolicy;
+    use crate::pfreport::{ExceptPlan, LockPlan, PfLoaded, PfPlan, PfReport, PfUser};
+    let lock = LeakLockPolicy {
+        allow_remote: vec!["203.0.113.10/32".parse().expect("示例地址")],
+        allow_users: vec!["root".into()],
+        ..Default::default()
+    };
+    let block = BlockAllPolicy { allow_lan: true, allow_dns: true, ..Default::default() };
+    let ifaces: Vec<String> = (0..16).map(|i| format!("en{i}")).collect();
+    let mut text = crate::pfrules::render_lock(&lock, &ifaces, &[0], false);
+    text.push_str(&crate::pfrules::render_v6(&block, false));
+    // pf 显示的样子：没有注释，表名换成 pf 自动起的名字
+    let shown: String = text.lines().filter(|l| !l.starts_with('#')).map(|l| format!("{l}\n")).collect();
+    let verbose: String = shown.lines().map(|l| format!("{l}\n  [ Evaluations: 120       Packets: 0         Bytes: 0           States: 0     ]\n")).collect();
+    let plan = PfPlan {
+        lock: Some(LockPlan::new(&lock, &ifaces, vec![PfUser { name: "root".into(), uid: 0 }], true, Vec::new())),
+        block_all: None,
+        v6_only: Some(ExceptPlan::new(&block, false, true)),
+    };
+    PfReport {
+        version: env!("CARGO_PKG_VERSION").into(),
+        at: crate::logbuf::now_string(),
+        loaded: Some(PfLoaded { at: crate::logbuf::now_string(), text, plan, shown: Some(shown.clone()), verify_error: None }),
+        pending_error: None,
+        pf_enabled: Some(true),
+        anchor_evaluated: Some(true),
+        rules_now: Some(shown),
+        rules_verbose: Some(verbose),
+        lock_table: Some(vec!["203.0.113.10".into()]),
+        states: Some(42),
+        info: Some("Status: Enabled for 0 days 01:02:03           Debug: Urgent\n".into()),
+        errors: Vec::new(),
+        updating: false,
+    }
+}

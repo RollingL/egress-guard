@@ -24,6 +24,8 @@ pub mod logbuf;
 pub mod mac;
 pub mod netext;
 pub mod netstate;
+pub mod pfreport;
+pub mod pfstate;
 pub mod pfrules;
 pub mod uninstall;
 pub mod update;

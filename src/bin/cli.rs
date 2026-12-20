@@ -81,6 +81,16 @@ enum Command {
     /// 立即检测一次出口 IP（后台服务）
     #[cfg(unix)]
     CheckNow,
+    /// 用大白话说明本工具装进 pf 的规则，并检查它们在不在、有没有被改过（macOS 后台服务）
+    #[cfg(unix)]
+    Pf {
+        /// 以 JSON 输出完整报告
+        #[arg(long)]
+        json: bool,
+        /// 输出可以发给别人帮忙检查的记录（与界面上的「导出记录」相同）
+        #[arg(long, conflicts_with = "json")]
+        export: bool,
+    },
     /// 让后台服务移除全部阻断规则并退出
     #[cfg(unix)]
     Stop,
@@ -241,6 +251,39 @@ fn real_main(cli: Cli) -> Result<()> {
                 }
             }
             Some(Command::CheckNow) => return client.command(&Request::CheckNow, t),
+            Some(Command::Pf { json, export }) => {
+                use egress_guard::pfreport::{self, ExportInput};
+                let hello = client.hello()?;
+                if !hello.features.iter().any(|f| f == egress_guard::ipc::FEATURE_PF_REPORT) {
+                    anyhow::bail!("后台服务（{} 版）不能查看 pf 规则：只有 macOS 0.9.21 及更新的后台服务可以", hello.version);
+                }
+                let report = client.pf_report()?;
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    return Ok(());
+                }
+                let cfg = client.get_config().ok();
+                if *export {
+                    let status = client.status().ok();
+                    let logs = client.logs().unwrap_or_default();
+                    let os = pfreport::os_version();
+                    print!(
+                        "{}",
+                        pfreport::export_text(&ExportInput {
+                            report: &report,
+                            app_version: env!("CARGO_PKG_VERSION"),
+                            os: os.as_deref(),
+                            cfg: cfg.as_ref(),
+                            status: status.as_ref(),
+                            logs: &logs,
+                            refresh_error: None,
+                        })
+                    );
+                } else {
+                    print!("{}", pfreport::overview_text(&report, cfg.as_ref()));
+                }
+                return Ok(());
+            }
             Some(Command::Stop) => return client.command(&Request::Stop, t),
             #[cfg(target_os = "macos")]
             Some(Command::Unblock) => {
