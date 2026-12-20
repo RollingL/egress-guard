@@ -149,6 +149,18 @@ Windows 版提供两个程序：
 - 被拦的连接立即失败（程序马上得到「连不上」），不会一直等到超时。
 - 开锁的那一刻，连着名单里地址的已有连接不受影响（VPN 不会断），其余已有连接的下一个包就被拦；放行账户的已有 TCP 连接也不受影响（0.9.18 及更早的版本会断开重连一次）。
 - 退出程序、停止或卸载后台服务时规则清空、锁解除；更新后台服务时有几秒钟没有锁。后台服务异常退出时规则留在 pf 里（继续锁着），重启后接管。开机后到后台服务启动之前没有锁。
+- 想知道 pf 里现在到底装了什么，看侧边栏的 **pf 规则** 页（见下面的「pf 规则页」）。
+
+### pf 规则页（macOS）
+
+侧边栏 **pf 规则** 页把本工具装进 pf 的规则用大白话讲一遍，不用看懂 pf 的语法：
+
+- **检查结果**：pf 开着没有、系统用不用本工具的规则（主规则集里有没有 `com.apple/*` 锚点）、规则还在不在、和装入时比有没有被改过、防泄露锁的放行表和设置是否一致、最近一次更新规则有没有成功。有问题的一行标成红色，并说明后台会怎么处理（自检每 15 秒一次：规则不见了、被改过都会重新装入，pf 被关掉会重新打开）。
+- **防泄露锁**、**全局断网**：锁住了哪些网卡，放行哪些地址、账户、局域网和 DNS，其余的流量怎么处理；放行期间只切断 IPv6 时也会说明。macOS 上不生效的设置（例外程序、放行程序）会标出来。
+- **规则原文**：pf 现在显示的规则（带每条规则的命中次数），以及本工具装入时写的规则，默认收起。
+- **复制记录 / 导出记录…**：生成一份纯文本记录（概览、相关设置、pf 的状态、规则原文、后台服务最近的相关日志），可以发给别人帮忙检查。记录里有设置里的放行地址（VPN / 代理服务器）和放行账户，不含出口 IP（日志里的 IP 也隐去）、白名单、检测代理和令牌。
+
+页面开着时每 10 秒刷新一次，切换阻断、保存设置后马上刷新。命令行里也可以看：`egress-guard pf`（概览）、`egress-guard pf --export`（导出的记录）、`egress-guard pf --json`（完整数据）。需要 0.9.21 及更新的后台服务。
 
 ### Windows
 
@@ -298,6 +310,7 @@ pf 只认地址、端口和用户，分不清是哪个应用发出的连接。ma
 egress-guard status              # 后台服务状态（JSON）
 egress-guard apply my.toml       # 把配置交给后台服务，立即生效
 egress-guard check-now           # 立即检测出口 IP
+egress-guard pf                  # 用大白话说明本工具装进 pf 的规则（--export 输出可以发给别人检查的记录，--json 完整数据）
 egress-guard stop                # 移除全部规则并停止服务
 sudo egress-guard service install    # 安装 / 更新后台服务
 sudo egress-guard service uninstall  # 卸载（保留配置）
@@ -345,6 +358,7 @@ src/
   filterfeed.rs     推送给 macOS 网络扩展的按应用阻断规则
   netext.rs         界面调用的网络扩展安装/开关（macOS，Swift 桥接）
   pfrules.rs        pf 规则文本生成（与平台无关，可测试）
+  pfreport.rs       「pf 规则」页：用大白话讲 pf 里的规则、核对有没有问题、导出的记录（与平台无关，可测试）
   config.rs         TOML 配置解析/保存、白名单（IP/CIDR）匹配
   egress.rs         公网出口 IP 查询（ureq + 系统 TLS），可以只走 IPv6
   vpn.rs            VPN 网卡识别与断线检查
@@ -359,6 +373,7 @@ src/
   gui/mod.rs        界面页面（eframe/egui）
   gui/leak.rs       「泄露测试」页
   gui/lock.rs       「防泄露锁」页
+  gui/pfview.rs     「pf 规则」页（macOS）
   gui/auto.rs       界面的后台任务：自动泄露测试、检查更新
   gui/notify.rs     系统通知（Windows Toast、macOS 通知中心）
   gui/backend.rs    界面背后的引擎：本进程（Windows）或后台服务（macOS）
@@ -373,7 +388,7 @@ src/
   win/procs.rs      进程枚举
   win/autostart.rs  任务计划程序开机自启
   mac/firewall.rs   macOS 拦截后端：pf（全局断网）+ 网络扩展（按应用）
-  mac/pf.rs         pf 锚点规则、启用令牌；防泄露锁覆盖的网卡、放行的账户
+  mac/pf.rs         pf 锚点规则、启用令牌；防泄露锁覆盖的网卡、放行的账户；记下装入的规则，生成「pf 规则」页的报告
   mac/service.rs    launchd 后台服务安装/卸载、登录项、管理员授权
   mac/netwatch.rs   路由套接字监听网络变化
   mac/procs.rs      进程枚举（libproc），查是哪个程序建了 utun 虚拟网卡

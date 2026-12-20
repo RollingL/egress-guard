@@ -284,11 +284,16 @@ pub fn has_apple_anchor(main_rules: &str) -> bool {
 /// `pfctl -s rules` 的输出里有没有已加载的规则（忽略 ALTQ 提示等非规则行）。
 /// 主规则集为空说明还没加载，可以按 /etc/pf.conf 加载；不为空却没有 `com.apple/*` 锚点时不能替换它。
 pub fn has_loaded_rules(main_rules: &str) -> bool {
+    main_rules.lines().any(is_rule_line)
+}
+
+/// `pfctl -s rules` 输出里的一行是不是规则（不是空行、注释，也不是 pfctl 的提示，如「No ALTQ support in kernel」）。
+pub fn is_rule_line(line: &str) -> bool {
     const KEYWORDS: &[&str] = &[
         "scrub", "scrub-anchor", "nat", "rdr", "binat", "anchor", "nat-anchor", "rdr-anchor", "binat-anchor", "dummynet",
         "dummynet-anchor", "pass", "block", "match", "load", "table",
     ];
-    main_rules.lines().any(|l| l.split_whitespace().next().is_some_and(|w| KEYWORDS.contains(&w)))
+    line.split_whitespace().next().is_some_and(|w| KEYWORDS.contains(&w))
 }
 
 /// 便于日志显示的规则摘要。

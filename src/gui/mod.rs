@@ -8,6 +8,7 @@ mod leak;
 mod lock;
 mod notify;
 mod park;
+mod pfview;
 mod platform;
 mod services;
 mod theme;
@@ -119,6 +120,8 @@ enum Page {
     Network,
     /// 防泄露锁（物理网卡锁）。
     LeakLock,
+    /// pf 规则概览（macOS）。
+    PfRules,
     Leak,
     Events,
     Settings,
@@ -133,6 +136,7 @@ impl Page {
             "apps" => Page::Apps,
             "network" => Page::Network,
             "leaklock" => Page::LeakLock,
+            "pfrules" => Page::PfRules,
             "leaktest" => Page::Leak,
             "events" => Page::Events,
             "settings" => Page::Settings,
@@ -365,6 +369,8 @@ struct App {
     remote_error: Option<String>,
     /// 「防泄露锁」页的输入状态。
     lock: lock::LockUi,
+    /// 「pf 规则」页的状态。
+    pf: pfview::PfUi,
     /// (是否成功, 文本, 时间)
     message: Option<(bool, String, Instant)>,
     /// 刚保存、还没确认规则已按它更新的配置版本。
@@ -589,6 +595,7 @@ pub fn run(opts: Options) -> Result<()> {
                 new_remote: String::new(),
                 remote_error: None,
                 lock: lock::LockUi::default(),
+                pf: Default::default(),
                 message: None,
                 applying: None,
                 retrying: None,
@@ -1661,14 +1668,17 @@ impl App {
             (Page::Apps, theme::NavItem { glyph: Glyph::Grid, icon_bg: p.orange, text: "受控应用", badge: Some(&apps) }),
             (Page::Network, theme::NavItem { glyph: Glyph::Globe, icon_bg: p.red, text: "全局断网", badge: Some(scope) }),
             (Page::LeakLock, theme::NavItem { glyph: Glyph::Lock, icon_bg: p.indigo, text: "防泄露锁", badge: Some(lock) }),
+            (Page::PfRules, theme::NavItem { glyph: Glyph::Bar, icon_bg: p.red, text: "pf 规则", badge: None }),
             (Page::Leak, theme::NavItem { glyph: Glyph::Drop, icon_bg: p.teal, text: "泄露测试", badge: None }),
             (Page::Events, theme::NavItem { glyph: Glyph::Clock, icon_bg: p.purple, text: "连接记录", badge: None }),
             (Page::Settings, theme::NavItem { glyph: Glyph::Gear, icon_bg: p.gray, text: "设置", badge: None }),
             (Page::Log, theme::NavItem { glyph: Glyph::Lines, icon_bg: p.indigo, text: "日志", badge: None }),
         ];
-        // 这个平台的拦截后端还没有实现防泄露锁时不显示这一页
-        let (pages, items): (Vec<Page>, Vec<theme::NavItem>) =
-            all.into_iter().filter(|(pg, _)| *pg != Page::LeakLock || crate::leaklock::SUPPORTED).unzip();
+        // 这个平台的拦截后端还没有实现防泄露锁时不显示这一页；pf 规则页只有 macOS 有（Windows 用 WFP）
+        let (pages, items): (Vec<Page>, Vec<theme::NavItem>) = all
+            .into_iter()
+            .filter(|(pg, _)| (*pg != Page::LeakLock || crate::leaklock::SUPPORTED) && (*pg != Page::PfRules || pfview::SHOWN))
+            .unzip();
         let selected = pages.iter().position(|x| *x == self.page).unwrap_or(0);
         if let Some(i) = theme::nav_list(ui, p, &items, selected) {
             self.page = pages[i];
@@ -3024,6 +3034,7 @@ impl eframe::App for App {
                         Page::Apps => self.apps(ui, &p),
                         Page::Network => self.network(ui, &p),
                         Page::LeakLock => self.leak_lock_page(ui, &p),
+                        Page::PfRules => self.pf_rules_page(ui, &p),
                         Page::Leak => self.leak_page(ui, &p),
                         Page::Events => self.events_page(ui, &p),
                         Page::Settings => self.settings(ui, &p),

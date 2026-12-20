@@ -487,6 +487,25 @@ B_OUT=$(timed https://1.0.0.1)
 B_DNS=$(dig +short +time=2 +tries=1 example.com @8.8.8.8 2>/dev/null | grep -E '^[0-9.]+$' | head -1)
 B_TUN=$(sudo "$PROBE")
 B_RULES=$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)
+# 「pf 规则」概览（界面上那一页、命令行 pf）：以普通用户向后台服务要，和界面一样
+B_PF=$("$CLI" pf 2>&1)
+B_PFJ=$("$CLI" pf --json 2>&1)
+B_PFX=$("$CLI" pf --export 2>&1)
+shot 20-pfrules-light pfrules 6
+shot 21-pfrules-bottom-light pfrules 6 "--scroll 900"
+# 锚点里的规则被换掉（还在、但和装入时不一样）：概览要指出来，自检要重新装入并记日志
+H_MOD="30 秒内没有重新装入"
+n=$(log_count '本工具的 pf 规则被改过')
+echo 'pass out quick on en0 all no state' | sudo pfctl -a com.apple/egress-guard -f - 2>/dev/null
+M_PF=$("$CLI" pf 2>&1)
+M_SEEN=$(log_count '本工具的 pf 规则被改过')
+for i in $(seq 1 30); do
+  sleep 1
+  r=$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)
+  grep -q '^block drop out quick all' <<<"$r" || continue
+  H_MOD="重新装入了，但日志里没有记录"
+  (( $(log_count '本工具的 pf 规则被改过') > n )) && { H_MOD="ok ${i}"; break; }
+done
 # pf 定时自检（锚点里有规则时每 15 秒一次）：本工具的规则被别人清掉要重新装入，pf 被关掉（pfctl -d）要重新启用，
 # 两种情况都要记日志。放在锁住这一段的最后：pfctl -d 会收回所有启用令牌，包括上面的 EG_T
 H_FLUSH="30 秒内没有重新装入"
@@ -577,6 +596,37 @@ sudo grep -E '本工具的 pf 规则不见了|pf 被关掉了' /Library/Logs/egr
   || fail "清掉本工具的 pf 规则后：${H_FLUSH}"
 [[ "$H_PFD" == ok* ]] && echo "OK：pf 被关掉（pfctl -d）后，自检 ${H_PFD#ok } 秒内重新启用并记了日志" \
   || fail "pfctl -d 之后：${H_PFD}"
+[[ "$H_MOD" == ok* ]] && echo "OK：本工具的 pf 规则被换掉后，自检 ${H_MOD#ok } 秒内重新装入并记了日志" \
+  || fail "换掉本工具的 pf 规则后：${H_MOD}"
+echo "---- pf 规则概览（锁 + 全局断网）----"
+echo "$B_PF"
+echo "----"
+grep -q '【检查结果】正常' <<<"$B_PF" && echo "OK：pf 规则概览的检查结果正常" || fail "pf 规则概览的检查结果不正常：$(grep '^!' <<<"$B_PF" | head -5)"
+grep -q '有没有被改过：没有' <<<"$B_PF" && echo "OK：概览认出 pf 里的规则和装入时一样" || fail "概览没有认出 pf 里的规则和装入时一样"
+grep -q '防泄露锁的放行名单：pf 里的和设置一致' <<<"$B_PF" && echo "OK：概览核对了锁的放行表，和设置一致" || fail "概览没有核对锁的放行表，或者和设置不一致"
+grep -q '【防泄露锁】生效中' <<<"$B_PF" && grep -q '【全局断网】正在断网' <<<"$B_PF" && echo "OK：概览讲到了锁和全局断网" || fail "概览没有讲到锁和全局断网"
+python3 - "$B_PFJ" <<'PY' && echo "OK：pf --json 里有装入时记下的规则、放行表和 pf 的状态" || fail "pf --json 的内容不对：$(head -c 800 <<<"$B_PFJ")"
+import json, sys
+d = json.loads(sys.argv[1])
+plan = d["loaded"]["plan"]
+ok = (d["pf_enabled"] is True and d["anchor_evaluated"] is True
+      and "en0" in plan["lock"]["ifaces"] and "en15" in plan["lock"]["ifaces"]
+      and plan["block_all"]["allow_remote"] == ["1.0.0.1"]
+      and "1.1.1.1" in (d.get("lock_table") or [])
+      and isinstance(d.get("states"), int)
+      and not d.get("errors") and not d.get("pending_error"))
+sys.exit(0 if ok else 1)
+PY
+grep -q 'Evaluations' <<<"$B_PFX" && grep -q '== pf 的情况 ==' <<<"$B_PFX" && echo "OK：导出的记录里有 pf 的情况和规则原文（带命中次数）" \
+  || fail "导出的记录里没有规则原文：$(head -c 600 <<<"$B_PFX")"
+! grep -qF "$IP" <<<"$B_PFX" && ! grep -qF "${WL%/*}" <<<"$B_PFX" && echo "OK：导出的记录里没有出口 IP 和白名单" || fail "导出的记录里有出口 IP 或白名单"
+if grep -q '有没有被改过：被改过' <<<"$M_PF"; then
+  echo "OK：规则被换掉后，概览指出「被改过」"
+elif (( M_SEEN > n )); then
+  echo "（概览读到时自检已经重新装好了，跳过这一项）"
+else
+  fail "规则被换掉后概览没有指出：$(grep -E '^!|改过' <<<"$M_PF" | head -5)"
+fi
 # pf 为规则里直接写的地址列表建的匿名表每次装入都换名字（__automatic_<十六进制>_N）：比较前去掉这部分
 pf_norm() { sed -E 's/__automatic_[0-9a-f]+_/__automatic_/g' <<<"$1"; }
 [[ "$(pf_norm "$H_RULES")" == "$(pf_norm "$B_RULES")" ]] && echo "OK：自检恢复后的规则与原来的一样" \

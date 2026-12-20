@@ -14,18 +14,22 @@
 //! - pf 只能按地址/端口/用户过滤，**不能按应用**区分：受控应用由网络扩展负责（见 `mac::firewall`），
 //!   例外程序在这里不生效。防泄露锁要放行代理程序时按账户放行（`allow_users`，通常是 root）；
 //!   为了让用户知道代理内核以哪个账户运行，这里会查出是哪个程序建了现在连着的 utun 虚拟网卡。
+//! - 每次装入规则都记下装了什么、pf 显示成什么样（[`SHARED`]）：界面的「pf 规则」页据此用大白话讲解
+//!   （见 [`report`]、`pfreport`），自检据此发现锚点里的规则被其他软件改过。
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
 use super::paths::PF_LOCK;
 use crate::controller::{Firewall, Rules, PF_NOT_APPLIED};
 use crate::leaklock::{LeakLockStatus, TunOwner};
-use crate::pfrules::{self, ANCHOR};
+use crate::pfreport::{self, ExceptPlan, LockPlan, PfLoaded, PfPlan, PfReport, PfUser};
+use crate::pfrules::{self, ANCHOR, LOCK_TABLE};
 
 const PFCTL: &str = "/sbin/pfctl";
 
@@ -59,6 +63,93 @@ pub struct PfFirewall {
     tun_owners: (Vec<String>, Vec<TunOwner>),
     /// 锚点的所有权锁，随本对象（进程）存在。
     _lock: std::fs::File,
+}
+
+/// 本进程最近一次装进 pf 的规则，以及现在要的规则没装上的原因：「pf 规则」页用（见 [`report`]）。
+/// 同一时间只有一个 [`PfFirewall`]（锚点的独占锁），进程里记一份即可。
+struct Shared {
+    loaded: Option<PfLoaded>,
+    error: Option<String>,
+}
+
+static SHARED: Mutex<Shared> = Mutex::new(Shared { loaded: None, error: None });
+
+/// 每记一次装入就加一：[`report`] 的缓存据此作废。
+static LOADS: AtomicU64 = AtomicU64::new(0);
+
+fn shared() -> MutexGuard<'static, Shared> {
+    SHARED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 记下刚装进锚点的规则。`shown`：装好后 pf 显示的规则（读不到时为 None）。
+fn record(text: String, plan: PfPlan, shown: Option<String>) {
+    shared().loaded = Some(PfLoaded { at: crate::logbuf::now_string(), text, plan, shown });
+    LOADS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// 「pf 规则」页要的报告：本工具最近装了什么、pf 现在的情况（运行几次 pfctl 读出来）。
+/// 界面打开那一页、点刷新、定时刷新都会要：2 秒内、其间没有装过新规则时共用上一份，
+/// 同一时间只运行一组 pfctl（其他请求等它读完，用它的结果）。
+pub fn report() -> PfReport {
+    static CACHE: Mutex<Option<(Instant, u64, PfReport)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut loads = LOADS.load(Ordering::SeqCst);
+    if let Some((at, n, r)) = cache.as_ref() {
+        if *n == loads && at.elapsed() < Duration::from_secs(2) {
+            return r.clone();
+        }
+    }
+    let mut r = read_report();
+    // 读的时候引擎正好装了新规则：记下的和从 pf 读到的可能对不上（会误报「被改过」），再读一次
+    for _ in 0..2 {
+        let now = LOADS.load(Ordering::SeqCst);
+        if now == loads {
+            break;
+        }
+        loads = now;
+        r = read_report();
+    }
+    *cache = Some((Instant::now(), loads, r.clone()));
+    r
+}
+
+fn read_report() -> PfReport {
+    let (loaded, pending_error) = {
+        let g = shared();
+        (g.loaded.clone(), g.error.clone())
+    };
+    let mut errors = Vec::new();
+    let mut read = |args: &[&str]| match pfctl(args, None) {
+        Ok(s) => Some(pfreport::clean_pfctl(&s)),
+        Err(e) => {
+            errors.push(format!("{e:#}"));
+            None
+        }
+    };
+    let info = read(&["-s", "info"]);
+    let main = read(&["-s", "rules"]);
+    // 和装入后记下的（`PfLoaded::shown`）同样的读法，才能逐行比较有没有被改过
+    let rules_now = read(&["-a", ANCHOR, "-s", "rules"]);
+    let rules_verbose = read(&["-a", ANCHOR, "-v", "-s", "rules"]);
+    let lock_table = match loaded.as_ref().and_then(|l| l.plan.lock.as_ref()) {
+        // 放行名单是空的时候规则里没有这张表，pf 里也就没有
+        Some(l) if l.has_table() => read(&["-a", ANCHOR, "-t", LOCK_TABLE, "-T", "show"]).map(|s| pfreport::table_entries(&s)),
+        _ => None,
+    };
+    PfReport {
+        version: env!("CARGO_PKG_VERSION").into(),
+        at: crate::logbuf::now_string(),
+        pf_enabled: info.as_deref().and_then(pfrules::pf_enabled),
+        anchor_evaluated: main.as_deref().map(pfrules::has_apple_anchor),
+        states: info.as_deref().and_then(pfreport::state_count),
+        loaded,
+        pending_error,
+        rules_now,
+        rules_verbose,
+        lock_table,
+        info,
+        errors,
+    }
 }
 
 /// 取得锚点的独占锁；已被其他进程持有时返回 Ok(None)。
@@ -277,6 +368,7 @@ impl PfFirewall {
         let r = self.sync_inner();
         self.dirty = r.is_err();
         self.last_error = r.as_ref().err().map(|e| format!("{e:#}"));
+        shared().error = self.last_error.clone();
         // 锁没装上的原因留给界面；装上了（或者没开锁）就清掉
         self.lock_error = match (&r, self.rules.leak_lock.is_some()) {
             (Err(e), true) => Some(format!("pf 规则没有装上：{e:#}")),
@@ -329,20 +421,29 @@ impl PfFirewall {
         let ifaces = self.wanted_lock_ifaces();
         let mut text = String::new();
         let mut what: Vec<String> = Vec::new();
+        // 装了哪几部分、各自放行什么（「pf 规则」页讲解用）
+        let mut plan = PfPlan::default();
         if let Some(l) = &self.rules.leak_lock {
+            let (users, unknown) = resolve_users(&l.allow_users);
+            let uids: Vec<u32> = users.iter().map(|u| u.uid).collect();
             // 「始终阻断 IPv6」时放行的账户只放行 IPv4
-            text = pfrules::render_lock(l, &ifaces, &resolve_users(&l.allow_users), !self.rules.block_ipv6);
+            text = pfrules::render_lock(l, &ifaces, &uids, !self.rules.block_ipv6);
             what.push(format!("防泄露锁（{}）", l.summary()));
+            if !text.is_empty() {
+                plan.lock = Some(LockPlan::new(l, &ifaces, users, self.rules.block_ipv6, unknown));
+            }
         }
         match (self.rules.block_all.as_ref(), self.blocked) {
             (Some(policy), true) => {
                 text.push_str(&pfrules::render(policy));
                 what.push(format!("全局断网（{}）", pfrules::summary(policy)));
+                plan.block_all = Some(ExceptPlan::new(policy, true, false));
             }
             // 放行期间「始终阻断 IPv6」：只装 IPv6 的规则
             (Some(policy), false) if self.rules.block_ipv6 => {
                 text.push_str(&pfrules::render_v6(policy, self.rules.v6_probe));
                 what.push(format!("始终阻断 IPv6（{}）", pfrules::summary(policy)));
+                plan.v6_only = Some(ExceptPlan::new(policy, self.rules.v6_probe, true));
             }
             _ => {}
         }
@@ -351,6 +452,7 @@ impl PfFirewall {
             if !self.anchor_empty {
                 flush_anchor()?;
                 self.anchor_empty = true;
+                record(String::new(), PfPlan::default(), Some(String::new()));
             }
             if !self.lock_ifaces.is_empty() {
                 log::info!("防泄露锁已解除");
@@ -367,6 +469,9 @@ impl PfFirewall {
         // 失败时原来的规则（包括原来的锁）保持不变
         self.anchor_empty = false;
         pfctl(&["-a", ANCHOR, "-f", "-"], Some(&text))?;
+        // 记下装了什么、pf 显示成什么样：「pf 规则」页据此讲解，自检据此发现规则被改过
+        let shown = pfctl(&["-a", ANCHOR, "-s", "rules"], None).ok().map(|s| pfreport::clean_pfctl(&s));
+        record(text, plan, shown);
         self.enable()?;
         if self.lock_ifaces != ifaces {
             if ifaces.is_empty() {
@@ -400,6 +505,12 @@ impl PfFirewall {
         let ours = pfctl(&["-a", ANCHOR, "-s", "rules"], None)?;
         if !pfrules::has_loaded_rules(&ours) {
             log::warn!("本工具的 pf 规则不见了（可能被其他软件清掉），重新装入");
+            return self.sync();
+        }
+        // 规则还在，却和刚装好时 pf 显示的不一样：锚点里的规则被换过（只有本进程往里装，见 PF_LOCK）
+        let changed = shared().loaded.as_ref().and_then(|l| l.shown.as_deref()).is_some_and(|s| !pfreport::same_rules(s, &ours));
+        if changed {
+            log::warn!("本工具的 pf 规则被改过（和装入时不一样，可能是其他软件改的），重新装入");
             return self.sync();
         }
         Ok(())
@@ -482,22 +593,26 @@ fn iface_nets(names: &[String]) -> Vec<ipnet::IpNet> {
     out
 }
 
-/// 把放行账户（账户名或 uid）查成 uid，去重。系统里没有的账户名跳过并记到日志里：
-/// 规则照样装上（其余的照常放行），而不是因为一个写错的名字让整把锁装不上。
-fn resolve_users(users: &[String]) -> Vec<u32> {
-    let mut out: Vec<u32> = Vec::new();
+/// 把放行账户（账户名或 uid）查成 uid（带上账户名），去重；第二项是系统里没有的账户名。
+/// 没有的跳过并记到日志里：规则照样装上（其余的照常放行），而不是因为一个写错的名字让整把锁装不上。
+fn resolve_users(users: &[String]) -> (Vec<PfUser>, Vec<String>) {
+    let mut out: Vec<PfUser> = Vec::new();
+    let mut unknown = Vec::new();
     for u in users {
         let uid = match u.parse::<u32>() {
             Ok(n) => Some(n),
             Err(_) => uid_of(u),
         };
         match uid {
-            Some(n) if !out.contains(&n) => out.push(n),
+            Some(n) if !out.iter().any(|x| x.uid == n) => out.push(PfUser { name: user_name(n), uid: n }),
             Some(_) => {}
-            None => log::warn!("防泄露锁：系统里没有账户 {u:?}，没有放行它"),
+            None => {
+                log::warn!("防泄露锁：系统里没有账户 {u:?}，没有放行它");
+                unknown.push(u.clone());
+            }
         }
     }
-    out
+    (out, unknown)
 }
 
 fn uid_of(name: &str) -> Option<u32> {
@@ -691,6 +806,7 @@ impl Firewall for PfFirewall {
         if let Err(e) = &r {
             self.dirty = true;
             self.last_error = Some(format!("{e:#}"));
+            shared().error = self.last_error.clone();
             if self.rules.leak_lock.is_some() && self.lock_error.is_none() {
                 self.lock_error = Some(format!("pf 规则没有生效：{e:#}"));
             }

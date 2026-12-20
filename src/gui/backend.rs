@@ -63,6 +63,10 @@ pub trait Backend: Send + Sync {
     fn uninstall_service(&self) -> Result<()> {
         bail!("此平台不需要后台服务")
     }
+    /// 「pf 规则」页的报告：本工具装进 pf 的规则和 pf 现在的情况（会等后台服务运行几次 pfctl，不要在界面线程里调用）。
+    fn pf_report(&self) -> Result<crate::pfreport::PfReport> {
+        bail!("这个平台不使用 pf")
+    }
     /// 退出程序：移除全部阻断规则后结束进程。
     fn quit(&self) -> !;
 }
@@ -136,6 +140,12 @@ impl Backend for Local {
         } else {
             super::platform::autostart::disable()
         }
+    }
+
+    /// 开发时预览界面用的示例（这些平台没有 pf）。
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn pf_report(&self) -> Result<crate::pfreport::PfReport> {
+        Ok(super::platform::sample_pf_report())
     }
 
     fn quit(&self) -> ! {
@@ -359,6 +369,19 @@ mod remote {
 
         fn config_error(&self) -> Option<String> {
             self.hello.lock().unwrap().as_ref().and_then(|h| h.config_error.clone())
+        }
+
+        fn pf_report(&self) -> Result<crate::pfreport::PfReport> {
+            let hello = self.hello.lock().unwrap().clone();
+            let Some(h) = hello else {
+                let e = self.last_error.lock().unwrap().clone();
+                anyhow::bail!("没有连上后台服务{}", if e.is_empty() { String::new() } else { format!("：{e}") });
+            };
+            // 旧版本的后台服务不认识这个请求
+            if !h.features.iter().any(|f| f == crate::ipc::FEATURE_PF_REPORT) {
+                anyhow::bail!("后台服务是 {} 版，还不能查看 pf 规则。到「概览」点「更新后台服务…」后再看", h.version);
+            }
+            self.client.pf_report()
         }
 
         fn install_service(&self) -> Result<()> {
