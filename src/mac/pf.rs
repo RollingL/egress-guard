@@ -14,13 +14,12 @@
 //! - pf 只能按地址/端口/用户过滤，**不能按应用**区分：受控应用由网络扩展负责（见 `mac::firewall`），
 //!   例外程序在这里不生效。防泄露锁要放行代理程序时按账户放行（`allow_users`，通常是 root）；
 //!   为了让用户知道代理内核以哪个账户运行，这里会查出是哪个程序建了现在连着的 utun 虚拟网卡。
-//! - 每次装入规则都记下装了什么、pf 显示成什么样（[`SHARED`]）：界面的「pf 规则」页据此用大白话讲解
-//!   （见 [`report`]、`pfreport`），自检据此发现锚点里的规则被其他软件改过。
+//! - 每次装入规则都记下装了什么、pf 显示成什么样（[`BOARD`]）：界面的「pf 规则」页据此写概览
+//!   （见 [`report`]、`pfreport`、`pfstate`），自检据此发现锚点里的规则被其他软件改过。
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -30,11 +29,18 @@ use crate::controller::{Firewall, Rules, PF_NOT_APPLIED};
 use crate::leaklock::{LeakLockStatus, TunOwner};
 use crate::pfreport::{self, ExceptPlan, LockPlan, PfLoaded, PfPlan, PfReport, PfUser};
 use crate::pfrules::{self, ANCHOR, LOCK_TABLE};
+use crate::pfstate::{Board, Collector, Snapshot};
 
 const PFCTL: &str = "/sbin/pfctl";
 
 /// pfctl 最长运行时间：超过就杀掉，当作失败（不让引擎线程一直卡在一次 pfctl 上）。
 const PFCTL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 读一份「pf 规则」报告最多用多久（远小于界面等回复的 90 秒，见 `ipc::Client::pf_report`）。
+const REPORT_BUDGET: Duration = Duration::from_secs(30);
+
+/// 剩下的时间不到这么多时，后面的读取不再做（在报告里注明）。
+const MIN_READ: Duration = Duration::from_millis(500);
 
 pub struct PfFirewall {
     blocked: bool,
@@ -61,81 +67,58 @@ pub struct PfFirewall {
     /// 建了现在连着的 utun 虚拟网卡的程序（界面用来提示代理内核以哪个账户运行），以及是按哪些 utun 查的：
     /// 系统的网络通知很频繁，utun 没有增减时不重新查（要把所有进程打开的套接字看一遍）。
     tun_owners: (Vec<String>, Vec<TunOwner>),
+    /// 装入记录发布在这里（进程里只有一个 PfFirewall，即 [`BOARD`]；测试各用各的）。
+    board: &'static Board,
+    /// 装入后连续几次没能读回规则（没有比较的依据，见 `check_in_place`）。
+    verify_fails: u32,
+    /// 还要跳过几次自检才重新装入核对（读回一直失败时逐步拉长间隔）。
+    verify_skip: u32,
     /// 锚点的所有权锁，随本对象（进程）存在。
     _lock: std::fs::File,
 }
 
-/// 本进程最近一次装进 pf 的规则，以及现在要的规则没装上的原因：「pf 规则」页用（见 [`report`]）。
-/// 同一时间只有一个 [`PfFirewall`]（锚点的独占锁），进程里记一份即可。
-struct Shared {
-    loaded: Option<PfLoaded>,
-    error: Option<String>,
-}
+/// 本进程装入规则的记录（同一时间只有一个 [`PfFirewall`]：锚点的独占锁）。
+static BOARD: Board = Board::new();
 
-static SHARED: Mutex<Shared> = Mutex::new(Shared { loaded: None, error: None });
-
-/// 每记一次装入就加一：[`report`] 的缓存据此作废。
-static LOADS: AtomicU64 = AtomicU64::new(0);
-
-fn shared() -> MutexGuard<'static, Shared> {
-    SHARED.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// 记下刚装进锚点的规则。`shown`：装好后 pf 显示的规则（读不到时为 None）。
-fn record(text: String, plan: PfPlan, shown: Option<String>) {
-    shared().loaded = Some(PfLoaded { at: crate::logbuf::now_string(), text, plan, shown });
-    LOADS.fetch_add(1, Ordering::SeqCst);
-}
+/// 「pf 规则」报告的缓存：同一时间只读一份，其他请求共用。
+static COLLECTOR: Collector = Collector::new();
 
 /// 「pf 规则」页要的报告：本工具最近装了什么、pf 现在的情况（运行几次 pfctl 读出来）。
-/// 界面打开那一页、点刷新、定时刷新都会要：2 秒内、其间没有装过新规则时共用上一份，
-/// 同一时间只运行一组 pfctl（其他请求等它读完，用它的结果）。
+/// 界面打开那一页、点刷新、定时刷新都会要：2 秒内、其间记录没变时共用上一份；
+/// 同一时间只读一份，其他请求等它读完、用它的结果；正在装入规则时等装完再读（见 `pfstate`）。
 pub fn report() -> PfReport {
-    static CACHE: Mutex<Option<(Instant, u64, PfReport)>> = Mutex::new(None);
-    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut loads = LOADS.load(Ordering::SeqCst);
-    if let Some((at, n, r)) = cache.as_ref() {
-        if *n == loads && at.elapsed() < Duration::from_secs(2) {
-            return r.clone();
-        }
-    }
-    let mut r = read_report();
-    // 读的时候引擎正好装了新规则：记下的和从 pf 读到的可能对不上（会误报「被改过」），再读一次
-    for _ in 0..2 {
-        let now = LOADS.load(Ordering::SeqCst);
-        if now == loads {
-            break;
-        }
-        loads = now;
-        r = read_report();
-    }
-    *cache = Some((Instant::now(), loads, r.clone()));
-    r
+    COLLECTOR.report(&BOARD, REPORT_BUDGET, &read_report)
 }
 
-fn read_report() -> PfReport {
-    let (loaded, pending_error) = {
-        let g = shared();
-        (g.loaded.clone(), g.error.clone())
-    };
+/// 按记录读一遍 pf。`deadline` 之前读完：每次 pfctl 最多用剩下的时间，时间不够的读取跳过（记在 errors 里）。
+/// 先读要紧的（pf 开没开、主规则集、本工具的规则、放行表），最后读带命中次数的规则。
+fn read_report(snap: &Snapshot, deadline: Instant) -> PfReport {
+    let loaded = snap.loaded.clone();
     let mut errors = Vec::new();
-    let mut read = |args: &[&str]| match pfctl(args, None) {
-        Ok(s) => Some(pfreport::clean_pfctl(&s)),
-        Err(e) => {
-            errors.push(format!("{e:#}"));
-            None
+    let mut read = |args: &[&str]| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left < MIN_READ {
+            errors.push(format!("时间不够，没有读取：pfctl {}", args.join(" ")));
+            return None;
+        }
+        match pfctl_with(args, None, left.min(PFCTL_TIMEOUT)) {
+            Ok(s) => Some(pfreport::clean_pfctl(&s)),
+            Err(e) => {
+                errors.push(format!("{e:#}"));
+                None
+            }
         }
     };
     let info = read(&["-s", "info"]);
     let main = read(&["-s", "rules"]);
     // 和装入后记下的（`PfLoaded::shown`）同样的读法，才能逐行比较有没有被改过
     let rules_now = read(&["-a", ANCHOR, "-s", "rules"]);
-    let rules_verbose = read(&["-a", ANCHOR, "-v", "-s", "rules"]);
     let lock_table = match loaded.as_ref().and_then(|l| l.plan.lock.as_ref()) {
         // 放行名单是空的时候规则里没有这张表，pf 里也就没有
         Some(l) if l.has_table() => read(&["-a", ANCHOR, "-t", LOCK_TABLE, "-T", "show"]).map(|s| pfreport::table_entries(&s)),
         _ => None,
     };
+    let rules_verbose = read(&["-a", ANCHOR, "-v", "-s", "rules"]);
     PfReport {
         version: env!("CARGO_PKG_VERSION").into(),
         at: crate::logbuf::now_string(),
@@ -143,12 +126,13 @@ fn read_report() -> PfReport {
         anchor_evaluated: main.as_deref().map(pfrules::has_apple_anchor),
         states: info.as_deref().and_then(pfreport::state_count),
         loaded,
-        pending_error,
+        pending_error: snap.error.clone(),
         rules_now,
         rules_verbose,
         lock_table,
         info,
         errors,
+        updating: false,
     }
 }
 
@@ -218,11 +202,20 @@ impl Watchdog {
 }
 
 fn pfctl(args: &[&str], stdin: Option<&str>) -> Result<String> {
+    pfctl_with(args, stdin, PFCTL_TIMEOUT)
+}
+
+/// 运行 pfctl，最多 `timeout`（到时间杀掉，当作失败）。
+fn pfctl_with(args: &[&str], stdin: Option<&str>, timeout: Duration) -> Result<String> {
+    #[cfg(test)]
+    if let Some(r) = tests::fake_pfctl(args, stdin) {
+        return r;
+    }
     let mut cmd = Command::new(PFCTL);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
     let mut child = cmd.spawn().context("无法运行 pfctl")?;
-    let dog = Watchdog::start(child.id(), PFCTL_TIMEOUT);
+    let dog = Watchdog::start(child.id(), timeout);
     // stderr 在另一个线程里读：写规则、读 stdout 的同时，pfctl 的报错输出也一直有人读，不会互相等着
     let mut err_pipe = child.stderr.take();
     let err_reader = std::thread::Builder::new().name("pfctl-stderr".into()).spawn(move || {
@@ -247,7 +240,9 @@ fn pfctl(args: &[&str], stdin: Option<&str>) -> Result<String> {
     let mut text = String::from_utf8_lossy(&out).into_owned();
     text.push_str(&String::from_utf8_lossy(&err));
     if killed {
-        bail!("pfctl {} 超过 {} 秒没有结束，已终止", args.join(" "), PFCTL_TIMEOUT.as_secs());
+        let secs = timeout.as_secs_f32();
+        let secs = if secs.fract() == 0.0 { format!("{secs:.0}") } else { format!("{secs:.1}") };
+        bail!("pfctl {} 超过 {secs} 秒没有结束，已终止", args.join(" "));
     }
     if !status.success() {
         bail!("pfctl {} 失败: {}", args.join(" "), text.trim());
@@ -331,6 +326,9 @@ impl PfFirewall {
             lock_error: None,
             lock_nics: Default::default(),
             tun_owners: Default::default(),
+            board: &BOARD,
+            verify_fails: 0,
+            verify_skip: 0,
             _lock: lock,
         })
     }
@@ -365,10 +363,12 @@ impl PfFirewall {
 
     /// 让 pf 中的规则与当前状态一致；失败时记下，稍后重试。
     fn sync(&mut self) -> Result<()> {
+        // 装入期间（规则可能已经写进 pf、记录还没更新）读报告的等它装完（见 pfstate）
+        self.board.begin();
         let r = self.sync_inner();
         self.dirty = r.is_err();
         self.last_error = r.as_ref().err().map(|e| format!("{e:#}"));
-        shared().error = self.last_error.clone();
+        self.board.finish(self.last_error.clone());
         // 锁没装上的原因留给界面；装上了（或者没开锁）就清掉
         self.lock_error = match (&r, self.rules.leak_lock.is_some()) {
             (Err(e), true) => Some(format!("pf 规则没有装上：{e:#}")),
@@ -452,7 +452,7 @@ impl PfFirewall {
             if !self.anchor_empty {
                 flush_anchor()?;
                 self.anchor_empty = true;
-                record(String::new(), PfPlan::default(), Some(String::new()));
+                self.record(String::new(), PfPlan::default(), Ok(String::new()));
             }
             if !self.lock_ifaces.is_empty() {
                 log::info!("防泄露锁已解除");
@@ -469,11 +469,10 @@ impl PfFirewall {
         // 失败时原来的规则（包括原来的锁）保持不变
         self.anchor_empty = false;
         pfctl(&["-a", ANCHOR, "-f", "-"], Some(&text))?;
-        // 记下装了什么、pf 显示成什么样：「pf 规则」页据此讲解，自检据此发现规则被改过
-        let shown = pfctl(&["-a", ANCHOR, "-s", "rules"], None).ok().map(|s| pfreport::clean_pfctl(&s));
-        record(text, plan, shown);
-        self.enable()?;
-        if self.lock_ifaces != ifaces {
+        // 规则换上了：先启用 pf、清掉旧的连接状态，保护马上生效；再读回来记下 pf 显示的样子
+        // （「pf 规则」页写概览、自检看有没有被改过）。读回慢、读回失败都不耽误前面两步
+        let enabled = self.enable();
+        if enabled.is_ok() && self.lock_ifaces != ifaces {
             if ifaces.is_empty() {
                 log::info!("防泄露锁已解除");
             } else {
@@ -485,9 +484,39 @@ impl PfFirewall {
             }
             self.lock_ifaces = ifaces;
         }
+        let shown = match &enabled {
+            Ok(()) => pfctl(&["-a", ANCHOR, "-s", "rules"], None).map(|s| pfreport::clean_pfctl(&s)).map_err(|e| format!("{e:#}")),
+            Err(e) => Err(format!("pf 没有启用：{e:#}")),
+        };
+        self.record(text, plan, shown);
+        enabled?;
         log::info!("pf 规则已生效：{}", what.join("；"));
         Ok(())
     }
+
+    /// 记下刚装进锚点的规则。`shown`：装好后 pf 显示的规则，或者没读到的原因。
+    /// 没读到时规则已经装上，只是没有比较的依据：自检会重新装入并核对，一直读不到时逐步拉长间隔
+    /// （每次自检 15 秒；之后隔 30 秒、1 分钟、2 分钟 … 最长 5 分钟），不反复重装。
+    fn record(&mut self, text: String, plan: PfPlan, shown: std::result::Result<String, String>) {
+        match &shown {
+            Ok(_) => (self.verify_fails, self.verify_skip) = (0, 0),
+            Err(e) => {
+                self.verify_fails += 1;
+                self.verify_skip = verify_skip(self.verify_fails);
+                log::warn!("pf 规则已装入，但没能读回核对（{e}）：自检时重新装入并核对");
+            }
+        }
+        let (shown, verify_error) = match shown {
+            Ok(s) => (Some(s), None),
+            Err(e) => (None, Some(e)),
+        };
+        self.board.record(PfLoaded { at: crate::logbuf::now_string(), text, plan, shown, verify_error });
+    }
+}
+
+/// 装入后连续 `fails` 次没能读回规则：再重新装入核对之前要跳过几次自检。
+fn verify_skip(fails: u32) -> u32 {
+    (1u32 << fails.saturating_sub(1).min(5)).saturating_sub(1).min(19)
 }
 
 impl PfFirewall {
@@ -507,13 +536,23 @@ impl PfFirewall {
             log::warn!("本工具的 pf 规则不见了（可能被其他软件清掉），重新装入");
             return self.sync();
         }
-        // 规则还在，却和刚装好时 pf 显示的不一样：锚点里的规则被换过（只有本进程往里装，见 PF_LOCK）
-        let changed = shared().loaded.as_ref().and_then(|l| l.shown.as_deref()).is_some_and(|s| !pfreport::same_rules(s, &ours));
-        if changed {
-            log::warn!("本工具的 pf 规则被改过（和装入时不一样，可能是其他软件改的），重新装入");
-            return self.sync();
+        match self.board.shown() {
+            // 规则还在，却和刚装好时 pf 显示的不一样：锚点里的规则被换过（只有本进程往里装，见 PF_LOCK）
+            Some(shown) if !pfreport::same_rules(&shown, &ours) => {
+                log::warn!("本工具的 pf 规则被改过（和装入时不一样，可能是其他软件改的），重新装入");
+                self.sync()
+            }
+            Some(_) => Ok(()),
+            // 装入后没能读回来，没有比较的依据：不能把现在读到的当成正确的，重新装入已知的规则、马上读回来
+            None if self.verify_skip > 0 => {
+                self.verify_skip -= 1;
+                Ok(())
+            }
+            None => {
+                log::warn!("本工具的 pf 规则装入后没有核对过，重新装入并核对");
+                self.sync()
+            }
         }
-        Ok(())
     }
 }
 
@@ -806,7 +845,7 @@ impl Firewall for PfFirewall {
         if let Err(e) = &r {
             self.dirty = true;
             self.last_error = Some(format!("{e:#}"));
-            shared().error = self.last_error.clone();
+            self.board.set_error(self.last_error.clone());
             if self.rules.leak_lock.is_some() && self.lock_error.is_none() {
                 self.lock_error = Some(format!("pf 规则没有生效：{e:#}"));
             }
@@ -848,5 +887,205 @@ impl Drop for PfFirewall {
             log::error!("清空 pf 规则失败: {e:#}");
         }
         self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blockall::BlockAllPolicy;
+    use crate::leaklock::LeakLockPolicy;
+    use std::cell::RefCell;
+
+    /// 模拟的 pfctl：记下运行过什么，锚点里现在是什么规则，读锚点规则时要不要失败。
+    #[derive(Default)]
+    struct Sim {
+        /// 依次运行过的 pfctl（参数用空格连起来）。
+        ops: Vec<String>,
+        /// 锚点里现在的规则（pf 显示的样子：只有规则行）。
+        anchor: String,
+        /// 接下来几次读锚点的规则（`-a … -s rules`）失败。
+        read_fails: u32,
+        /// 写规则之后的第一次读锚点（装入后的读回）一律失败；自检自己读锚点不受影响。
+        fail_read_back: bool,
+        /// 刚写过规则、还没读过锚点。
+        wrote: bool,
+    }
+
+    thread_local! {
+        static SIM: RefCell<Option<Sim>> = const { RefCell::new(None) };
+    }
+
+    /// 测试里代替 pfctl（本线程装了模拟时）；没装模拟的测试照常运行 pfctl。
+    pub(super) fn fake_pfctl(args: &[&str], stdin: Option<&str>) -> Option<Result<String>> {
+        SIM.with(|s| {
+            let mut s = s.borrow_mut();
+            let sim = s.as_mut()?;
+            sim.ops.push(args.join(" "));
+            Some(match args {
+                ["-s", "rules"] => Ok("anchor \"com.apple/*\" all\n".into()),
+                ["-s", "info"] => Ok("Status: Enabled for 0 days 00:01:00\n".into()),
+                ["-E"] => Ok("Token : 42\n".into()),
+                ["-X", _] => Ok(String::new()),
+                ["-a", _, "-f", "-"] => {
+                    sim.anchor = stdin.unwrap_or_default().lines().filter(|l| pfrules::is_rule_line(l.trim())).map(|l| format!("{l}\n")).collect();
+                    sim.wrote = true;
+                    Ok(String::new())
+                }
+                ["-a", _, "-s", "rules"] => {
+                    let read_back = std::mem::take(&mut sim.wrote);
+                    if sim.read_fails > 0 || (read_back && sim.fail_read_back) {
+                        sim.read_fails = sim.read_fails.saturating_sub(1);
+                        Err(anyhow::anyhow!("读取失败（模拟）"))
+                    } else {
+                        Ok(sim.anchor.clone())
+                    }
+                }
+                ["-a", _, "-F", "rules"] => {
+                    sim.anchor.clear();
+                    Ok(String::new())
+                }
+                a if a.contains(&"-k") => Ok(String::new()),
+                other => panic!("模拟里没有这个 pfctl 调用：{other:?}"),
+            })
+        })
+    }
+
+    fn sim<R>(f: impl FnOnce(&mut Sim) -> R) -> R {
+        SIM.with(|s| f(s.borrow_mut().as_mut().expect("没有装模拟")))
+    }
+
+    /// 装上模拟，测试结束时撤下。要在防火墙之前声明：防火墙先丢弃，退出时清空锚点也走模拟。
+    struct Installed;
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            SIM.with(|s| *s.borrow_mut() = None);
+        }
+    }
+
+    fn install() -> Installed {
+        SIM.with(|s| *s.borrow_mut() = Some(Sim::default()));
+        Installed
+    }
+
+    fn firewall() -> PfFirewall {
+        PfFirewall {
+            blocked: false,
+            rules: Rules::default(),
+            token: None,
+            warned_allow_apps: false,
+            synced_once: false,
+            dirty: false,
+            last_error: None,
+            anchor_empty: false,
+            lock_ifaces: Vec::new(),
+            lock_error: None,
+            lock_nics: Default::default(),
+            tun_owners: Default::default(),
+            board: Box::leak(Box::new(Board::new())),
+            verify_fails: 0,
+            verify_skip: 0,
+            _lock: std::fs::File::open("/dev/null").unwrap(),
+        }
+    }
+
+    fn lock_rules() -> Rules {
+        Rules {
+            leak_lock: Some(LeakLockPolicy { allow_remote: vec!["192.0.2.44/32".parse().unwrap()], ..Default::default() }),
+            block_all: Some(BlockAllPolicy::default()),
+            ..Default::default()
+        }
+    }
+
+    fn writes() -> usize {
+        sim(|s| s.ops.iter().filter(|o| o.ends_with("-f -")).count())
+    }
+
+    /// 写进规则以后先启用 pf、清旧连接状态，最后才读回来记下（读回慢、失败不耽误保护生效）（审查 02）。
+    #[test]
+    fn rules_are_enabled_before_they_are_read_back() {
+        let _sim = install();
+        let mut fw = firewall();
+        fw.set_rules(lock_rules()).unwrap();
+        let ops = sim(|s| s.ops.clone());
+        let at = |f: &dyn Fn(&str) -> bool| ops.iter().position(|o| f(o));
+        let write = at(&|o| o.ends_with("-f -")).expect("写规则");
+        let enable = at(&|o| o == "-E").expect("启用 pf");
+        let read = ops.iter().rposition(|o| o.starts_with("-a") && o.ends_with("-s rules")).expect("读回");
+        assert!(write < enable && enable < read, "{ops:?}");
+        if let Some(kill) = at(&|o| o.starts_with("-k")) {
+            assert!(enable < kill && kill < read, "{ops:?}");
+        }
+        let snap = fw.board.snapshot();
+        assert!(!snap.loading && snap.error.is_none());
+        assert_eq!(snap.loaded.and_then(|l| l.shown), Some(sim(|s| s.anchor.clone())));
+    }
+
+    /// 装入后没能读回：规则照样生效，记录里说没核对；自检重新装入已知的规则并核对，之后能认出规则被改（审查 03）。
+    #[test]
+    fn rules_that_could_not_be_read_back_are_reloaded_and_verified() {
+        let _sim = install();
+        let mut fw = firewall();
+        sim(|s| s.read_fails = 1);
+        fw.set_rules(lock_rules()).unwrap();
+        assert!(!fw.has_pending(), "规则已经装上");
+        let loaded = fw.board.snapshot().loaded.unwrap();
+        assert!(loaded.shown.is_none() && loaded.verify_error.as_deref().is_some_and(|e| e.contains("读取失败")), "{loaded:?}");
+        let expected = sim(|s| s.anchor.clone());
+        // 只剩一部分规则：没有比较的依据，也不能当成正常
+        sim(|s| s.anchor = "block drop in quick all\n".into());
+        fw.health_check().unwrap();
+        assert_eq!(sim(|s| s.anchor.clone()), expected, "重新装入了已知的规则");
+        assert!(fw.board.shown().is_some(), "这次读回来了");
+        // 之后再被改，自检认得出来
+        sim(|s| s.anchor = "block drop in quick all\n".into());
+        fw.health_check().unwrap();
+        assert_eq!(sim(|s| s.anchor.clone()), expected);
+    }
+
+    /// 读回一直失败：重新装入的间隔逐步拉长，不是每次自检都重装；恢复后照常核对（审查 03）。
+    #[test]
+    fn repeated_read_back_failures_back_off() {
+        let _sim = install();
+        let mut fw = firewall();
+        sim(|s| s.fail_read_back = true);
+        fw.set_rules(lock_rules()).unwrap();
+        let mut reloads = Vec::new();
+        for _ in 0..16 {
+            let before = writes();
+            fw.health_check().unwrap();
+            reloads.push(writes() - before);
+        }
+        assert_eq!(reloads, [1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+        assert_eq!((1..=8).map(verify_skip).collect::<Vec<_>>(), [0, 1, 3, 7, 15, 19, 19, 19]);
+        // 读得回来了：下一次重装时核对上，之后不再重装
+        sim(|s| s.fail_read_back = false);
+        let before = writes();
+        while writes() == before {
+            fw.health_check().unwrap();
+        }
+        assert!(fw.board.shown().is_some() && fw.verify_fails == 0);
+        let before = writes();
+        for _ in 0..5 {
+            fw.health_check().unwrap();
+        }
+        assert_eq!(writes(), before);
+    }
+
+    /// 装入的过程中发布的记录标着「正在装入」，装完版本号变了：读报告的据此等待、重读（审查 06，见 pfstate 的测试）。
+    #[test]
+    fn loads_are_published_with_versions() {
+        let _sim = install();
+        let mut fw = firewall();
+        fw.set_rules(lock_rules()).unwrap();
+        let first = fw.board.snapshot();
+        assert!(!first.loading);
+        // 更新失败也换版本（缓存的报告作废）
+        let mut rules = lock_rules();
+        rules.block_all = None;
+        sim(|s| s.read_fails = 0);
+        fw.set_rules(rules).unwrap();
+        assert!(fw.board.snapshot().version > first.version);
     }
 }

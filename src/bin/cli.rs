@@ -276,6 +276,7 @@ fn real_main(cli: Cli) -> Result<()> {
                             cfg: cfg.as_ref(),
                             status: status.as_ref(),
                             logs: &logs,
+                            refresh_error: None,
                         })
                     );
                 } else {

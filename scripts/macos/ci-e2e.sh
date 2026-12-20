@@ -495,7 +495,7 @@ shot 20-pfrules-light pfrules 6
 shot 21-pfrules-bottom-light pfrules 6 "--scroll 900"
 # 锚点里的规则被换掉（还在、但和装入时不一样）：概览要指出来，自检要重新装入并记日志
 H_MOD="30 秒内没有重新装入"
-n=$(log_count '本工具的 pf 规则被改过')
+M_BEFORE=$(log_count '本工具的 pf 规则被改过')
 echo 'pass out quick on en0 all no state' | sudo pfctl -a com.apple/egress-guard -f - 2>/dev/null
 M_PF=$("$CLI" pf 2>&1)
 M_SEEN=$(log_count '本工具的 pf 规则被改过')
@@ -504,29 +504,29 @@ for i in $(seq 1 30); do
   r=$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)
   grep -q '^block drop out quick all' <<<"$r" || continue
   H_MOD="重新装入了，但日志里没有记录"
-  (( $(log_count '本工具的 pf 规则被改过') > n )) && { H_MOD="ok ${i}"; break; }
+  (( $(log_count '本工具的 pf 规则被改过') > M_BEFORE )) && { H_MOD="ok ${i}"; break; }
 done
 # pf 定时自检（锚点里有规则时每 15 秒一次）：本工具的规则被别人清掉要重新装入，pf 被关掉（pfctl -d）要重新启用，
 # 两种情况都要记日志。放在锁住这一段的最后：pfctl -d 会收回所有启用令牌，包括上面的 EG_T
 H_FLUSH="30 秒内没有重新装入"
-n=$(log_count '本工具的 pf 规则不见了')
+FLUSH_BEFORE=$(log_count '本工具的 pf 规则不见了')
 sudo pfctl -a com.apple/egress-guard -F rules 2>/dev/null
 for i in $(seq 1 30); do
   sleep 1
   r=$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)
   grep -q ' on en0 ' <<<"$r" && grep -q '^block drop out quick all' <<<"$r" || continue
   H_FLUSH="重新装入了，但日志里没有记录"
-  (( $(log_count '本工具的 pf 规则不见了') > n )) && { H_FLUSH="ok ${i}"; break; }
+  (( $(log_count '本工具的 pf 规则不见了') > FLUSH_BEFORE )) && { H_FLUSH="ok ${i}"; break; }
 done
 H_PFD="30 秒内没有重新启用"
-n=$(log_count 'pf 被关掉了')
+PFD_BEFORE=$(log_count 'pf 被关掉了')
 sudo pfctl -d >/dev/null 2>&1
 EG_T=""
 for i in $(seq 1 30); do
   sleep 1
   grep -q '^Status: Enabled' <<<"$(sudo pfctl -s info 2>/dev/null)" || continue
   H_PFD="重新启用了，但日志里没有记录"
-  (( $(log_count 'pf 被关掉了') > n )) && { H_PFD="ok ${i}"; break; }
+  (( $(log_count 'pf 被关掉了') > PFD_BEFORE )) && { H_PFD="ok ${i}"; break; }
 done
 H_RULES=$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)
 # 关掉锁和全局断网：规则全部撤掉（只剩默认的「始终阻断 IPv6」不涉及，这里没开全局断网）
@@ -602,9 +602,10 @@ echo "---- pf 规则概览（锁 + 全局断网）----"
 echo "$B_PF"
 echo "----"
 grep -q '【检查结果】正常' <<<"$B_PF" && echo "OK：pf 规则概览的检查结果正常" || fail "pf 规则概览的检查结果不正常：$(grep '^!' <<<"$B_PF" | head -5)"
-grep -q '有没有被改过：没有' <<<"$B_PF" && echo "OK：概览认出 pf 里的规则和装入时一样" || fail "概览没有认出 pf 里的规则和装入时一样"
-grep -q '防泄露锁的放行名单：pf 里的和设置一致' <<<"$B_PF" && echo "OK：概览核对了锁的放行表，和设置一致" || fail "概览没有核对锁的放行表，或者和设置不一致"
-grep -q '【防泄露锁】生效中' <<<"$B_PF" && grep -q '【全局断网】正在断网' <<<"$B_PF" && echo "OK：概览讲到了锁和全局断网" || fail "概览没有讲到锁和全局断网"
+grep -q '规则行：与装入时一致' <<<"$B_PF" && echo "OK：概览认出 pf 里的规则和装入时一样" || fail "概览没有认出 pf 里的规则和装入时一样"
+grep -q '放行表：与装入时一致' <<<"$B_PF" && ! grep -q '放行地址设置：' <<<"$B_PF" && echo "OK：概览核对了锁的放行表（和装入时一致，也跟上了设置）" \
+  || fail "概览没有核对锁的放行表，或者和装入时、设置不一致"
+grep -q '【防泄露锁】生效中' <<<"$B_PF" && grep -q '【全局断网】断网中' <<<"$B_PF" && echo "OK：概览讲到了锁和全局断网" || fail "概览没有讲到锁和全局断网"
 python3 - "$B_PFJ" <<'PY' && echo "OK：pf --json 里有装入时记下的规则、放行表和 pf 的状态" || fail "pf --json 的内容不对：$(head -c 800 <<<"$B_PFJ")"
 import json, sys
 d = json.loads(sys.argv[1])
@@ -620,12 +621,12 @@ PY
 grep -q 'Evaluations' <<<"$B_PFX" && grep -q '== pf 的情况 ==' <<<"$B_PFX" && echo "OK：导出的记录里有 pf 的情况和规则原文（带命中次数）" \
   || fail "导出的记录里没有规则原文：$(head -c 600 <<<"$B_PFX")"
 ! grep -qF "$IP" <<<"$B_PFX" && ! grep -qF "${WL%/*}" <<<"$B_PFX" && echo "OK：导出的记录里没有出口 IP 和白名单" || fail "导出的记录里有出口 IP 或白名单"
-if grep -q '有没有被改过：被改过' <<<"$M_PF"; then
+if grep -q '规则行：与装入时不一致' <<<"$M_PF"; then
   echo "OK：规则被换掉后，概览指出「被改过」"
-elif (( M_SEEN > n )); then
+elif (( M_SEEN > M_BEFORE )); then
   echo "（概览读到时自检已经重新装好了，跳过这一项）"
 else
-  fail "规则被换掉后概览没有指出：$(grep -E '^!|改过' <<<"$M_PF" | head -5)"
+  fail "规则被换掉后概览没有指出：$(grep -E '^!|规则行' <<<"$M_PF" | head -5)"
 fi
 # pf 为规则里直接写的地址列表建的匿名表每次装入都换名字（__automatic_<十六进制>_N）：比较前去掉这部分
 pf_norm() { sed -E 's/__automatic_[0-9a-f]+_/__automatic_/g' <<<"$1"; }

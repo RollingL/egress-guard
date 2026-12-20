@@ -117,7 +117,7 @@ pub fn sample_pf_report() -> crate::pfreport::PfReport {
     PfReport {
         version: env!("CARGO_PKG_VERSION").into(),
         at: crate::logbuf::now_string(),
-        loaded: Some(PfLoaded { at: crate::logbuf::now_string(), text, plan, shown: Some(shown.clone()) }),
+        loaded: Some(PfLoaded { at: crate::logbuf::now_string(), text, plan, shown: Some(shown.clone()), verify_error: None }),
         pending_error: None,
         pf_enabled: Some(true),
         anchor_evaluated: Some(true),
@@ -127,5 +127,6 @@ pub fn sample_pf_report() -> crate::pfreport::PfReport {
         states: Some(42),
         info: Some("Status: Enabled for 0 days 01:02:03           Debug: Urgent\n".into()),
         errors: Vec::new(),
+        updating: false,
     }
 }
