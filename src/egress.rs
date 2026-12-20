@@ -27,7 +27,7 @@ pub fn tls_config() -> TlsConfig {
 pub enum Family {
     /// 按系统默认（通常 IPv6 优先、不通时用 IPv4），依次尝试各服务。
     Any,
-    /// 只走 IPv4（「始终阻断 IPv6」时：应用的流量只能走 IPv4，出口也只看 IPv4；
+    /// 只走 IPv4（「检测 IPv6 出口」时 IPv4 单独验证；「始终阻断 IPv6」时：应用的流量只能走 IPv4，出口也只看 IPv4；
     /// 而且 IPv6 被防火墙丢弃，按默认顺序先试 IPv6 地址会一直等到超时）。
     V4,
     /// 只走 IPv6，同时请求各服务，第一个成功的结果生效（IPv6 不通时尽快结束）。
@@ -35,12 +35,12 @@ pub enum Family {
 }
 
 impl Family {
-    /// 主出口检测用的地址族：「始终阻断 IPv6」时只走 IPv4，其余按系统默认。
-    pub fn for_main(mode: crate::config::Ipv6Mode) -> Self {
-        if mode == crate::config::Ipv6Mode::Block {
-            Family::V4
-        } else {
-            Family::Any
+    /// 主出口检测用的地址族。引擎（[`Detectors`]）和设置页的「全部检测」都按它，两边的请求才一样：
+    /// 「检测 IPv6 出口」「始终阻断 IPv6」时只走 IPv4（IPv6 另行检测或一直阻断），「不处理」时按系统默认。
+    pub fn for_main(mode: Ipv6Mode) -> Self {
+        match mode {
+            Ipv6Mode::Check | Ipv6Mode::Block => Family::V4,
+            Ipv6Mode::Off => Family::Any,
         }
     }
 
@@ -62,6 +62,13 @@ impl Family {
     }
 }
 
+/// 这次检测已经过期（网络或配置又变了、引擎已经按新的情况另测）时返回 true：
+/// 还没开始的查询不再发出，macOS 的检测子进程立即结束，不再占着名额把剩下的服务一个个试完。
+pub type Stale<'a> = &'a (dyn Fn() -> bool + Sync);
+
+/// 检测过期时返回的错误（结果本来就会被丢弃，只是提前结束）。
+const STALE: &str = "检测已过期，提前结束";
+
 pub struct EgressDetector {
     agent: Agent,
     services: Vec<String>,
@@ -82,7 +89,7 @@ impl EgressDetector {
     /// `proxy` 为用户明确填写的代理地址（`http://`、`https://`、`socks5://` 等）；`None` 或空串时直连。
     pub fn with_proxy(services: Vec<String>, timeout: Duration, family: Family, proxy: Option<&str>) -> Self {
         let proxy = proxy.map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned);
-        let (parsed, proxy_error) = match proxy.as_deref().map(ureq::Proxy::new) {
+        let (parsed, proxy_error) = match proxy.as_deref().map(parse_proxy) {
             None => (None, None),
             Some(Ok(p)) => (Some(p), None),
             Some(Err(e)) => {
@@ -122,14 +129,19 @@ impl EgressDetector {
     /// macOS 上以 root 运行时（后台服务），检测放在以 `nobody` 身份运行的子进程中进行：
     /// 全局断网的 pf 规则按套接字所属用户放行它，而不必放行所有 root 进程。
     pub fn detect(&self) -> Result<IpAddr> {
+        self.detect_until(&|| false)
+    }
+
+    /// 同 [`EgressDetector::detect`]，`stale()` 为 true 时提前结束（见 [`Stale`]）。
+    pub fn detect_until(&self, stale: Stale) -> Result<IpAddr> {
         if let Some(e) = &self.proxy_error {
             return Err(anyhow!("{e}"));
         }
         #[cfg(target_os = "macos")]
         if unsafe { libc::geteuid() } == 0 {
-            return self.detect_unprivileged().map_err(|e| self.label(e));
+            return self.detect_unprivileged_until(stale).map_err(|e| self.label(e));
         }
-        self.detect_direct().map_err(|e| self.label(e))
+        self.detect_direct_until(stale).map_err(|e| self.label(e))
     }
 
     /// 走代理时在错误前注明代理（用户名密码换成 ***），便于用户分辨是代理的问题。
@@ -152,6 +164,12 @@ impl EgressDetector {
     /// 在子进程中以 nobody 身份检测（子进程运行 `egress-guard probe`）。
     #[cfg(unix)]
     pub fn detect_unprivileged(&self) -> Result<IpAddr> {
+        self.detect_unprivileged_until(&|| false)
+    }
+
+    /// 同 [`EgressDetector::detect_unprivileged`]，检测过期时结束子进程（见 [`Stale`]）。
+    #[cfg(unix)]
+    fn detect_unprivileged_until(&self, stale: Stale) -> Result<IpAddr> {
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
 
@@ -198,7 +216,7 @@ impl EgressDetector {
         // 子进程本身留在这里：超时时还没回收，PID 仍属于它，可以安全地结束它
         let (mut so, mut se) = (child.stdout.take(), child.stderr.take());
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
+        let reader = std::thread::Builder::new()
             .name("probe-read".into())
             .spawn(move || {
                 use std::io::Read;
@@ -210,12 +228,31 @@ impl EgressDetector {
                     let _ = p.read_to_end(&mut err);
                 }
                 let _ = tx.send((out, err));
-            })
-            .map_err(|e| anyhow!("无法创建读取检测子进程输出的线程: {e}"))?;
-        let Ok((stdout, stderr)) = rx.recv_timeout(wait.min(Duration::from_secs(3600))) else {
+            });
+        if let Err(e) = reader {
+            // 子进程已经启动：结束并回收它，不在后台服务里留下孤儿 / 僵尸进程
             let _ = child.kill();
             let _ = child.wait();
-            return Err(anyhow!("检测子进程超时"));
+            return Err(anyhow!("无法创建读取检测子进程输出的线程: {e}"));
+        }
+        // 每 0.2 秒看一次检测是否已经过期：过期了就结束子进程，不等它把剩下的服务试完
+        let deadline = std::time::Instant::now() + wait.min(Duration::from_secs(3600));
+        let got = loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(left.min(Duration::from_millis(200))) {
+                Ok(v) => break Ok(v),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !left.is_zero() && !stale() => {}
+                Err(_) if stale() => break Err(anyhow!("{STALE}")),
+                Err(_) => break Err(anyhow!("检测子进程超时")),
+            }
+        };
+        let (stdout, stderr) = match got {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
         };
         let out = std::process::Output { status: child.wait()?, stdout, stderr };
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -231,11 +268,16 @@ impl EgressDetector {
 
     /// 先看本机有没有这个地址族的路由，再检测出口。只用于 V4、V6。
     pub fn probe(&self) -> Probe {
+        self.probe_until(&|| false)
+    }
+
+    /// 同 [`EgressDetector::probe`]，检测过期时提前结束（见 [`Stale`]）。
+    pub fn probe_until(&self, stale: Stale) -> Probe {
         let v6 = match self.family {
             Family::V4 => false,
             Family::V6 => true,
             Family::Any => {
-                return match self.detect() {
+                return match self.detect_until(stale) {
                     Ok(ip) => Probe::Verified(ip),
                     Err(e) => Probe::Failed(format!("{e:#}")),
                 }
@@ -244,19 +286,27 @@ impl EgressDetector {
         // 走代理时本机路由无关：要验证的是代理的出口，连不上代理、代理没有这个地址族的出口都算失败。
         // 判断不了有没有路由时照常检测：测不到就是 Failed，而不是当作没有路由跳过验证
         let route = if self.via_proxy() { Route::Yes } else { has_route(v6) };
-        probe_with(v6, route, || self.detect())
+        probe_with(v6, route, || self.detect_until(stale))
     }
 
     /// 依次尝试各服务（IPv6 时同时请求），返回第一个成功解析的出口 IP。
     pub fn detect_direct(&self) -> Result<IpAddr> {
+        self.detect_direct_until(&|| false)
+    }
+
+    /// 同 [`EgressDetector::detect_direct`]，检测过期时不再尝试后面的服务（见 [`Stale`]）。
+    fn detect_direct_until(&self, stale: Stale) -> Result<IpAddr> {
         if let Some(e) = &self.proxy_error {
             return Err(anyhow!("{e}"));
         }
         if self.family == Family::V6 {
-            return self.detect_parallel();
+            return self.detect_parallel(stale);
         }
         let mut errors = Vec::new();
         for url in &self.services {
+            if stale() {
+                return Err(anyhow!("{STALE}"));
+            }
             match self.query(url).and_then(|ip| self.check_family(ip)) {
                 Ok(ip) => {
                     log::debug!("{url} 返回出口 IP {ip}");
@@ -272,24 +322,38 @@ impl EgressDetector {
     }
 
     /// 同时请求所有服务，第一个成功的结果立即返回（其余请求在后台自行超时结束）；全部失败时返回所有错误。
-    fn detect_parallel(&self) -> Result<IpAddr> {
+    /// 检测已经过期时一个请求也不发；等待期间过期了也立即返回（见 [`Stale`]），不等请求超时。
+    fn detect_parallel(&self, stale: Stale) -> Result<IpAddr> {
+        use std::sync::mpsc::RecvTimeoutError;
+        if stale() {
+            return Err(anyhow!("{STALE}"));
+        }
         let (tx, rx) = std::sync::mpsc::channel();
+        let mut errors = Vec::new();
         for url in &self.services {
-            let (tx, agent, url) = (tx.clone(), self.agent.clone(), url.clone());
-            std::thread::spawn(move || {
-                let r = query(&agent, &url);
-                let _ = tx.send((url, r));
+            let (tx, agent, u) = (tx.clone(), self.agent.clone(), url.clone());
+            let spawned = std::thread::Builder::new().name("detect-v6".into()).spawn(move || {
+                let r = query(&agent, &u);
+                let _ = tx.send((u, r));
             });
+            // 开不出线程（资源耗尽）：这个服务算失败，其他的照常
+            if let Err(e) = spawned {
+                errors.push(format!("{url}: 无法创建查询线程: {e}"));
+            }
         }
         drop(tx);
-        let mut errors = Vec::new();
-        for (url, r) in rx.iter() {
-            match r.and_then(|ip| self.check_family(ip)) {
-                Ok(ip) => {
-                    log::debug!("{url} 返回出口 IP {ip}");
-                    return Ok(ip);
-                }
-                Err(e) => errors.push(format!("{url}: {e}")),
+        loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok((url, r)) => match r.and_then(|ip| self.check_family(ip)) {
+                    Ok(ip) => {
+                        log::debug!("{url} 返回出口 IP {ip}");
+                        return Ok(ip);
+                    }
+                    Err(e) => errors.push(format!("{url}: {e}")),
+                },
+                Err(RecvTimeoutError::Timeout) if stale() => return Err(anyhow!("{STALE}")),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
         Err(anyhow!("所有出口 IP 服务均失败: {}", errors.join("; ")))
@@ -317,6 +381,27 @@ impl EgressDetector {
             _ => Ok(ip),
         }
     }
+}
+
+/// 解析用户填写的检测代理。`socks5://`（和 `socks://`）改为由代理解析目标域名，与 `socks5h://` 相同。
+///
+/// ureq 对 `socks5://` 默认在本机解析目标域名，把第一个地址交给代理；走代理时不限地址族（见 `ip_family`），
+/// 双栈的服务可能以 IPv6 地址交给代理，只走 IPv4 的检测因此报「返回的不是 IPv4 地址」或失败，
+/// 域名查询也绕开代理、交给了本机的解析器。HTTP 代理本来就由代理解析；`socks4://` 协议本身只能传 IPv4 地址，不改。
+fn parse_proxy(p: &str) -> Result<ureq::Proxy, ureq::Error> {
+    use ureq::ProxyProtocol;
+    let proxy = ureq::Proxy::new(p)?;
+    if proxy.protocol() != ProxyProtocol::Socks5 || !proxy.resolve_target() {
+        return Ok(proxy);
+    }
+    let mut b = ureq::Proxy::builder(ProxyProtocol::Socks5).host(proxy.host()).port(proxy.port()).resolve_target(false);
+    if let Some(u) = proxy.username() {
+        b = b.username(u);
+    }
+    if let Some(pw) = proxy.password() {
+        b = b.password(pw);
+    }
+    b.build()
 }
 
 /// 单个地址族的检测结果。
@@ -485,13 +570,10 @@ pub struct Detectors {
 
 impl Detectors {
     pub fn new(cfg: &Config) -> Self {
-        let timeout = Duration::from_secs(cfg.detect.timeout_secs);
+        let timeout = cfg.detect.timeout();
         let mode = cfg.ipv6.mode;
-        let main_family = match mode {
-            // 检测 IPv6 出口 / 始终阻断 IPv6：IPv4 单独验证
-            Ipv6Mode::Check | Ipv6Mode::Block => Family::V4,
-            Ipv6Mode::Off => Family::Any,
-        };
+        // 检测 IPv6 出口 / 始终阻断 IPv6：IPv4 单独验证
+        let main_family = Family::for_main(mode);
         Self {
             mode,
             main: EgressDetector::with_proxy(cfg.detect.services.clone(), timeout, main_family, Some(&cfg.detect.proxy)),
@@ -508,9 +590,14 @@ impl Detectors {
 
     /// 检测一次。「检测 IPv6 出口」时 IPv4、IPv6 同时检测。
     pub fn detect(&self) -> Result<Egress> {
+        self.detect_until(&|| false)
+    }
+
+    /// 同 [`Detectors::detect`]，`stale()` 为 true 时提前结束（引擎用：网络或配置又变了，这次的结果反正要丢掉）。
+    pub fn detect_until(&self, stale: Stale) -> Result<Egress> {
         match self.mode {
-            Ipv6Mode::Off => Ok(Egress::v4(self.main.detect()?)),
-            Ipv6Mode::Block => match self.main.probe() {
+            Ipv6Mode::Off => Ok(Egress::v4(self.main.detect_until(stale)?)),
+            Ipv6Mode::Block => match self.main.probe_until(stale) {
                 Probe::Verified(ip) => Ok(Egress::v4(ip)),
                 Probe::NoRoute => Err(anyhow!("本机没有可用的 IPv4 网络（IPv6 已设为始终阻断）")),
                 Probe::Failed(e) => Err(anyhow!("{e}")),
@@ -518,8 +605,8 @@ impl Detectors {
             Ipv6Mode::Check => {
                 let v6det = self.v6.as_ref().expect("检测 IPv6 出口时有 IPv6 检测器");
                 let (v4, v6) = std::thread::scope(|s| {
-                    let h = s.spawn(|| v6det.probe());
-                    let v4 = self.main.probe();
+                    let h = s.spawn(|| v6det.probe_until(stale));
+                    let v4 = self.main.probe_until(stale);
                     // 线程 panic 也算检测失败，而不是「没有 IPv6」
                     let v6 = h.join().unwrap_or_else(|_| Probe::Failed("IPv6 检测线程异常退出".into()));
                     (v4, v6)
@@ -704,6 +791,99 @@ mod tests {
         assert!(combine(fail(), fail(), wl).is_err());
     }
 
+    /// 设置页的「全部检测」与引擎用同一个地址族：「检测 IPv6 出口」时主检测只走 IPv4
+    /// （以前界面按系统默认检测，只有 IPv6 的服务在界面上能用，引擎里却一直失败）。
+    #[test]
+    fn main_family_is_shared_with_engine() {
+        assert_eq!(Family::for_main(Ipv6Mode::Check), Family::V4);
+        assert_eq!(Family::for_main(Ipv6Mode::Block), Family::V4);
+        assert_eq!(Family::for_main(Ipv6Mode::Off), Family::Any);
+        for mode in ["check", "block", "off"] {
+            let cfg = Config::parse(&format!("[ipv6]\nmode=\"{mode}\"")).unwrap();
+            let d = Detectors::new(&cfg);
+            assert_eq!(d.main.family, Family::for_main(cfg.ipv6.mode), "{mode}");
+            assert_eq!(d.v6.as_ref().map(|v| v.family), (mode == "check").then_some(Family::V6), "{mode}");
+        }
+    }
+
+    /// `socks5://` 由代理解析目标域名（和 `socks5h://` 一样）：域名原样交给代理，不在本机解析，
+    /// 也就不会因为本机先解析出 IPv6 地址而把只走 IPv4 的检测交给 IPv6。用户名密码照常传递。
+    #[test]
+    fn socks5_proxy_resolves_target() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        // 假 SOCKS5 代理：记下认证信息和要连的目标，然后直接回答隧道里的 HTTP 请求
+        fn serve(mut c: std::net::TcpStream, log: &std::sync::Mutex<Vec<String>>) -> std::io::Result<()> {
+            let read = |c: &mut std::net::TcpStream, n: usize| -> std::io::Result<Vec<u8>> {
+                let mut b = vec![0u8; n];
+                c.read_exact(&mut b)?;
+                Ok(b)
+            };
+            let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+            let head = read(&mut c, 2)?;
+            if read(&mut c, head[1] as usize)?.contains(&2) {
+                c.write_all(&[5, 2])?;
+                let n = read(&mut c, 2)?[1] as usize;
+                let user = text(read(&mut c, n)?);
+                let n = read(&mut c, 1)?[0] as usize;
+                let pass = text(read(&mut c, n)?);
+                log.lock().unwrap().push(format!("auth {user} {pass}"));
+                c.write_all(&[1, 0])?;
+            } else {
+                c.write_all(&[5, 0])?;
+            }
+            let target = match read(&mut c, 4)?[3] {
+                3 => {
+                    let n = read(&mut c, 1)?[0] as usize;
+                    format!("domain {}", text(read(&mut c, n)?))
+                }
+                1 => format!("ip {:?}", read(&mut c, 4)?),
+                _ => format!("ip {:?}", read(&mut c, 16)?),
+            };
+            let port = read(&mut c, 2)?;
+            log.lock().unwrap().push(format!("{target}:{}", u16::from_be_bytes([port[0], port[1]])));
+            c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+            let mut r = BufReader::new(c.try_clone()?);
+            let mut line = String::new();
+            while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let body = "203.0.113.9";
+            write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        }
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = serve(c, &log);
+            }
+        });
+        // .invalid 的域名在本机解析不出来：在本机解析的话检测会失败
+        let svc = vec!["http://egress-probe.invalid/ip".to_owned()];
+        let t = Duration::from_secs(5);
+        let d = EgressDetector::with_proxy(svc.clone(), t, Family::V4, Some(&format!("socks5://127.0.0.1:{port}")));
+        assert_eq!(d.detect_direct().unwrap(), ip("203.0.113.9"));
+        assert_eq!(seen.lock().unwrap().as_slice(), ["domain egress-probe.invalid:80"]);
+        // socks:// 同样；用户名密码（含转义字符）原样交给代理
+        seen.lock().unwrap().clear();
+        let d = EgressDetector::with_proxy(svc, t, Family::V4, Some(&format!("socks://us%40er:p%3Ass@127.0.0.1:{port}")));
+        assert_eq!(d.detect_direct().unwrap(), ip("203.0.113.9"));
+        assert_eq!(seen.lock().unwrap().as_slice(), ["auth us@er p:ss", "domain egress-probe.invalid:80"]);
+
+        // 其他写法不变：socks5h 本来就由代理解析，socks4 只能在本机解析；地址里的 IPv6 字面量保持原样
+        for (s, resolve) in [("socks5h://h:1", false), ("socks4://h:1", true), ("http://h:1", false), ("socks5://[::1]:1080", false)] {
+            let p = parse_proxy(s).unwrap();
+            assert_eq!(p.resolve_target(), resolve, "{s}");
+        }
+        let p = parse_proxy("socks5://[::1]:1080").unwrap();
+        assert_eq!((p.host(), p.port(), p.protocol()), ("[::1]", 1080, ureq::ProxyProtocol::Socks5));
+        assert!(parse_proxy("ftp://h:1").is_err());
+    }
+
     #[test]
     fn family_of_answer_is_checked() {
         let d4 = EgressDetector::with_family(vec![], Duration::from_secs(1), Family::V4);
@@ -713,6 +893,100 @@ mod tests {
         assert!(d6.check_family(ip("203.0.113.5")).is_err());
         assert!(d6.check_family(ip("::ffff:203.0.113.5")).is_err());
         assert!(d6.check_family(ip("2001:db8::1")).is_ok());
+    }
+
+    /// 检测过期（引擎已经按新的网络、配置另测）时不再查剩下的服务，尽快让出检测名额；没过期时照常逐个试完。
+    #[test]
+    fn stale_detection_stops_before_next_service() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                h.fetch_add(1, Ordering::SeqCst);
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let mut c = c;
+                let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let services: Vec<String> = (0..4).map(|i| format!("http://{addr}/{i}")).collect();
+        let d = EgressDetector::with_family(services, Duration::from_secs(5), Family::V4);
+        // 第一个服务查完之后过期
+        let e = d.detect_direct_until(&|| hits.load(Ordering::SeqCst) >= 1).unwrap_err();
+        assert!(e.to_string().contains("过期"), "{e:#}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        hits.store(0, Ordering::SeqCst);
+        assert!(d.detect_direct().is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+    }
+
+    /// 只走 IPv6 时同时请求各服务：检测已经过期时一个请求也不发，等待期间过期了也立即返回，不等请求超时。
+    /// 经本机 127.0.0.1 上的假代理请求（代理回答），不需要本机有 IPv6。
+    #[test]
+    fn stale_v6_detection_stops_early() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", l.local_addr().unwrap());
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                h.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(c.try_clone().unwrap());
+                    // 读完一个请求头，返回第一行
+                    let read_head = |r: &mut BufReader<std::net::TcpStream>| {
+                        let mut first = String::new();
+                        let _ = r.read_line(&mut first);
+                        let mut line = String::new();
+                        while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                            line.clear();
+                        }
+                        first
+                    };
+                    let mut c = c;
+                    let mut first = read_head(&mut r);
+                    if first.starts_with("CONNECT") {
+                        let _ = write!(c, "HTTP/1.1 200 Connection established\r\n\r\n");
+                        first = read_head(&mut r);
+                    }
+                    if first.contains("/slow") {
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
+                    let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n2001:db8::9\n");
+                });
+            }
+        });
+        let d = |path: &str| {
+            let svc = vec![format!("http://192.0.2.1/{path}")];
+            EgressDetector::with_proxy(svc, Duration::from_secs(10), Family::V6, Some(&proxy))
+        };
+        // 已经过期：一个请求也不发
+        let e = d("fast").detect_direct_until(&|| true).unwrap_err();
+        assert!(e.to_string().contains("过期"), "{e:#}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        // 等回复期间过期：不等 3 秒后的回复
+        let t = Instant::now();
+        let e = d("slow").detect_direct_until(&|| t.elapsed() > Duration::from_millis(300)).unwrap_err();
+        assert!(e.to_string().contains("过期"), "{e:#}");
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // 没过期：照常返回
+        assert_eq!(d("fast").detect_direct_until(&|| false).unwrap(), ip("2001:db8::9"));
     }
 
     /// 环境变量里的代理不能影响出口检测：用本地假代理（返回代理出口）和假探测服务（返回直连出口）验证。

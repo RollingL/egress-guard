@@ -2,12 +2,13 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, CornerRadius, Layout, Margin, RichText, Sense, Stroke, Vec2};
 
 use super::theme::{self, Palette};
+use crate::config::DetectConfig;
 use crate::egress::{EgressDetector, Family};
 
 /// 一个服务的检测结果。
@@ -26,6 +27,13 @@ pub struct ProbeSettings {
     pub proxy: String,
 }
 
+impl ProbeSettings {
+    /// 按（还没保存的）检测设置：超时与引擎检测时用的一样（见 [`DetectConfig::timeout`]）。
+    pub fn from_config(detect: &DetectConfig, family: Family) -> Self {
+        Self { family, timeout: detect.timeout(), proxy: detect.proxy.clone() }
+    }
+}
+
 /// 耗时在这以内显示为绿色，超过显示为橙色。
 const FAST_MS: u64 = 500;
 
@@ -34,8 +42,29 @@ const FAST_MS: u64 = 500;
 pub struct ServiceList {
     new_url: String,
     error: Option<String>,
-    /// 按网址记录的检测结果（调整顺序后结果跟着网址走）。
-    probes: Arc<Mutex<HashMap<String, Probe>>>,
+    probes: Arc<Mutex<Probes>>,
+}
+
+/// 检测结果，以及测出它们时用的设置。
+#[derive(Default)]
+struct Probes {
+    /// 测这些结果时用的设置。设置变了（超时、代理、地址族），结果作废：换了设置可能就是另一个结果。
+    settings: Option<ProbeSettings>,
+    /// 每作废一次加一：作废之前开始、之后才返回的检测，结果丢掉。
+    version: u64,
+    /// 按网址记录（调整顺序后结果跟着网址走）。
+    map: HashMap<String, Probe>,
+}
+
+impl Probes {
+    /// 改用 `settings`：和测现有结果时的不一样时，现有结果作废。
+    fn use_settings(&mut self, settings: &ProbeSettings) {
+        if self.settings.as_ref() != Some(settings) {
+            self.settings = Some(settings.clone());
+            self.version += 1;
+            self.map.clear();
+        }
+    }
 }
 
 enum Action {
@@ -48,24 +77,49 @@ enum Action {
 }
 
 impl ServiceList {
+    /// 按 `settings` 测出的结果（设置变了时之前的结果作废，见 [`Probes::use_settings`]）。
+    fn results(&self, settings: &ProbeSettings) -> HashMap<String, Probe> {
+        let mut g = self.probes.lock().unwrap_or_else(PoisonError::into_inner);
+        g.use_settings(settings);
+        g.map.clone()
+    }
+
     /// 在后台检测这些服务（正在检测的跳过），每个服务一个线程，结果出来后刷新界面。
     fn probe(&self, urls: &[String], settings: &ProbeSettings, ctx: &egui::Context) {
-        let mut map = self.probes.lock().unwrap();
+        let mut g = self.probes.lock().unwrap_or_else(PoisonError::into_inner);
+        g.use_settings(settings);
+        let version = g.version;
         for url in urls {
-            if map.get(url) == Some(&Probe::Running) {
+            if g.map.get(url) == Some(&Probe::Running) {
                 continue;
             }
-            map.insert(url.clone(), Probe::Running);
-            let (url, settings, probes, ctx) = (url.clone(), settings.clone(), self.probes.clone(), ctx.clone());
-            std::thread::spawn(move || {
-                let proxy = Some(settings.proxy.as_str()).filter(|p| !p.trim().is_empty());
-                let detector = EgressDetector::with_proxy(vec![url.clone()], settings.timeout, settings.family, proxy);
-                let started = Instant::now();
-                let result = detector.query_service(&url).map_err(|e| format!("{e:#}"));
-                let ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                probes.lock().unwrap().insert(url, Probe::Done { result, ms });
+            g.map.insert(url.clone(), Probe::Running);
+            let (u, settings, probes, ctx) = (url.clone(), settings.clone(), self.probes.clone(), ctx.clone());
+            let spawned = std::thread::Builder::new().name("probe-service".into()).spawn(move || {
+                // 检测里出现 panic 也要有结果：否则这个服务一直显示「检测中」，再也不能检测
+                let (result, ms) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let proxy = Some(settings.proxy.as_str()).filter(|p| !p.trim().is_empty());
+                    let detector = EgressDetector::with_proxy(vec![u.clone()], settings.timeout, settings.family, proxy);
+                    let started = Instant::now();
+                    let result = detector.query_service(&u).map_err(|e| format!("{e:#}"));
+                    (result, started.elapsed().as_millis().min(u64::MAX as u128) as u64)
+                }))
+                .unwrap_or_else(|_| (Err("检测线程异常退出".to_owned()), 0));
+                {
+                    let mut g = probes.lock().unwrap_or_else(PoisonError::into_inner);
+                    // 检测期间设置变了：这是按原来的设置测的，丢掉
+                    if g.version != version {
+                        return;
+                    }
+                    g.map.insert(u, Probe::Done { result, ms });
+                }
+                // 放开锁之后再请求刷新
                 ctx.request_repaint();
             });
+            if let Err(e) = spawned {
+                // 开不出线程（资源耗尽）：如实显示，可以再点一次
+                g.map.insert(url.clone(), Probe::Done { result: Err(format!("无法创建检测线程: {e}")), ms: 0 });
+            }
         }
     }
 
@@ -82,7 +136,7 @@ impl ServiceList {
         ordered: bool,
         defaults: &[String],
     ) {
-        let probes = self.probes.lock().unwrap().clone();
+        let probes = self.results(settings);
         let mut action = None;
         theme::card(ui, p, |ui| {
             ui.add_space(2.0);
@@ -154,7 +208,7 @@ impl ServiceList {
             },
             Action::Remove(i) => {
                 let url = list.remove(i);
-                self.probes.lock().unwrap().remove(&url);
+                self.probes.lock().unwrap_or_else(PoisonError::into_inner).map.remove(&url);
             }
             Action::Move(from, to) => move_item(list, from, to),
             Action::ProbeAll => {
@@ -376,6 +430,75 @@ mod tests {
         move_item(&mut l, 0, 4);
         move_item(&mut l, 2, 2);
         assert_eq!(l, v(&["b", "a", "d", "c"]));
+    }
+
+    /// 设置页的检测与引擎用同一个超时：输入框允许的范围内原样使用（不再在 60 秒处截断），超出的按上下限。
+    #[test]
+    fn probe_timeout_matches_engine() {
+        for secs in [1, 60, 61, 90, 600] {
+            let d = DetectConfig { timeout_secs: secs, ..Default::default() };
+            let s = ProbeSettings::from_config(&d, Family::V4);
+            assert_eq!(s.timeout, Duration::from_secs(secs));
+            assert_eq!(s.timeout, d.timeout(), "引擎检测时用的超时");
+        }
+        let at = |secs| ProbeSettings::from_config(&DetectConfig { timeout_secs: secs, ..Default::default() }, Family::V6).timeout;
+        assert_eq!(at(0), Duration::from_secs(1));
+        assert_eq!(at(601), Duration::from_secs(crate::config::MAX_TIMEOUT_SECS));
+        let d = DetectConfig { proxy: "socks5://127.0.0.1:7891".into(), ..Default::default() };
+        let s = ProbeSettings::from_config(&d, Family::V6);
+        assert_eq!((s.family, s.proxy.as_str()), (Family::V6, "socks5://127.0.0.1:7891"));
+    }
+
+    /// 检测设置（超时、代理、地址族）变了：之前的结果不再显示，设置变之前开始的检测返回后也丢掉；
+    /// 设置没变时结果保留。
+    #[test]
+    fn results_are_dropped_when_settings_change() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut b = [0u8; 1024];
+                    let _ = s.read(&mut b);
+                    std::thread::sleep(Duration::from_millis(300));
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n203.0.113.7\n");
+                });
+            }
+        });
+        let ctx = egui::Context::default();
+        let list = ServiceList::default();
+        let a = ProbeSettings { family: Family::V4, timeout: Duration::from_secs(5), proxy: String::new() };
+        let b = ProbeSettings { timeout: Duration::from_secs(6), ..a.clone() };
+        let urls = vec![url.clone()];
+        list.probe(&urls, &a, &ctx);
+        assert_eq!(list.results(&a).get(&url), Some(&Probe::Running));
+        // 还没返回时改了超时：结果作废，按原来的设置测出的结果回来后也不显示
+        assert!(list.results(&b).is_empty());
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(list.results(&b).is_empty(), "按原来的设置测出的结果又显示了");
+        // 按新的设置测：照常显示，设置不变就一直保留
+        list.probe(&urls, &b, &ctx);
+        let t = Instant::now();
+        loop {
+            match list.results(&b).get(&url) {
+                Some(Probe::Done { result, .. }) => {
+                    assert_eq!(result, &Ok("203.0.113.7".parse().unwrap()));
+                    break;
+                }
+                other => {
+                    assert!(t.elapsed() < Duration::from_secs(5), "{other:?}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        assert!(list.results(&b).contains_key(&url));
+        // 换了代理、地址族：同样作废
+        let c = ProbeSettings { proxy: "http://127.0.0.1:9".into(), ..b.clone() };
+        assert!(list.results(&b).contains_key(&url));
+        assert!(list.results(&c).is_empty());
+        list.probe(&urls, &c, &ctx);
+        assert!(list.results(&ProbeSettings { family: Family::V6, ..c }).is_empty());
     }
 
     #[test]

@@ -1,0 +1,6 @@
+# Windows（MSVC）：C 运行库静态链接进程序（包括 ring 等用 cc 编译的 C 代码，cc 会跟着改用 /MT）。
+# 默认动态链接时程序依赖 VCRUNTIME140.dll，它属于 Visual C++ 运行库、干净的 Windows（例如 Windows 沙盒）上没有，
+# 双击就报「找不到 VCRUNTIME140.dll」；发布包里又不带这个 DLL。CI 和发布流程会检查程序不再依赖它。
+# 只对这个目标生效，Linux、macOS 的构建不受影响。注意：设置了 RUSTFLAGS 环境变量时这里的设置不生效。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

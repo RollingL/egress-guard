@@ -1,6 +1,6 @@
 //! 最小的 STUN 客户端（RFC 5389 绑定请求），用于取得 UDP 的公网映射地址。
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -29,15 +29,10 @@ pub fn split_host_port(s: &str) -> Result<(String, u16)> {
     Ok((host.to_owned(), port))
 }
 
-/// 解析 STUN 服务器地址。
-pub fn resolve(server: &str) -> Result<Vec<SocketAddr>> {
+/// 解析 STUN 服务器地址，最多等 `wait`，期间发现取消就不再等（见 [`super::resolve_host`]）。
+pub fn resolve(server: &str, wait: Duration, cancel: &(dyn Fn() -> bool + Sync)) -> Result<Vec<SocketAddr>> {
     let (host, port) = split_host_port(server)?;
-    let addrs: Vec<SocketAddr> =
-        (host.as_str(), port).to_socket_addrs().with_context(|| format!("无法解析 {host}"))?.collect();
-    if addrs.is_empty() {
-        bail!("无法解析 {host}");
-    }
-    Ok(addrs)
+    super::resolve_host(&host, port, wait, cancel)
 }
 
 /// 构造绑定请求（不带任何属性）。

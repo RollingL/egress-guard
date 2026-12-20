@@ -217,7 +217,7 @@ Register-ScheduledTask -TaskName "egress-guard-cli" -Action $action -Trigger $tr
 
 - **分流 VPN / 代理**：工具检测的是"本工具访问 IP 服务时"的出口。若用了按域名/应用分流，受控应用实际出口可能不同，请选择与受控应用走同一路线的 IP 服务。
 - 出口 IP 检测**默认不走任何代理**（不读 `HTTP(S)_PROXY`、`ALL_PROXY` 环境变量，也不读系统代理设置），每次都新建连接：放行决定针对的是受控应用的直连流量，测到代理的出口会误放行直连的应用。0.9.0 及以前会读环境变量里的代理。
-- 如果受控应用的流量全部经过某个代理，可以在 **设置 → 出口 IP 检测 → 通过代理检测** 里明确填写代理地址（`detect.proxy`，支持 `http://`、`https://`、`socks4://`、`socks5://`），这时测到的是代理的出口。只要有受控应用直连，它就会在代理出口在白名单内时被一起放行，所以默认留空。走代理时不看本机路由：IPv4、IPv6（「检测 IPv6 出口」时）都要经代理测到出口，代理没有 IPv6 出口时按检测失败处理。开启全局断网时，要把代理程序加入例外程序（macOS 上把代理连接的远端服务器加入例外地址），否则断网后代理也连不出去，检测会一直失败、无法自动恢复。泄露测试始终直连，不受这个设置影响。
+- 如果受控应用的流量全部经过某个代理，可以在 **设置 → 出口 IP 检测 → 通过代理检测** 里明确填写代理地址（`detect.proxy`，支持 `http://`、`https://`、`socks4://`、`socks5://`），这时测到的是代理的出口。`socks5://` 与 `socks5h://` 一样由代理解析查询服务的域名（本机的 DNS 不参与）；`socks4://` 只能传 IPv4 地址，域名仍在本机解析。只要有受控应用直连，它就会在代理出口在白名单内时被一起放行，所以默认留空。走代理时不看本机路由：IPv4、IPv6（「检测 IPv6 出口」时）都要经代理测到出口，代理没有 IPv6 出口时按检测失败处理。开启全局断网时，要把代理程序加入例外程序（macOS 上把代理连接的远端服务器加入例外地址），否则断网后代理也连不出去，检测会一直失败、无法自动恢复。泄露测试始终直连，不受这个设置影响。
 - 阻断同样会切断受控应用到本机（127.0.0.1）的连接，例如连接本地代理端口。
 - 动态会话意味着**结束本进程即解除阻断**。如果需要"即使工具被关掉也保持阻断"，需要改为持久化规则（后续可选）。
 - 主动断开已有连接只支持 IPv4 TCP（Windows API 限制）；其他已有流量依赖 WFP 在过滤器变更后的重新授权。
@@ -283,14 +283,14 @@ pf 只认地址、端口和用户，分不清是哪个应用发出的连接。ma
 
 | 部分 | 实现 |
 | --- | --- |
-| 后台服务 | `/Library/LaunchDaemons/com.egressguard.daemon.plist`，以 root 运行 `/Library/Application Support/EgressGuard/bin/egress-guard daemon`（安装时从 .app 里复制，移动或删除 .app 不影响已安装的服务）。配置在同目录的 `config.toml`，日志在 `/Library/Logs/egress-guard.log`。 |
+| 后台服务 | `/Library/LaunchDaemons/com.egressguard.daemon.plist`，以 root 运行 `/Library/Application Support/EgressGuard/bin/egress-guard daemon`（安装时从 .app 里复制，移动或删除 .app 不影响已安装的服务）。配置在同目录的 `config.toml`，日志在 `/Library/Logs/egress-guard.log`（服务重启时上一次的日志改名为 `egress-guard.log.1` 保留一份）。 |
 | 界面通信 | launchd 创建的本地套接字 `/var/run/egress-guard.sock`，每行一个 JSON。界面连接时服务按需启动；只读请求所有用户可用，修改设置只接受 root 和管理员组。 |
 | 按应用断网 | 网络扩展（`com.egressguard.app.filter`，root）连接上面的套接字接收规则，逐个连接放行或丢弃，详见 [docs/macos-network-extension.md](docs/macos-network-extension.md)。服务运行期间存在 `/var/run/egress-guard.running`，扩展只在它存在时连接，避免「退出」后被扩展重新拉起。 |
 | 全局断网 | 规则装入 `com.apple/egress-guard` 子锚点（系统默认的 `/etc/pf.conf` 已经引用 `com.apple/*`，不修改系统文件）。阻断时用 `pfctl -E` 取得启用令牌，放行时 `pfctl -X` 归还，不影响 pf 原本是否开启。同一时间只有一个实例管理这个锚点（锁文件 `/var/run/egress-guard.pf.lock`），后台服务运行时再用 sudo 运行命令行版本会直接报错。pf 主规则集已被其他防火墙软件或自定义规则替换、不再引用 `com.apple/*` 时，不会重新加载 `/etc/pf.conf` 覆盖它，而是报错说明。 |
 | 断网期间检测出口 IP | 检测在以 `nobody` 身份运行的子进程里进行，pf 规则按套接字所属用户（`user nobody`）放行它，而不是放行全部 root 进程。 |
 | 已有连接 | 例外规则不建立状态，兜底规则直接丢弃，所以开始阻断前已经建立的连接在下一个数据包就会被拦截，同时局域网等例外连接不受影响。 |
 | 网络变化 | 监听路由套接字（地址增删、网卡状态、非主机路由变化），忽略 AirDrop 等频繁开关的 awdl/llw 接口；之后与 Windows 一样比较网络状态，真的变了才先阻断、防抖后重新检测。 |
-| 异常退出 | pf 规则不会随进程消失：服务崩溃时 launchd 会重启它。启动时不清空残留规则，按配置（默认先阻断）第一次装入规则时直接替换，中间没有放行空档。紧急情况下可以执行 `sudo "/Applications/Egress Guard.app/Contents/MacOS/egress-guard" unblock`。 |
+| 异常退出 | pf 规则不会随进程消失：服务崩溃时 launchd 会重启它。启动时不清空残留规则，按配置（默认先阻断）第一次装入规则时直接替换，中间没有放行空档。紧急情况下可以执行 `sudo "/Applications/Egress Guard.app/Contents/MacOS/egress-guard" unblock`（后台服务还在运行时，它每 15 秒自检一次规则，最迟那时会重新装上；要持续解除请停止或卸载服务）。 |
 
 命令行（在 `Egress Guard.app/Contents/MacOS/` 里）：
 
@@ -301,7 +301,7 @@ egress-guard check-now           # 立即检测出口 IP
 egress-guard stop                # 移除全部规则并停止服务
 sudo egress-guard service install    # 安装 / 更新后台服务
 sudo egress-guard service uninstall  # 卸载（保留配置）
-sudo egress-guard unblock        # 紧急恢复：清空 pf 规则
+sudo egress-guard unblock        # 紧急恢复：清空 pf 规则（服务还在运行时 15 秒内会重新装上）
 ```
 
 卸载：设置页"后台服务 → 卸载…"，输入管理员密码。它会停止后台服务、移除全部 pf 规则、删除 `/Library/LaunchDaemons/com.egressguard.daemon.plist` 和服务程序，并关闭登录时自动打开，网络立即恢复原样；之后把 .app 拖进废纸篓即可。配置文件会保留在 `/Library/Application Support/EgressGuard`，重新安装后沿用；不需要的话可以手动删除这个文件夹和日志 `/Library/Logs/egress-guard*.log`。没有界面时也可以在终端执行 `sudo "/Applications/Egress Guard.app/Contents/MacOS/egress-guard" service uninstall`。

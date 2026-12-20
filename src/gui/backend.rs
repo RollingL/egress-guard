@@ -224,6 +224,22 @@ mod remote {
             }
         }
 
+        /// 让后台服务停止（移除全部规则）。连不上时（服务正在重启，或者界面刚断开、正在重连）稍等再试几次。
+        fn stop_service(&self) -> Result<()> {
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                match self.client.command(&Request::Stop, Duration::from_secs(5)) {
+                    // 只重试请求没送到的情况（套接字不存在、没有在监听）；送到了却没有回复时不再等
+                    Err(e) if tries < 3 && not_listening(&e) => {
+                        log::warn!("无法停止后台服务（{e:#}），稍后重试");
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    r => return r,
+                }
+            }
+        }
+
         /// .app 包里的命令行程序（与界面程序在同一目录）。
         fn cli_path() -> Result<PathBuf> {
             let exe = std::env::current_exe()?;
@@ -374,24 +390,61 @@ mod remote {
 
         fn quit(&self) -> ! {
             log::info!("用户选择退出");
-            let connected = self.hello.lock().unwrap().is_some();
-            if connected {
-                if let Err(e) = self.client.command(&Request::Stop, Duration::from_secs(5)) {
+            // 此刻没连上（服务正在重启、界面正在重连）时也要停止服务：否则退出后阻断规则仍然有效，用户却不知道
+            if service::is_installed() {
+                if let Err(e) = self.stop_service() {
                     log::warn!("无法停止后台服务: {e:#}");
                     // 菜单写的是「退出并解除阻断」，做不到时必须告诉用户网络仍可能被切断
+                    let (title, text) = if not_listening(&e) {
+                        (
+                            "后台服务没有响应",
+                            format!(
+                                "无法连接后台服务，没能确认阻断规则已经解除：{e:#}\n\n\
+                                 后台服务可能正在重启。如果网络仍被切断，请重新打开 Egress Guard 再退出。"
+                            ),
+                        )
+                    } else {
+                        (
+                            "后台服务仍在运行",
+                            format!(
+                                "无法停止后台服务，阻断规则仍然有效：{e:#}\n\n\
+                                 修改或停止后台服务需要管理员账户。可以用管理员账户打开 Egress Guard 退出，\
+                                 或在终端用 sudo 运行 .app 里的 Contents/MacOS/egress-guard stop。"
+                            ),
+                        )
+                    };
                     rfd::MessageDialog::new()
                         .set_level(rfd::MessageLevel::Warning)
-                        .set_title("后台服务仍在运行")
-                        .set_description(format!(
-                            "无法停止后台服务，阻断规则仍然有效：{e:#}\n\n\
-                             修改或停止后台服务需要管理员账户。可以用管理员账户打开 Egress Guard 退出，\
-                             或在终端用 sudo 运行 .app 里的 Contents/MacOS/egress-guard stop。"
-                        ))
+                        .set_title(title)
+                        .set_description(text)
                         .set_buttons(rfd::MessageButtons::Ok)
                         .show();
                 }
             }
             std::process::exit(0);
+        }
+    }
+
+    /// 连接后台服务时套接字不存在或没有在监听（请求没有送到）。
+    fn not_listening(e: &anyhow::Error) -> bool {
+        e.root_cause()
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::{Error, ErrorKind};
+
+        #[test]
+        fn stop_is_retried_only_when_not_delivered() {
+            let err = |kind: ErrorKind, ctx: &'static str| Err::<(), _>(Error::from(kind)).context(ctx).unwrap_err();
+            assert!(not_listening(&err(ErrorKind::ConnectionRefused, "无法连接后台服务")));
+            assert!(not_listening(&err(ErrorKind::NotFound, "无法连接后台服务")));
+            // 请求送到了但没有回复、或者服务拒绝了：不再重试
+            assert!(!not_listening(&err(ErrorKind::WouldBlock, "后台服务没有回复")));
+            assert!(!not_listening(&anyhow::anyhow!("需要管理员账户")));
         }
     }
 }

@@ -7,7 +7,8 @@
 //!   事务失败、回滚时，原来的记录与 WFP 里实际存在的过滤器保持一致，之后改换目标时仍能找到它们。
 //! - 每个过滤器记下所在的层是不是 IPv6。放行时，IPv6 兜底规则（受控应用的、全局断网的）没能加上的，
 //!   只保留原阻断里 IPv6 层的那部分，IPv4 照常放行；整机不会因为 IPv6 规则失败而一直断网。
-//! - 例外放行（局域网、DNS、例外程序）失败只单独报告，不影响阻断本身。
+//! - 例外放行（局域网、DNS、例外程序）失败只单独报告，不影响阻断本身。之后定时重试时只在一个小事务里
+//!   补加不上的那几个程序的放行，已经生效的规则不动（不重建、不重新断开现有连接）。
 //!
 //! 同一子层内按权重裁决：受控应用阻断（15）> 例外放行（8）> 兜底阻断（0），
 //! 因此受控应用在全局断网时也不享受局域网等例外。
@@ -19,9 +20,11 @@
 //! 没被识别为 VPN 的网卡（包括之后新出现的）默认都在锁里；网卡有变化时只重装锁的这一组过滤器，
 //! 新旧两组在同一个事务里替换，中间没有空档。
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ipnet::IpNet;
@@ -65,9 +68,12 @@ pub const W_APP_BLOCK: u8 = 15;
 pub const W_PERMIT: u8 = 8;
 pub const W_CATCH_ALL: u8 = 0;
 
-/// 要添加的一个过滤器。
+/// 暂不存在的程序最多多久查一次有没有出现（见 [`Wfp::appeared`]）。
+const MISSING_RECHECK: Duration = Duration::from_secs(5);
+
+/// 要添加的一个过滤器（`I`：程序的应用 ID，见 [`Api::AppId`]）。
 #[derive(Debug)]
-pub enum Filter<'a> {
+pub enum Filter<'a, I> {
     /// 放行回环。
     Loopback,
     /// 只放行 DHCP 客户端与服务器端口之间的 UDP。
@@ -78,15 +84,15 @@ pub enum Filter<'a> {
     Remote(&'a [IpNet]),
     /// 兜底阻断。
     BlockAll,
-    /// 按程序阻断或放行。
-    App { path: &'a Path, permit: bool },
+    /// 按程序阻断或放行（`id`：事务开始之前取好的应用 ID）。
+    App { path: &'a Path, id: &'a I, permit: bool },
     /// 放行 IPv6 邻居发现（ICMPv6 类型 133–137：路由器请求/通告、邻居请求/通告、重定向），只用在 IPv6 层。
     Ndp,
     /// 放行本地接口是这些网卡（LUID）的连接（不为空）。
     Interfaces(&'a [u64]),
 }
 
-impl Filter<'_> {
+impl<I> Filter<'_, I> {
     pub fn permit(&self) -> bool {
         !matches!(self, Filter::BlockAll | Filter::App { permit: false, .. })
     }
@@ -238,10 +244,15 @@ impl Kill {
 
 /// 底层的 WFP 操作。所有修改都在 `begin` 与 `commit` / `abort` 之间进行。
 pub trait Api {
+    /// 程序的应用 ID（WFP 按它匹配程序），丢弃时释放。
+    type AppId;
     fn begin(&mut self) -> Result<()>;
     fn commit(&mut self) -> Result<()>;
     fn abort(&mut self);
-    fn add(&mut self, sub: Sub, layer: &Layer, filter: &Filter<'_>) -> Result<u64>;
+    /// 取程序的应用 ID。要访问文件系统：在事务开始之前取好（事务开着时别的程序都改不了 WFP），
+    /// 同一次同步里这个程序的各层共用。
+    fn app_id(&self, p: &Path) -> Result<Self::AppId>;
+    fn add(&mut self, sub: Sub, layer: &Layer, filter: &Filter<'_, Self::AppId>) -> Result<u64>;
     fn delete(&mut self, id: u64) -> Result<()>;
     /// 本机的网卡（防泄露锁用）；列不出来时为 None（「不知道」，不是「没有网卡」）。
     fn nics(&self) -> Option<Vec<Nic>>;
@@ -288,11 +299,13 @@ struct V6Guard {
 
 struct V6Global {
     policy: BlockAllPolicy,
+    /// 放行了本工具自身（只在 [`Rules::v6_probe`] 的过渡保留期间）。
+    with_self: bool,
     ids: Vec<u64>,
-    /// 不存在的例外程序（出现后重建）。
+    /// 不存在的例外程序（出现后补上放行）。
     missing: Vec<PathBuf>,
-    /// 有例外程序添加失败（定时重试）。
-    failed: bool,
+    /// 放行没能加上的例外程序（定时重试，只补它们）。
+    failed: Vec<PathBuf>,
 }
 
 impl V6Guard {
@@ -305,19 +318,67 @@ impl V6Guard {
 struct Global {
     policy: BlockAllPolicy,
     ids: Vec<Fid>,
-    /// 例外程序是否全部加上了（有程序暂不存在等情况时为 false，稍后重试）。
-    complete: bool,
-    /// 有例外程序添加失败（不是暂不存在）。
-    failed: bool,
-    /// 暂不存在、没有加上放行的例外程序：出现之后才需要重建全局部分。
+    /// 放行没能加上的例外程序（不是暂不存在）：定时重试，只补它们的放行，基础规则不动。
+    failed: Vec<PathBuf>,
+    /// 暂不存在、没有加上放行的例外程序：出现之后补上。
     missing: Vec<PathBuf>,
 }
 
-/// 新加上的全局断网规则。
-struct GlobalAdded {
+/// 按程序添加放行的结果（全局断网的例外程序、防泄露锁允许的程序）。
+#[derive(Default)]
+struct Permits {
     ids: Vec<Fid>,
+    /// 暂不存在的程序：出现之后补上。
     missing: Vec<PathBuf>,
-    failed: bool,
+    /// 放行没能加上的程序（不是暂不存在）：定时重试。
+    failed: Vec<PathBuf>,
+}
+
+/// 事务开始之前对一个要加规则的程序的准备（见 [`Wfp::prepare`]）。
+enum Prep<I> {
+    /// 文件不存在：等它出现再加。
+    Missing,
+    /// 取不到应用 ID：这次加不上，定时重试。
+    Failed(anyhow::Error),
+    /// 应用 ID 已经取好。
+    Ready(I),
+}
+
+impl<I> Prep<I> {
+    fn ready(&self) -> bool {
+        matches!(self, Prep::Ready(_))
+    }
+}
+
+/// 要补放行的程序：上次没能加上的，以及之前不存在、现在出现了的。
+fn permit_retry<A: Api>(api: &A, failed: &[PathBuf], missing: &[PathBuf]) -> Vec<PathBuf> {
+    failed.iter().chain(missing.iter().filter(|a| api.may_exist(a))).cloned().collect()
+}
+
+/// 补放行之后：仍然没加上的留到下次，返回新加上的过滤器（归入已生效的这一组）。
+/// 补上了的记一条日志；都没补上时只记调试日志（第一次没加上时已经警告过）。
+fn absorb_permits(
+    what: &str,
+    failed: &mut Vec<PathBuf>,
+    missing: &mut Vec<PathBuf>,
+    retried: &[PathBuf],
+    p: Permits,
+) -> Vec<Fid> {
+    let left = p.failed.len() + p.missing.len();
+    let done = retried.len().saturating_sub(left);
+    if done > 0 {
+        log::info!(
+            "{what}：补上了 {done} 个程序的放行（{} 个过滤器）{}",
+            p.ids.len(),
+            if left > 0 { format!("，{left} 个仍未加上") } else { String::new() }
+        );
+    } else {
+        log::debug!("{what}：{left} 个程序的放行仍未加上，稍后重试");
+    }
+    missing.retain(|a| !retried.contains(a));
+    missing.extend(p.missing);
+    *failed = p.failed;
+    p.ids
 }
 
 /// 同步结果。
@@ -332,19 +393,12 @@ struct Lock {
     policy: LeakLockPolicy,
     view: NicView,
     ids: Vec<u64>,
-    /// 暂不存在、没有加上放行的程序：出现之后重装。
+    /// 暂不存在、没有加上放行的程序：出现之后补上。
     missing: Vec<PathBuf>,
-    /// 有程序的放行添加失败：定时重试。
-    failed: bool,
+    /// 放行没能加上的程序：定时重试，只补它们。
+    failed: Vec<PathBuf>,
     /// 最近一次没能列出网卡：沿用之前的网卡范围（第一次就列不出时没有任何网卡例外），定时重试。
     nics_unknown: bool,
-}
-
-/// 新加上的防泄露锁过滤器。
-struct LockAdded {
-    ids: Vec<u64>,
-    missing: Vec<PathBuf>,
-    failed: bool,
 }
 
 pub struct Wfp<A: Api> {
@@ -354,11 +408,17 @@ pub struct Wfp<A: Api> {
     filters: HashMap<String, Vec<Fid>>,
     global: Option<Global>,
     blocked: bool,
-    /// 本轮未能加上规则的受控程序（文件不存在或添加失败），等待重试。
+    /// 本轮添加失败的受控程序（文件存在），定时重试。
     pending: HashSet<String>,
+    /// 因为文件不存在而暂未加上规则的受控程序：等它出现再加（不存在的程序运行不了，不必定时重试）。
+    missing: HashMap<String, PathBuf>,
+    /// 最近一次查暂不存在的程序有没有出现：查的时刻、结果（见 [`Wfp::appeared`]）。规则同步之后作废。
+    appeared: Cell<Option<(Instant, bool)>>,
     /// 已经警告过的程序，成功前不再重复警告。
     warned: HashSet<String>,
-    /// 本工具自身，全局断网时始终放行（否则无法再检测出口 IP）。
+    /// 本工具自身，全局断网阻断时始终放行（否则无法再检测出口 IP）。放行期间常驻的全局 IPv6 兜底
+    /// 只在 [`Rules::v6_probe`] 时放行它：Windows 上泄露测试与引擎在同一个进程里，平时也放行的话，
+    /// 测试的 IPv6 请求能出去，把别的程序都用不了的 IPv6 地址报告成泄露。
     self_exe: Option<PathBuf>,
     v6guard: Option<V6Guard>,
     /// 放行后仍保留的受控程序 IPv6 阻断：「始终阻断 IPv6」时这些程序的 IPv6 阻断没能加上，
@@ -381,6 +441,8 @@ impl<A: Api> Wfp<A> {
             global: None,
             blocked: false,
             pending: HashSet::new(),
+            missing: HashMap::new(),
+            appeared: Cell::new(None),
             warned: HashSet::new(),
             self_exe,
             v6guard: None,
@@ -409,6 +471,16 @@ impl<A: Api> Wfp<A> {
         }
     }
 
+    /// 有要改的（`work`）时在一个事务里执行 `f`；没有时不开事务直接执行：要加规则的程序都不存在或者
+    /// 取不到应用 ID，`f` 不会改动 WFP，只记下它们。
+    fn maybe_transaction<T>(&mut self, work: bool, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if work {
+            self.in_transaction(f)
+        } else {
+            f(self)
+        }
+    }
+
     fn delete_all(&mut self, list: &[u64]) -> Result<()> {
         for id in list {
             self.api.delete(*id)?;
@@ -416,13 +488,41 @@ impl<A: Api> Wfp<A> {
         Ok(())
     }
 
+    /// 事务开始之前看程序在不在、取好它的应用 ID：要访问文件系统，不在 WFP 事务里做
+    /// （事务开着时别的程序都改不了 WFP），各层也只取一次。
+    fn prepare(&self, app: &Path) -> Prep<A::AppId> {
+        if !self.api.may_exist(app) {
+            return Prep::Missing;
+        }
+        match self.api.app_id(app) {
+            Ok(id) => Prep::Ready(id),
+            Err(e) => Prep::Failed(e),
+        }
+    }
+
+    fn prepare_all<'p>(&self, apps: impl IntoIterator<Item = &'p PathBuf>) -> Vec<(PathBuf, Prep<A::AppId>)> {
+        apps.into_iter().map(|a| (a.clone(), self.prepare(a))).collect()
+    }
+
+    /// 全局断网要放行的程序：例外程序，`with_self` 时还有本工具自身。
+    fn prepare_global(&self, policy: &BlockAllPolicy, with_self: bool) -> Vec<(PathBuf, Prep<A::AppId>)> {
+        self.prepare_all(self.self_exe.iter().filter(|_| with_self).chain(&policy.allow_apps))
+    }
+
     /// 为单个程序在给定的层上添加过滤器（阻断或放行）。
     /// 任一层失败时删掉已加上的部分，不留半套规则：这时返回 `Ok(Err(..))`，调用方可以跳过这个程序继续；
     /// 清理本身失败时返回外层的 `Err`，调用方必须中止整个事务（否则会提交半套规则）。
-    fn add_app_filters(&mut self, sub: Sub, app: &Path, permit: bool, layers: &[&Layer]) -> Result<Result<Vec<Fid>>> {
+    fn add_app_filters(
+        &mut self,
+        sub: Sub,
+        app: &Path,
+        id: &A::AppId,
+        permit: bool,
+        layers: &[&Layer],
+    ) -> Result<Result<Vec<Fid>>> {
         let mut added = Vec::with_capacity(layers.len());
         for layer in layers {
-            match self.api.add(sub, layer, &Filter::App { path: app, permit }) {
+            match self.api.add(sub, layer, &Filter::App { path: app, id, permit }) {
                 Ok(id) => added.push(Fid { v6: layer.v6, id }),
                 Err(e) => {
                     for f in &added {
@@ -437,20 +537,61 @@ impl<A: Api> Wfp<A> {
         Ok(Ok(added))
     }
 
-    /// 添加全局断网的兜底阻断与例外放行。基础规则失败时返回错误（整个事务回滚）；
-    /// 单个例外程序失败只跳过它：不存在的记进 missing（等它出现），添加失败的把 failed 记为 true（定时重试）。
+    /// 按程序添加放行（全局断网的例外程序、防泄露锁允许的程序；已经由 [`Wfp::prepare`] 准备好）。
+    /// 单个程序失败只跳过它：不存在的记进 missing（等它出现），加不上的记进 failed（定时重试，只补它们）；
+    /// 清理失败时返回错误（整个事务回滚）。
+    fn add_permits(
+        &mut self,
+        sub: Sub,
+        apps: Vec<(PathBuf, Prep<A::AppId>)>,
+        layers: &[&Layer],
+        warnings: &mut Vec<(String, String)>,
+        ok_keys: &mut Vec<String>,
+    ) -> Result<Permits> {
+        let lock = sub == Sub::Lock;
+        let mut out = Permits::default();
+        for (app, prep) in apps {
+            let key = format!("{}{}", if lock { "lock-allow:" } else { "allow:" }, normalize_path(&app));
+            let r = match prep {
+                Prep::Missing => {
+                    let msg = if lock { "防泄露锁允许的程序不存在，暂时跳过" } else { "例外程序不存在，暂时跳过" };
+                    warnings.push((key, format!("{msg}: {}", app.display())));
+                    out.missing.push(app);
+                    continue;
+                }
+                Prep::Failed(e) => Err(e),
+                Prep::Ready(id) => self.add_app_filters(sub, &app, &id, true, layers)?,
+            };
+            match r {
+                Ok(mut v) => {
+                    out.ids.append(&mut v);
+                    ok_keys.push(key);
+                }
+                Err(e) => {
+                    let msg = if lock { "防泄露锁无法放行程序" } else { "无法放行例外程序" };
+                    warnings.push((key, format!("{msg} {}，稍后重试: {e:#}", app.display())));
+                    out.failed.push(app);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 添加全局断网的兜底阻断与例外放行（`permits`：见 [`Wfp::prepare_global`]）。基础规则失败时返回错误
+    /// （整个事务回滚）；单个例外程序失败只跳过它（见 [`Wfp::add_permits`]）。
     fn add_global_filters(
         &mut self,
         policy: &BlockAllPolicy,
         layers: &[&Layer],
+        permits: Vec<(PathBuf, Prep<A::AppId>)>,
         warnings: &mut Vec<(String, String)>,
         ok_keys: &mut Vec<String>,
-    ) -> Result<GlobalAdded> {
+    ) -> Result<Permits> {
         let mut added = Vec::new();
         let mut remote: Vec<IpNet> = if policy.allow_lan { lan_nets() } else { Vec::new() };
         remote.extend(policy.allow_remote.iter().copied());
         for layer in layers {
-            let mut add = |api: &mut A, f: Filter<'_>| -> Result<()> {
+            let mut add = |api: &mut A, f: Filter<'_, A::AppId>| -> Result<()> {
                 added.push(Fid { v6: layer.v6, id: api.add(Sub::Main, layer, &f)? });
                 Ok(())
             };
@@ -473,28 +614,10 @@ impl<A: Api> Wfp<A> {
             add(&mut self.api, Filter::BlockAll)?;
         }
 
-        let mut missing = Vec::new();
-        let mut failed = false;
-        let apps: Vec<PathBuf> = self.self_exe.iter().chain(policy.allow_apps.iter()).cloned().collect();
-        for app in apps {
-            let key = format!("allow:{}", normalize_path(&app));
-            if !self.api.may_exist(&app) {
-                warnings.push((key, format!("例外程序不存在，暂时跳过: {}", app.display())));
-                missing.push(app);
-                continue;
-            }
-            match self.add_app_filters(Sub::Main, &app, true, layers)? {
-                Ok(mut v) => {
-                    added.append(&mut v);
-                    ok_keys.push(key);
-                }
-                Err(e) => {
-                    failed = true;
-                    warnings.push((key, format!("无法放行例外程序 {}，稍后重试: {e:#}", app.display())));
-                }
-            }
-        }
-        Ok(GlobalAdded { ids: added, missing, failed })
+        let mut p = self.add_permits(Sub::Main, permits, layers, warnings, ok_keys)?;
+        added.append(&mut p.ids);
+        p.ids = added;
+        Ok(p)
     }
 
     fn report(&mut self, ok_keys: &[String], warnings: Vec<(String, String)>) {
@@ -524,55 +647,71 @@ impl<A: Api> Wfp<A> {
             .collect();
         let want_global = self.rules.block_all.clone();
         let api = &self.api;
-        // 全局部分只在规则变了、上次有例外程序添加失败、或缺的例外程序现在出现了时才重建：
-        // 例外程序仍然不存在时重建也加不上它，只是白白开一个事务
+        // 全局部分只在规则变了时整体重建。只是有例外程序没加上（加不上的、之前不存在而现在出现了的）时，
+        // 只补它们的放行：基础规则不动，不重新断开现有连接；仍然不存在的例外程序补也补不上，不开事务
         let global_stale = match (&self.global, &want_global) {
             (None, None) => false,
-            (Some(g), Some(p)) => g.policy != *p || g.failed || g.missing.iter().any(|a| api.may_exist(a)),
+            (Some(g), Some(p)) => g.policy != *p,
             _ => true,
         };
-        // 仍然不存在的程序加不上：只有它们时不开事务（定时重试照旧，程序出现后再加）
-        let work = !to_remove.is_empty() || global_stale || to_add.iter().any(|(_, p)| api.may_exist(p));
-        if !work {
-            for (k, app) in &to_add {
-                if self.warned.insert(k.clone()) {
-                    log::warn!("程序不存在，暂时跳过: {}", app.display());
-                }
-            }
-            self.pending = to_add.into_iter().map(|(k, _)| k).collect();
-            return Ok(Synced::default());
-        }
+        let retry = match &self.global {
+            Some(g) if !global_stale => permit_retry(api, &g.failed, &g.missing),
+            _ => Vec::new(),
+        };
+        // 事务开始之前：程序在不在、应用 ID（见 prepare）
+        let to_add: Vec<(String, PathBuf, Prep<A::AppId>)> = to_add
+            .into_iter()
+            .map(|(k, p)| {
+                let prep = self.prepare(&p);
+                (k, p, prep)
+            })
+            .collect();
+        let permits = match &want_global {
+            Some(p) if global_stale => self.prepare_global(p, true),
+            _ => self.prepare_all(&retry),
+        };
+        // 仍然不存在、取不到应用 ID 的程序加不上：只有它们时不开事务，只记下来（程序出现后再加，取不到的定时重试）
+        let work = !to_remove.is_empty()
+            || global_stale
+            || to_add.iter().any(|(_, _, p)| p.ready())
+            || permits.iter().any(|(_, p)| p.ready());
 
         let mut added: Vec<(String, PathBuf, Vec<Fid>)> = Vec::new();
         let mut pending = HashSet::new();
+        let mut missing = HashMap::new();
         let mut warnings = Vec::new();
         let mut ok_keys = Vec::new();
         let mut new_global: Option<Option<Global>> = None;
+        let mut retried: Option<Permits> = None;
         let mut released: Vec<String> = Vec::new();
         let mut released_global = false;
-        self.in_transaction(|fw| {
+        self.maybe_transaction(work, |fw| {
             let remove_ids: Vec<u64> = to_remove.iter().flat_map(|k| ids(&fw.filters[k]).collect::<Vec<_>>()).collect();
             fw.delete_all(&remove_ids)?;
             // 单个程序失败（文件不存在、路径无效等）只跳过它，不影响其他程序的阻断
-            for (k, app) in &to_add {
-                if !fw.api.may_exist(app) {
-                    pending.insert(k.clone());
-                    warnings.push((k.clone(), format!("程序不存在，暂时跳过: {}", app.display())));
-                    continue;
-                }
-                match fw.add_app_filters(Sub::Main, app, false, &all_layers())? {
+            for (k, app, prep) in to_add {
+                let r = match prep {
+                    Prep::Missing => {
+                        warnings.push((k.clone(), format!("程序不存在，暂时跳过: {}", app.display())));
+                        missing.insert(k, app);
+                        continue;
+                    }
+                    Prep::Failed(e) => Err(e),
+                    Prep::Ready(id) => fw.add_app_filters(Sub::Main, &app, &id, false, &all_layers())?,
+                };
+                match r {
                     Ok(v) => {
                         // 整套阻断已经覆盖 IPv6：放行期间保留的那部分在同一个事务里撤掉
-                        if let Some(old) = fw.retained.get(k).cloned() {
+                        if let Some(old) = fw.retained.get(&k).cloned() {
                             fw.delete_all(&old)?;
                             released.push(k.clone());
                         }
                         ok_keys.push(k.clone());
-                        added.push((k.clone(), app.clone(), v));
+                        added.push((k, app, v));
                     }
                     Err(e) => {
-                        pending.insert(k.clone());
                         warnings.push((k.clone(), format!("无法阻断 {}，稍后重试: {e:#}", app.display())));
+                        pending.insert(k);
                     }
                 }
             }
@@ -581,16 +720,17 @@ impl<A: Api> Wfp<A> {
                 fw.delete_all(&old)?;
                 new_global = Some(match &want_global {
                     Some(p) => {
-                        let g = fw.add_global_filters(p, &all_layers(), &mut warnings, &mut ok_keys)?;
+                        let g = fw.add_global_filters(p, &all_layers(), permits, &mut warnings, &mut ok_keys)?;
                         if let Some(old) = fw.retained_global.clone() {
                             fw.delete_all(&old)?;
                             released_global = true;
                         }
-                        let complete = g.missing.is_empty() && !g.failed;
-                        Some(Global { policy: p.clone(), ids: g.ids, complete, failed: g.failed, missing: g.missing })
+                        Some(Global { policy: p.clone(), ids: g.ids, failed: g.failed, missing: g.missing })
                     }
                     None => None,
                 });
+            } else if !retry.is_empty() {
+                retried = Some(fw.add_permits(Sub::Main, permits, &all_layers(), &mut warnings, &mut ok_keys)?);
             }
             Ok(())
         })?;
@@ -598,6 +738,11 @@ impl<A: Api> Wfp<A> {
         // 事务已提交：现在才转移所有权
         self.report(&ok_keys, warnings);
         self.pending = pending;
+        self.missing = missing;
+        if let (Some(p), Some(g)) = (retried, self.global.as_mut()) {
+            let new = absorb_permits("全局断网", &mut g.failed, &mut g.missing, &retry, p);
+            g.ids.extend(new);
+        }
         for k in &released {
             self.retained.remove(k);
         }
@@ -662,51 +807,75 @@ impl<A: Api> Wfp<A> {
         let wanted: HashMap<String, PathBuf> =
             self.rules.apps.iter().map(|p| (normalize_path(p), p.clone())).collect();
         let to_remove: Vec<String> = guard.apps.keys().filter(|k| !wanted.contains_key(*k)).cloned().collect();
-        // 还没加上的（新程序、之前不存在的、之前添加失败的）都在这里；仍然不存在的不必进事务
         let to_add: Vec<(String, PathBuf)> = wanted
             .iter()
             .filter(|(k, _)| !guard.apps.contains_key(*k))
             .map(|(k, p)| (k.clone(), p.clone()))
             .collect();
         let want_global = self.rules.block_all.clone();
+        // 放行期间不放行本工具自身的 IPv6（见 self_exe），只在过渡保留期间放行它的 IPv6 出口检测
+        let want_self = self.rules.v6_probe;
         let api = &self.api;
+        // 全局部分只在规则变了时整体重建；只是有例外程序没加上时只补它们的放行（见 sync_filters）
         let global_stale = match (&guard.global, &want_global) {
             (None, None) => false,
-            (Some(g), Some(p)) => g.policy != *p || g.failed || g.missing.iter().any(|a| api.may_exist(a)),
+            (Some(g), Some(p)) => g.policy != *p || g.with_self != want_self,
             _ => true,
         };
-        let work = !to_remove.is_empty() || global_stale || to_add.iter().any(|(_, p)| api.may_exist(p));
-        if !work {
-            guard.missing = to_add.into_iter().collect();
-            guard.failed.clear();
-            return Ok(());
-        }
-
+        let retry = match &guard.global {
+            Some(g) if !global_stale => permit_retry(api, &g.failed, &g.missing),
+            _ => Vec::new(),
+        };
         let old_global_ids: Vec<u64> = guard.global.as_ref().map(|g| g.ids.clone()).unwrap_or_default();
         let remove_ids: Vec<u64> = to_remove.iter().flat_map(|k| guard.apps[k].iter().copied()).collect();
+        let keys: Vec<String> = to_add.iter().map(|(k, _)| k.clone()).collect();
+        // 事务开始之前：程序在不在、应用 ID（见 prepare）。还没加上的（新程序、之前不存在的、之前添加失败的）都在这里；
+        // 仍然不存在、取不到应用 ID 的加不上，只有它们时不开事务
+        let to_add: Vec<(String, PathBuf, Prep<A::AppId>)> = to_add
+            .into_iter()
+            .map(|(k, p)| {
+                let prep = self.prepare(&p);
+                (k, p, prep)
+            })
+            .collect();
+        let permits = match &want_global {
+            Some(p) if global_stale => self.prepare_global(p, want_self),
+            _ => self.prepare_all(&retry),
+        };
+        let work = !to_remove.is_empty()
+            || global_stale
+            || to_add.iter().any(|(_, _, p)| p.ready())
+            || permits.iter().any(|(_, p)| p.ready());
+
         let mut added: Vec<(String, Vec<u64>)> = Vec::new();
         let mut missing = HashMap::new();
         let mut failed = HashSet::new();
         let mut warnings = Vec::new();
         let mut ok_keys = Vec::new();
         let mut new_global: Option<Option<V6Global>> = None;
-        let r = self.in_transaction(|fw| {
+        let mut retried: Option<Permits> = None;
+        let r = self.maybe_transaction(work, |fw| {
             fw.delete_all(&remove_ids)?;
             let layers = v6_layers();
-            for (k, app) in &to_add {
-                if !fw.api.may_exist(app) {
-                    missing.insert(k.clone(), app.clone());
-                    warnings.push((format!("v6:{k}"), format!("程序不存在，暂时跳过: {}", app.display())));
-                    continue;
-                }
-                match fw.add_app_filters(Sub::Main, app, false, &layers)? {
+            for (k, app, prep) in to_add {
+                let r = match prep {
+                    Prep::Missing => {
+                        // 与主阻断共用一条警告：同一个程序不存在只报告一次
+                        warnings.push((k.clone(), format!("程序不存在，暂时跳过: {}", app.display())));
+                        missing.insert(k, app);
+                        continue;
+                    }
+                    Prep::Failed(e) => Err(e),
+                    Prep::Ready(id) => fw.add_app_filters(Sub::Main, &app, &id, false, &layers)?,
+                };
+                match r {
                     Ok(v) => {
                         ok_keys.push(format!("v6:{k}"));
-                        added.push((k.clone(), ids(&v).collect()));
+                        added.push((k, ids(&v).collect()));
                     }
                     Err(e) => {
-                        failed.insert(k.clone());
                         warnings.push((format!("v6:{k}"), format!("无法阻断 {} 的 IPv6，稍后重试: {e:#}", app.display())));
+                        failed.insert(k);
                     }
                 }
             }
@@ -714,11 +883,19 @@ impl<A: Api> Wfp<A> {
                 fw.delete_all(&old_global_ids)?;
                 new_global = Some(match &want_global {
                     Some(p) => {
-                        let g = fw.add_global_filters(p, &layers, &mut warnings, &mut ok_keys)?;
-                        Some(V6Global { policy: p.clone(), ids: ids(&g.ids).collect(), missing: g.missing, failed: g.failed })
+                        let g = fw.add_global_filters(p, &layers, permits, &mut warnings, &mut ok_keys)?;
+                        Some(V6Global {
+                            policy: p.clone(),
+                            with_self: want_self,
+                            ids: ids(&g.ids).collect(),
+                            missing: g.missing,
+                            failed: g.failed,
+                        })
                     }
                     None => None,
                 });
+            } else if !retry.is_empty() {
+                retried = Some(fw.add_permits(Sub::Main, permits, &layers, &mut warnings, &mut ok_keys)?);
             }
             Ok(())
         });
@@ -726,8 +903,8 @@ impl<A: Api> Wfp<A> {
             // 整个事务回滚：原来的过滤器都还在。全局部分要求加上却失败时记下，定时重试、界面上提示
             let guard = self.v6guard.as_mut().expect("上面已经创建");
             guard.global_failed = global_stale && want_global.is_some();
-            for (k, _) in &to_add {
-                guard.failed.insert(k.clone());
+            for k in keys {
+                guard.failed.insert(k);
             }
             return Err(e);
         }
@@ -743,9 +920,14 @@ impl<A: Api> Wfp<A> {
         }
         guard.missing = missing;
         guard.failed = failed;
+        // 全局部分已经与规则一致：之前没加上的，要么现在加上了，要么不再需要（例如全局断网已经关掉）
         guard.global_failed = false;
         if let Some(g) = new_global {
             guard.global = g;
+        }
+        if let (Some(p), Some(g)) = (retried, guard.global.as_mut()) {
+            let new = absorb_permits("始终阻断 IPv6", &mut g.failed, &mut g.missing, &retry, p);
+            g.ids.extend(ids(&new));
         }
         if first || added_n > 0 || !to_remove.is_empty() || global_stale {
             let n = guard.all_ids().len();
@@ -765,11 +947,31 @@ impl<A: Api> Wfp<A> {
 
     fn v6guard_needs_retry(&self) -> bool {
         self.v6guard.as_ref().is_some_and(|g| {
-            !g.failed.is_empty()
-                || g.global_failed
-                || g.missing.values().any(|p| self.api.may_exist(p))
-                || g.global.as_ref().is_some_and(|x| x.failed || x.missing.iter().any(|p| self.api.may_exist(p)))
+            !g.failed.is_empty() || g.global_failed || g.global.as_ref().is_some_and(|x| !x.failed.is_empty())
         })
+    }
+
+    /// 暂不存在的程序（受控程序、例外程序、防泄露锁允许的程序）里有没有已经出现的：出现了才值得重试。
+    /// `has_pending` 在引擎循环里每一轮都会调用：最多每 [`MISSING_RECHECK`] 查一次文件，其间沿用上一次的结果；
+    /// 规则同步之后（暂不存在的程序可能变了）重新查。
+    fn appeared(&self) -> bool {
+        let now = Instant::now();
+        if let Some((at, v)) = self.appeared.get() {
+            if now.saturating_duration_since(at) < MISSING_RECHECK {
+                return v;
+            }
+        }
+        let v = self.missing_files().any(|p| self.api.may_exist(p));
+        self.appeared.set(Some((now, v)));
+        v
+    }
+
+    /// 暂不存在、等它出现再加规则的程序：受控程序、例外程序、防泄露锁允许的程序（主规则和 IPv6 兜底的）。
+    fn missing_files(&self) -> impl Iterator<Item = &PathBuf> {
+        let main = self.missing.values().chain(self.global.iter().flat_map(|g| &g.missing));
+        let v6 = self.v6guard.iter().flat_map(|g| g.missing.values().chain(g.global.iter().flat_map(|x| &x.missing)));
+        let lock = self.lock.iter().flat_map(|l| &l.missing);
+        main.chain(v6).chain(lock)
     }
 
     /// 「始终阻断 IPv6」时，IPv6 阻断还没加上的受控程序（有主阻断规则的那些）。
@@ -831,19 +1033,20 @@ impl<A: Api> Wfp<A> {
 
     /// 添加防泄露锁的整组过滤器：每一层放行回环、DHCP、（IPv6 层）邻居发现、名单地址、不上锁的网卡，
     /// 最后兜底阻断；再按程序放行名单里的程序。基础规则失败时返回错误（整个事务回滚）；
-    /// 单个程序失败只跳过它：不存在的记进 missing（等它出现），添加失败的把 failed 记为 true（定时重试）。
+    /// 单个程序失败只跳过它（见 [`Wfp::add_permits`]）。
     fn add_lock_filters(
         &mut self,
         policy: &LeakLockPolicy,
         exempt: &[u64],
+        permits: Vec<(PathBuf, Prep<A::AppId>)>,
         warnings: &mut Vec<(String, String)>,
         ok_keys: &mut Vec<String>,
-    ) -> Result<LockAdded> {
+    ) -> Result<Permits> {
         let mut added = Vec::new();
         let remote = policy.nets();
         for layer in &LAYERS {
-            let mut add = |api: &mut A, f: Filter<'_>| -> Result<()> {
-                added.push(api.add(Sub::Lock, layer, &f)?);
+            let mut add = |api: &mut A, f: Filter<'_, A::AppId>| -> Result<()> {
+                added.push(Fid { v6: layer.v6, id: api.add(Sub::Lock, layer, &f)? });
                 Ok(())
             };
             add(&mut self.api, Filter::Loopback)?;
@@ -867,34 +1070,21 @@ impl<A: Api> Wfp<A> {
             add(&mut self.api, Filter::BlockAll)?;
         }
 
-        let mut missing = Vec::new();
-        let mut failed = false;
-        for app in &policy.allow_apps {
-            let key = format!("lock-allow:{}", normalize_path(app));
-            if !self.api.may_exist(app) {
-                warnings.push((key, format!("防泄露锁允许的程序不存在，暂时跳过: {}", app.display())));
-                missing.push(app.clone());
-                continue;
-            }
-            match self.add_app_filters(Sub::Lock, app, true, &all_layers())? {
-                Ok(v) => {
-                    added.extend(ids(&v));
-                    ok_keys.push(key);
-                }
-                Err(e) => {
-                    failed = true;
-                    warnings.push((key, format!("防泄露锁无法放行程序 {}，稍后重试: {e:#}", app.display())));
-                }
-            }
-        }
-        Ok(LockAdded { ids: added, missing, failed })
+        let mut p = self.add_permits(Sub::Lock, permits, &all_layers(), warnings, ok_keys)?;
+        added.append(&mut p.ids);
+        p.ids = added;
+        Ok(p)
     }
 
     /// 让防泄露锁与规则、当前的网卡一致（与阻断状态无关）。
     ///
     /// 规则或不上锁的网卡变了时，在一个事务里删掉旧的一组、加上新的一组：失败就回滚，原来的锁保持不变。
-    /// 列不出网卡时沿用之前的网卡范围；第一次就列不出时先不给任何网卡例外（全部锁住），定时重试。
-    fn sync_lock(&mut self) -> Result<()> {
+    /// 只是有程序的放行没加上时只补它们。列不出网卡时沿用之前的网卡范围；第一次就列不出时先不给任何网卡例外
+    /// （全部锁住），定时重试。
+    ///
+    /// `rescan`：重新列网卡（网络有变化时）。否则只在锁的设置变了、或者上次没能按网卡装好时才列：
+    /// 列一次网卡要好几个系统调用（每块网卡还要单独查），而 set_rules 每次重试都会来。
+    fn sync_lock(&mut self, rescan: bool) -> Result<()> {
         let Some(policy) = self.rules.leak_lock.clone() else {
             let Some(old) = self.lock.as_ref().map(|l| l.ids.clone()) else {
                 self.lock_error = None;
@@ -914,24 +1104,45 @@ impl<A: Api> Wfp<A> {
             };
         };
 
-        let nics = self.api.nics();
-        let view = match (&nics, &self.lock) {
-            (Some(list), _) => NicView::of(list, &policy.vpn_interfaces),
-            (None, Some(l)) => l.view.clone(),
-            (None, None) => NicView::default(),
-        };
-        let nics_unknown = nics.is_none();
-        let api = &self.api;
-        let stale = match &self.lock {
-            None => true,
-            Some(l) => {
-                l.policy != policy
-                    || l.view.exempt != view.exempt
-                    || l.failed
-                    || l.missing.iter().any(|a| api.may_exist(a))
+        let reuse = !rescan
+            && self.lock_error.is_none()
+            && self.lock.as_ref().is_some_and(|l| l.policy == policy && !l.nics_unknown);
+        let (view, nics_unknown) = match &self.lock {
+            Some(l) if reuse => (l.view.clone(), false),
+            _ => {
+                let nics = self.api.nics();
+                let view = match (&nics, &self.lock) {
+                    (Some(list), _) => NicView::of(list, &policy.vpn_interfaces),
+                    (None, Some(l)) => l.view.clone(),
+                    (None, None) => NicView::default(),
+                };
+                (view, nics.is_none())
             }
         };
+        let stale = self.lock.as_ref().is_none_or(|l| l.policy != policy || l.view.exempt != view.exempt);
         if !stale {
+            // 有程序的放行没加上（加不上的、之前不存在而现在出现了的）：在一个小事务里只补它们，其余规则不动
+            let retry = self.lock.as_ref().map(|l| permit_retry(&self.api, &l.failed, &l.missing)).unwrap_or_default();
+            if !retry.is_empty() {
+                let permits = self.prepare_all(&retry);
+                let work = permits.iter().any(|(_, p)| p.ready());
+                let mut warnings = Vec::new();
+                let mut ok_keys = Vec::new();
+                let r = self.maybe_transaction(work, |fw| {
+                    fw.add_permits(Sub::Lock, permits, &all_layers(), &mut warnings, &mut ok_keys)
+                });
+                let added = match r {
+                    Ok(a) => a,
+                    Err(e) => {
+                        self.lock_error = Some(format!("防泄露锁没能补上允许的程序，仍按之前的规则生效：{e:#}"));
+                        return Err(e.context("防泄露锁规则同步失败"));
+                    }
+                };
+                self.report(&ok_keys, warnings);
+                let l = self.lock.as_mut().expect("上面判断过");
+                let new = absorb_permits("防泄露锁", &mut l.failed, &mut l.missing, &retry, added);
+                l.ids.extend(ids(&new));
+            }
             let l = self.lock.as_mut().expect("上面判断过");
             if l.view != view {
                 log::info!("防泄露锁：锁住 {}；不受影响 {}", show(&view.locked_names), show(&view.exempt_names));
@@ -946,11 +1157,12 @@ impl<A: Api> Wfp<A> {
         }
 
         let old: Vec<u64> = self.lock.as_ref().map(|l| l.ids.clone()).unwrap_or_default();
+        let permits = self.prepare_all(&policy.allow_apps);
         let mut warnings = Vec::new();
         let mut ok_keys = Vec::new();
         let r = self.in_transaction(|fw| {
             fw.delete_all(&old)?;
-            fw.add_lock_filters(&policy, &view.exempt, &mut warnings, &mut ok_keys)
+            fw.add_lock_filters(&policy, &view.exempt, permits, &mut warnings, &mut ok_keys)
         });
         let added = match r {
             Ok(a) => a,
@@ -975,7 +1187,14 @@ impl<A: Api> Wfp<A> {
             show(&view.exempt_names),
             policy.summary()
         );
-        self.lock = Some(Lock { policy, view, ids: added.ids, missing: added.missing, failed: added.failed, nics_unknown });
+        self.lock = Some(Lock {
+            policy,
+            view,
+            ids: ids(&added.ids).collect(),
+            missing: added.missing,
+            failed: added.failed,
+            nics_unknown,
+        });
         self.lock_error = None;
         Ok(())
     }
@@ -983,9 +1202,7 @@ impl<A: Api> Wfp<A> {
     fn lock_needs_retry(&self) -> bool {
         self.lock_error.is_some()
             || self.rules.leak_lock.is_some() != self.lock.is_some()
-            || self.lock.as_ref().is_some_and(|l| {
-                l.failed || l.nics_unknown || l.missing.iter().any(|p| self.api.may_exist(p))
-            })
+            || self.lock.as_ref().is_some_and(|l| !l.failed.is_empty() || l.nics_unknown)
     }
 
     /// 主动断开现有 IPv4 TCP 连接。全局断网刚生效时断开所有非例外连接，
@@ -1012,6 +1229,7 @@ impl<A: Api> Firewall for Wfp<A> {
         if self.blocked {
             return Ok(());
         }
+        self.appeared.set(None);
         // 放行期间保留的 IPv6 过滤器在新阻断的同一个事务里撤掉；失败时保持原样（仍归 retained 所有）
         let s = self.sync_filters()?;
         self.blocked = true;
@@ -1065,6 +1283,8 @@ impl<A: Api> Firewall for Wfp<A> {
         }
         self.global = None;
         self.pending.clear();
+        self.missing.clear();
+        self.appeared.set(None);
         self.blocked = false;
         Ok(())
     }
@@ -1073,18 +1293,33 @@ impl<A: Api> Firewall for Wfp<A> {
         self.blocked
     }
 
+    /// 只在重试有用时为 true：有规则加不上、事务失败、规则与设置不一致，或者之前不存在的程序出现了。
+    /// 仍然不存在的程序运行不了，不算（否则配置里有个卸载了的程序，阻断期间就一直每 5 秒整套重试）。
     fn has_pending(&self) -> bool {
-        (self.blocked && (!self.pending.is_empty() || self.global.as_ref().is_some_and(|g| !g.complete)))
+        (self.blocked && (!self.pending.is_empty() || self.global.as_ref().is_some_and(|g| !g.failed.is_empty())))
             || self.v6guard_needs_retry()
             || !self.retained.is_empty()
             || self.retained_global.is_some()
             || self.lock_needs_retry()
+            || self.appeared()
+    }
+
+    fn waiting_for_files(&self) -> bool {
+        self.missing_files().next().is_some()
+    }
+
+    /// 现查一次，结果也记进 `has_pending` 用的缓存（出现了的话，紧接着的重试不会再用 5 秒内的旧结果）。
+    fn files_appeared(&self) -> bool {
+        let v = self.missing_files().any(|p| self.api.may_exist(p));
+        self.appeared.set(Some((Instant::now(), v)));
+        v
     }
 
     fn set_rules(&mut self, rules: Rules) -> Result<()> {
         self.rules = rules;
+        self.appeared.set(None);
         // 防泄露锁、「始终阻断 IPv6」失败不影响主规则的同步，错误最后再返回
-        let lock = self.sync_lock();
+        let lock = self.sync_lock(false);
         let v6 = self.sync_v6guard();
         if self.blocked {
             let s = self.sync_filters()?;
@@ -1100,7 +1335,8 @@ impl<A: Api> Firewall for Wfp<A> {
         if self.rules.leak_lock.is_none() && self.lock.is_none() {
             return Ok(());
         }
-        self.sync_lock()
+        self.appeared.set(None);
+        self.sync_lock(true)
     }
 
     fn leak_lock(&self) -> Option<LeakLockStatus> {
@@ -1120,6 +1356,32 @@ impl<A: Api> Firewall for Wfp<A> {
 
     fn degraded(&self) -> Option<String> {
         let mut parts = Vec::new();
+        // 阻断期间有受控应用的阻断规则没能加上（程序文件在，是添加失败；文件不存在的程序运行不了，不算）：
+        // 每 5 秒重试。没开全局断网时它们暂时没有被断网；开着时全局断网的兜底阻断照样拦着它们，
+        // 但它放行的例外（本机内部连接、DNS、局域网、例外地址）它们也能用了——受控应用本来不享受这些例外
+        if self.blocked && !self.pending.is_empty() {
+            let n = self.pending.len();
+            parts.push(match &self.global {
+                None => format!("{n} 个受控应用的阻断规则没能加上，它们暂时没有被断网（每 5 秒自动重试）"),
+                Some(g) => {
+                    let mut ex = vec!["本机内部连接"];
+                    if g.policy.allow_dns {
+                        ex.push("DNS");
+                    }
+                    if g.policy.allow_lan {
+                        ex.push("局域网");
+                    }
+                    if !g.policy.allow_remote.is_empty() {
+                        ex.push("例外地址");
+                    }
+                    format!(
+                        "{n} 个受控应用的阻断规则没能加上（每 5 秒自动重试）：全局断网仍在拦截它们，\
+                         但全局断网放行的{}它们暂时也能用",
+                        ex.join("、")
+                    )
+                }
+            });
+        }
         if !self.retained.is_empty() {
             parts.push(format!(
                 "{} 个受控应用的「始终阻断 IPv6」规则没能加上，放行期间仍保留原来的 IPv6 阻断（IPv4 已放行）",
@@ -1144,8 +1406,8 @@ impl<A: Api> Firewall for Wfp<A> {
             }
         }
         // 例外放行失败只影响例外本身（相应的程序暂时也被阻断），不影响保护
-        let exceptions = (self.blocked && self.global.as_ref().is_some_and(|g| g.failed))
-            || self.v6guard.as_ref().and_then(|g| g.global.as_ref()).is_some_and(|g| g.failed);
+        let exceptions = (self.blocked && self.global.as_ref().is_some_and(|g| !g.failed.is_empty()))
+            || self.v6guard.as_ref().and_then(|g| g.global.as_ref()).is_some_and(|g| !g.failed.is_empty());
         if exceptions {
             parts.push("有例外程序的放行规则没能加上（阻断照常生效，这些程序暂时也被阻断）".to_owned());
         }
@@ -1161,7 +1423,7 @@ impl<A: Api> Firewall for Wfp<A> {
                     "无法列出网卡，防泄露锁按之前的网卡继续生效".to_owned()
                 });
             }
-            if l.failed {
+            if !l.failed.is_empty() {
                 parts.push("防泄露锁有允许的程序没能放行（锁照常生效，这些程序暂时也被锁住）".to_owned());
             }
         }
@@ -1187,7 +1449,7 @@ pub mod fake {
         pub what: String,
     }
 
-    pub type FailFn = Box<dyn Fn(&Layer, &Filter<'_>) -> bool>;
+    pub type FailFn = Box<dyn Fn(&Layer, &Filter<'_, PathBuf>) -> bool>;
 
     #[derive(Default)]
     pub struct State {
@@ -1197,12 +1459,20 @@ pub mod fake {
         pub fail_add: Option<FailFn>,
         /// 防泄露锁子层的添加失败条件（`fail_add` 只管主子层）。
         pub fail_lock_add: Option<FailFn>,
+        /// 取不到应用 ID 的程序（FwpmGetAppIdFromFileName0 失败，例如路径其实是个文件夹）。
+        pub fail_app_id: HashSet<PathBuf>,
+        /// 取过几次应用 ID。
+        pub app_ids: u32,
         /// 本机的网卡；None 表示列不出来。
         pub nics: Option<Vec<Nic>>,
         pub fail_commit: bool,
         pub missing: HashSet<PathBuf>,
         pub commits: u32,
         pub kills: u32,
+        /// 查过几次文件在不在（may_exist）。
+        pub stats: u32,
+        /// 列过几次网卡。
+        pub nic_scans: u32,
     }
 
     impl State {
@@ -1222,6 +1492,9 @@ pub mod fake {
     pub struct FakeApi(pub Rc<RefCell<State>>);
 
     impl Api for FakeApi {
+        /// 程序路径本身（添加时核对是不是这个程序的）。
+        type AppId = PathBuf;
+
         fn begin(&mut self) -> Result<()> {
             let mut s = self.0.borrow_mut();
             assert!(s.staged.is_none(), "嵌套事务");
@@ -1244,7 +1517,19 @@ pub mod fake {
         fn abort(&mut self) {
             self.0.borrow_mut().staged = None;
         }
-        fn add(&mut self, sub: Sub, layer: &Layer, f: &Filter<'_>) -> Result<u64> {
+        fn app_id(&self, p: &Path) -> Result<PathBuf> {
+            let mut s = self.0.borrow_mut();
+            assert!(s.staged.is_none(), "在事务里取应用 ID");
+            s.app_ids += 1;
+            if s.fail_app_id.contains(p) {
+                anyhow::bail!("FwpmGetAppIdFromFileName0({}) 失败", p.display());
+            }
+            Ok(p.to_path_buf())
+        }
+        fn add(&mut self, sub: Sub, layer: &Layer, f: &Filter<'_, PathBuf>) -> Result<u64> {
+            if let Filter::App { path, id, .. } = f {
+                assert_eq!(id.as_path(), *path, "应用 ID 不是这个程序的");
+            }
             let mut s = self.0.borrow_mut();
             let lock = sub == Sub::Lock;
             let fail = if lock { &s.fail_lock_add } else { &s.fail_add };
@@ -1269,7 +1554,9 @@ pub mod fake {
             Ok(id)
         }
         fn nics(&self) -> Option<Vec<Nic>> {
-            self.0.borrow().nics.clone()
+            let mut s = self.0.borrow_mut();
+            s.nic_scans += 1;
+            s.nics.clone()
         }
         fn delete(&mut self, id: u64) -> Result<()> {
             let mut s = self.0.borrow_mut();
@@ -1285,7 +1572,9 @@ pub mod fake {
             Ok(())
         }
         fn may_exist(&self, p: &Path) -> bool {
-            !self.0.borrow().missing.contains(p)
+            let mut s = self.0.borrow_mut();
+            s.stats += 1;
+            !s.missing.contains(p)
         }
         fn kill(&self, _: Kill) {
             self.0.borrow_mut().kills += 1;
@@ -1314,7 +1603,7 @@ mod tests {
         }
     }
 
-    fn fail_when(api: &FakeApi, f: impl Fn(&Layer, &Filter<'_>) -> bool + 'static) {
+    fn fail_when(api: &FakeApi, f: impl Fn(&Layer, &Filter<'_, PathBuf>) -> bool + 'static) {
         api.0.borrow_mut().fail_add = Some(Box::new(f));
     }
 
@@ -1323,8 +1612,88 @@ mod tests {
         api.0.borrow_mut().fail_commit = false;
     }
 
-    fn is_block_all_v6(l: &Layer, f: &Filter<'_>) -> bool {
+    fn is_block_all_v6(l: &Layer, f: &Filter<'_, PathBuf>) -> bool {
         l.v6 && matches!(f, Filter::BlockAll)
+    }
+
+    /// 过了 5 秒：has_pending 重新查暂不存在的程序有没有出现。
+    fn five_seconds_later(w: &Wfp<FakeApi>) {
+        w.appeared.set(None);
+    }
+
+    /// 放行期间「始终阻断 IPv6」要覆盖的程序暂不存在：不算待重试（不忙等、不开空事务），但报告在等它出现，
+    /// 引擎据此每 5 秒醒来查一次；程序出现后（5 秒内的查询结果过期后）算待重试，补上之后不再等。
+    #[test]
+    fn missing_app_is_waited_for_without_busy_retry() {
+        let (api, mut w) = wfp();
+        let path = PathBuf::from("C:\\Apps\\Foo\\a.exe");
+        api.0.borrow_mut().missing.insert(path.clone());
+        let r = rules(&["C:\\Apps\\Foo\\a.exe"], false);
+        w.set_rules(r.clone()).unwrap();
+        assert!(!w.is_blocked());
+        assert!(w.waiting_for_files() && !w.has_pending());
+        let commits = api.0.borrow().commits;
+        api.0.borrow_mut().missing.remove(&path);
+        five_seconds_later(&w);
+        assert!(w.has_pending(), "程序出现了");
+        w.set_rules(r).unwrap();
+        assert_eq!(api.0.borrow().count(|e| e.v6 && e.what.contains("a.exe")), 2, "{:?}", api.0.borrow().active());
+        assert_eq!(api.0.borrow().commits, commits + 1);
+        assert!(!w.waiting_for_files() && !w.has_pending());
+    }
+
+    /// 阻断时有受控应用的阻断规则加不上：已加上的照常生效，加不上的报告出来（界面不再只显示「已阻断」），
+    /// 重试补齐后提示消失；文件不存在的程序不算缺口；全局断网的阻断生效时也不算。
+    #[test]
+    fn failed_app_block_filters_are_reported() {
+        let (api, mut w) = wfp();
+        w.set_rules(rules(&["C:\\a.exe", "C:\\b.exe"], false)).unwrap();
+        fail_when(&api, |l, f| !l.v6 && matches!(f, Filter::App { permit: false, path, .. } if path.to_string_lossy().ends_with("a.exe")));
+        w.block().unwrap();
+        assert!(w.has_pending());
+        let d = w.degraded().unwrap_or_default();
+        assert!(d.contains("1 个受控应用的阻断规则没能加上"), "{d}");
+        assert!(api.0.borrow().count(|e| e.what.contains("b.exe")) > 0, "其他程序照常阻断");
+        heal(&api);
+        w.set_rules(rules(&["C:\\a.exe", "C:\\b.exe"], false)).unwrap();
+        assert!(!w.has_pending() && w.degraded().is_none(), "{:?}", w.degraded());
+        w.unblock().unwrap();
+
+        // 程序不存在：运行不了，不是缺口
+        api.0.borrow_mut().missing.insert(PathBuf::from("C:\\c.exe"));
+        w.set_rules(rules(&["C:\\b.exe", "C:\\c.exe"], false)).unwrap();
+        w.block().unwrap();
+        assert!(w.degraded().is_none(), "{:?}", w.degraded());
+        w.unblock().unwrap();
+
+        // 全局断网的阻断生效：兜底阻断照样拦着，但受控应用本来不享受的例外它们也能用了，照样提示
+        fail_when(&api, |l, f| !l.v6 && matches!(f, Filter::App { permit: false, .. }));
+        w.set_rules(rules(&["C:\\b.exe"], true)).unwrap();
+        w.block().unwrap();
+        let d = w.degraded().unwrap_or_default();
+        assert!(d.contains("1 个受控应用的阻断规则没能加上") && d.contains("全局断网仍在拦截"), "{d}");
+        assert!(d.contains("本机内部连接") && !d.contains("DNS"), "没有设 DNS 例外：{d}");
+        assert!(api.0.borrow().active().iter().any(|e| e.starts_with("connect-v4:block all")), "兜底阻断已生效");
+        w.unblock().unwrap();
+
+        // 开着 DNS、局域网、例外地址：都列出来。两个程序只有一个失败：只算它；重试成功后提示消失
+        let mut r = rules(&["C:\\a.exe", "C:\\b.exe"], true);
+        r.block_all = Some(BlockAllPolicy {
+            allow_dns: true,
+            allow_lan: true,
+            allow_remote: vec!["198.51.100.0/24".parse().unwrap()],
+            ..Default::default()
+        });
+        fail_when(&api, |l, f| !l.v6 && matches!(f, Filter::App { permit: false, path, .. } if path.to_string_lossy().ends_with("a.exe")));
+        w.set_rules(r.clone()).unwrap();
+        w.block().unwrap();
+        let d = w.degraded().unwrap_or_default();
+        assert!(d.contains("1 个受控应用") && d.contains("本机内部连接、DNS、局域网、例外地址"), "{d}");
+        assert!(api.0.borrow().active().iter().any(|e| e.starts_with("connect-v4:block app") && e.contains("b.exe")));
+        heal(&api);
+        w.set_rules(r).unwrap();
+        assert!(!w.has_pending() && w.degraded().is_none(), "{:?}", w.degraded());
+        assert!(api.0.borrow().active().iter().any(|e| e.starts_with("connect-v4:block app") && e.contains("a.exe")));
     }
 
     /// 全局断网、受控应用为空：常驻的全局 IPv6 兜底没加上时，放行只撤 IPv4，保留原全局阻断的 IPv6 层。
@@ -1362,6 +1731,56 @@ mod tests {
         assert!(w.degraded().is_none() && !w.has_pending());
     }
 
+    /// 全局 IPv6 兜底没加上，WFP 恢复后用户关掉了全局断网（受控应用没变）：不再重试，也不再报告。
+    #[test]
+    fn v6_global_failure_forgotten_when_block_all_turned_off() {
+        for apps in [&[][..], &["C:\\a.exe"][..]] {
+            let (api, mut w) = wfp();
+            w.set_rules(rules(apps, false)).unwrap();
+            fail_when(&api, is_block_all_v6);
+            assert!(w.set_rules(rules(apps, true)).is_err());
+            assert!(w.has_pending());
+            assert!(w.degraded().unwrap().contains("全局断网的 IPv6 兜底规则没能加上"), "{:?}", w.degraded());
+            heal(&api);
+            let commits = api.0.borrow().commits;
+            w.set_rules(rules(apps, false)).unwrap();
+            assert_eq!(api.0.borrow().commits, commits, "没有要改的规则");
+            assert!(!w.has_pending(), "{apps:?}");
+            assert!(w.degraded().is_none(), "{:?}", w.degraded());
+        }
+    }
+
+    /// 放行期间常驻的全局 IPv6 兜底不放行本工具自身（Windows 上泄露测试与引擎在同一个进程里，
+    /// 否则测试的 IPv6 请求能出去，报告出别的程序都用不了的 IPv6 地址）；只在过渡保留期间（v6_probe）放行，
+    /// 让本工具自己的 IPv6 出口检测能通过。阻断时的全局规则照常放行本工具（全部层）。
+    #[test]
+    fn v6_guard_permits_self_only_while_probing() {
+        let (api, mut w) = wfp();
+        let me = |v6: bool| api.0.borrow().count(|e| e.v6 == v6 && e.what == "allow app C:\\eg\\egress-guard.exe");
+        let mut r = rules(&["C:\\a.exe"], true);
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(me(true), 0, "{:?}", api.0.borrow().active());
+        assert_eq!(api.0.borrow().count(|e| e.what == "block all"), 2);
+        w.block().unwrap();
+        assert_eq!((me(false), me(true)), (2, 2), "{:?}", api.0.borrow().active());
+        w.unblock().unwrap();
+        assert_eq!((me(false), me(true)), (0, 0), "{:?}", api.0.borrow().active());
+        // 过渡保留：放行本工具的 IPv6（整组替换，没有残留）
+        r.v6_probe = true;
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(me(true), 2, "{:?}", api.0.borrow().active());
+        assert_eq!(api.0.borrow().count(|e| e.what == "block all"), 2);
+        // 阻断再放行：保留期间放行的仍在
+        w.block().unwrap();
+        w.unblock().unwrap();
+        assert_eq!((me(false), me(true)), (0, 2), "{:?}", api.0.borrow().active());
+        r.v6_probe = false;
+        w.set_rules(r).unwrap();
+        assert_eq!(me(true), 0, "{:?}", api.0.borrow().active());
+        assert_eq!(api.0.borrow().count(|e| e.what == "block all"), 2);
+        assert!(!w.has_pending() && w.degraded().is_none());
+    }
+
     /// 放行后才加入的程序：IPv6 阻断加不上时没有旧规则可保留，要在降级说明里报告并重试。
     #[test]
     fn app_added_while_allowed_reports_missing_v6() {
@@ -1377,7 +1796,8 @@ mod tests {
         assert_eq!(api.0.borrow().count(|e| e.what.contains("b.exe")), 2);
     }
 
-    /// 阻断期间受控程序或全局例外程序不存在：定时重试不开空事务，程序出现后的那次重试再加上。
+    /// 阻断期间受控程序或全局例外程序不存在：不算有规则要补（运行不了的程序不必每 5 秒整套重试），
+    /// 同步时不开空事务；程序出现后（最多 5 秒后发现）的那次重试再加上，已经生效的规则不动。
     #[test]
     fn missing_apps_do_not_open_empty_transactions() {
         let (api, mut w) = wfp();
@@ -1385,31 +1805,101 @@ mod tests {
         let x = PathBuf::from("C:\\x.exe");
         api.0.borrow_mut().missing.extend([a.clone(), x.clone()]);
         let mut r = rules(&["C:\\a.exe"], true);
+        r.kill_existing_tcp = true;
         r.block_all.as_mut().unwrap().allow_apps.push(x.clone());
         w.set_rules(r.clone()).unwrap();
         w.block().unwrap();
-        assert!(w.has_pending());
+        assert!(!w.has_pending(), "程序还不存在：没有能重试的");
         let commits = api.0.borrow().commits;
         for _ in 0..12 {
             w.set_rules(r.clone()).unwrap();
         }
         assert_eq!(api.0.borrow().commits, commits, "程序仍不存在时不应再提交事务");
-        assert!(w.has_pending(), "程序出现之前仍要定时重试");
-        // 受控程序出现：下一次重试加上它（主阻断和 IPv6 兜底各一个事务），全局部分不动
+        five_seconds_later(&w);
+        assert!(!w.has_pending());
+        // 受控程序出现：过一会儿发现，下一次重试加上它（主阻断和 IPv6 兜底各一个事务），全局部分不动
         api.0.borrow_mut().missing.remove(&a);
+        five_seconds_later(&w);
+        assert!(w.has_pending());
         w.set_rules(r.clone()).unwrap();
         let after_a = api.0.borrow().commits;
         assert!(after_a > commits);
         assert!(api.0.borrow().count(|e| e.what == "block app C:\\a.exe") >= 4);
         assert!(api.0.borrow().count(|e| e.what.contains("x.exe")) == 0);
-        w.set_rules(r.clone()).unwrap();
-        assert_eq!(api.0.borrow().commits, after_a, "例外程序仍不存在：不重建全局部分");
-        // 全局例外程序出现：重建全局部分，放行它
-        api.0.borrow_mut().missing.remove(&x);
-        w.set_rules(r.clone()).unwrap();
-        assert!(api.0.borrow().commits > after_a);
-        assert!(api.0.borrow().count(|e| e.what.contains("x.exe")) > 0);
         assert!(!w.has_pending());
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(api.0.borrow().commits, after_a, "例外程序仍不存在：不动全局部分");
+        // 全局例外程序出现：只补它的放行，全局部分不重建，也不再断开现有连接
+        let (before, kills): (Vec<u64>, u32) =
+            (api.0.borrow().committed.keys().copied().collect(), api.0.borrow().kills);
+        api.0.borrow_mut().missing.remove(&x);
+        five_seconds_later(&w);
+        assert!(w.has_pending());
+        w.set_rules(r.clone()).unwrap();
+        let s = api.0.borrow();
+        assert!(s.commits > after_a);
+        assert_eq!(s.count(|e| e.what == "allow app C:\\x.exe"), 6, "主子层 4 层 + IPv6 兜底 2 层");
+        assert!(before.iter().all(|id| s.committed.contains_key(id)), "已经生效的过滤器不动");
+        assert_eq!(s.committed.len(), before.len() + 6);
+        assert_eq!(s.kills, kills);
+        drop(s);
+        assert!(!w.has_pending());
+    }
+
+    /// 等程序出现：has_pending 在引擎循环里每一轮都会调用，查文件最多每 5 秒一次（所有暂不存在的程序查一遍）；
+    /// 规则同步之后马上重新查。
+    #[test]
+    fn missing_files_are_checked_at_most_every_5s() {
+        let (api, mut w) = wfp();
+        set_nics(&api, Some(two_physical_and_tun()));
+        let [a, x, y] = ["C:\\a.exe", "C:\\x.exe", "C:\\y.exe"].map(PathBuf::from);
+        api.0.borrow_mut().missing.extend([a.clone(), x.clone(), y.clone()]);
+        let mut r = rules(&["C:\\a.exe"], true);
+        r.block_all.as_mut().unwrap().allow_apps.push(x.clone());
+        let mut p = lock_policy(&[]);
+        p.allow_apps = vec![y.clone()];
+        r.leak_lock = Some(p);
+        w.set_rules(r.clone()).unwrap();
+        w.block().unwrap();
+        let stats = api.0.borrow().stats;
+        for _ in 0..100 {
+            assert!(!w.has_pending());
+        }
+        // 受控程序（主阻断、IPv6 兜底）、例外程序（全局、全局 IPv6）、锁允许的程序：各查一次
+        assert_eq!(api.0.borrow().stats - stats, 5);
+        // 出现了：5 秒之内沿用上次的结果，之后发现
+        api.0.borrow_mut().missing.remove(&y);
+        assert!(!w.has_pending());
+        five_seconds_later(&w);
+        assert!(w.has_pending());
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(api.0.borrow().count(|e| e.what == "lock allow app C:\\y.exe"), 4);
+        assert!(!w.has_pending(), "同步之后重新查");
+        api.0.borrow_mut().missing.remove(&a);
+        w.unblock().unwrap();
+        assert!(w.has_pending(), "放行之后马上重新查：IPv6 兜底还没加上 a");
+        w.set_rules(r).unwrap();
+        assert!(!w.has_pending());
+    }
+
+    /// 引擎到点现查（files_appeared）：不受 has_pending 的 5 秒缓存影响；查到出现了，结果记进缓存，
+    /// 紧接着的重试（has_pending）随之进行。
+    #[test]
+    fn files_appeared_checks_now() {
+        let (api, mut w) = wfp();
+        let a = PathBuf::from("C:\\a.exe");
+        api.0.borrow_mut().missing.insert(a.clone());
+        w.set_rules(rules(&["C:\\a.exe"], false)).unwrap();
+        w.block().unwrap();
+        assert!(w.waiting_for_files() && !w.has_pending());
+        assert!(!w.files_appeared());
+        api.0.borrow_mut().missing.remove(&a);
+        assert!(!w.has_pending(), "5 秒之内沿用缓存");
+        assert!(w.files_appeared(), "现查");
+        assert!(w.has_pending(), "现查的结果记进缓存");
+        w.set_rules(rules(&["C:\\a.exe"], false)).unwrap();
+        assert!(!w.waiting_for_files() && !w.has_pending());
+        assert!(api.0.borrow().active().iter().any(|f| f.ends_with("block app C:\\a.exe")));
     }
 
     /// 保留了 IPv6 阻断之后再阻断失败、又改回放行：保留的过滤器仍归 retained，最终能撤掉，不残留。
@@ -1449,7 +1939,8 @@ mod tests {
     #[test]
     fn block_absorbs_retained_in_same_transaction() {
         let (api, mut w) = wfp();
-        let v6_fail = |l: &Layer, f: &Filter<'_>| l.v6 && matches!(f, Filter::App { permit: false, .. } | Filter::BlockAll);
+        let v6_fail =
+            |l: &Layer, f: &Filter<'_, PathBuf>| l.v6 && matches!(f, Filter::App { permit: false, .. } | Filter::BlockAll);
         // 应用和全局的 IPv6 兜底都没加上
         fail_when(&api, v6_fail);
         assert!(w.set_rules(rules(&["C:\\a.exe"], true)).is_err());
@@ -1482,7 +1973,7 @@ mod tests {
         let (api, mut w) = wfp();
         let mut r = rules(&["C:\\a.exe"], true);
         r.block_all.as_mut().unwrap().allow_apps = vec![PathBuf::from("C:\\vpn.exe")];
-        fail_when(&api, |_, f| matches!(f, Filter::App { path, permit: true } if path.to_string_lossy().ends_with("vpn.exe")));
+        fail_when(&api, |_, f| matches!(f, Filter::App { path, permit: true, .. } if path.to_string_lossy().ends_with("vpn.exe")));
         w.set_rules(r.clone()).unwrap();
         w.block().unwrap();
         assert!(w.is_blocked());
@@ -1494,6 +1985,152 @@ mod tests {
         let s = api.0.borrow();
         assert_eq!(s.count(|e| !e.v6), 0, "{:?}", s.active());
         assert!(w.retained.is_empty() && w.retained_global.is_none());
+    }
+
+    fn is_vpn_permit(_: &Layer, f: &Filter<'_, PathBuf>) -> bool {
+        matches!(f, Filter::App { path, permit: true, .. } if path.to_string_lossy().ends_with("vpn"))
+    }
+
+    /// 例外程序、锁允许的程序一直加不上（例如路径其实是个文件夹）：定时重试只补它们的放行，
+    /// 已经生效的过滤器一个都不换，不重新断开现有连接；修好后只加上它们的放行。
+    #[test]
+    fn failing_exception_retries_only_its_permit() {
+        let (api, mut w) = wfp();
+        set_nics(&api, Some(two_physical_and_tun()));
+        let vpn = PathBuf::from("C:\\vpn");
+        let mut r = rules(&["C:\\a.exe"], true);
+        r.kill_existing_tcp = true;
+        r.block_all.as_mut().unwrap().allow_apps = vec![vpn.clone()];
+        let mut p = lock_policy(&[]);
+        p.allow_apps = vec![vpn.clone()];
+        r.leak_lock = Some(p);
+        fail_when(&api, is_vpn_permit);
+        api.0.borrow_mut().fail_lock_add = Some(Box::new(is_vpn_permit));
+        w.set_rules(r.clone()).unwrap();
+        w.block().unwrap();
+        assert!(w.has_pending());
+        let d = w.degraded().unwrap();
+        assert!(d.contains("例外程序") && d.contains("允许的程序"), "{d}");
+        let before: Vec<u64> = api.0.borrow().committed.keys().copied().collect();
+        let (kills, scans) = (api.0.borrow().kills, api.0.borrow().nic_scans);
+        assert_eq!(kills, 1);
+        for _ in 0..5 {
+            w.set_rules(r.clone()).unwrap();
+            assert!(w.has_pending());
+        }
+        {
+            let s = api.0.borrow();
+            assert_eq!(s.committed.keys().copied().collect::<Vec<_>>(), before, "已经生效的过滤器一个都没换");
+            assert_eq!(s.kills, kills, "只补放行时不再断开现有连接");
+            assert_eq!(s.nic_scans, scans, "网络没变：不重新列网卡");
+        }
+        // 修好之后：只加上它的放行（主子层 4 层 + IPv6 兜底 2 层 + 锁 4 层）
+        heal(&api);
+        api.0.borrow_mut().fail_lock_add = None;
+        w.set_rules(r).unwrap();
+        let s = api.0.borrow();
+        assert!(before.iter().all(|id| s.committed.contains_key(id)));
+        assert_eq!(s.committed.len(), before.len() + 10);
+        assert_eq!(s.count(|e| e.what == "allow app C:\\vpn"), 6);
+        assert_eq!(s.count(|e| e.what == "lock allow app C:\\vpn"), 4);
+        assert_eq!(s.kills, kills);
+        drop(s);
+        assert!(!w.has_pending() && w.degraded().is_none(), "{:?}", w.degraded());
+        // 放行再阻断：全局部分整体重建，补上的放行一并删掉、重新加上，没有残留
+        w.unblock().unwrap();
+        w.block().unwrap();
+        assert_eq!(api.0.borrow().count(|e| e.what == "allow app C:\\vpn"), 6, "{:?}", api.0.borrow().active());
+    }
+
+    /// 应用 ID 在事务开始之前取（模拟的 WFP 在事务里取会直接报错），每次同步每个程序只取一次、各层共用。
+    /// 取不到的程序（例如路径其实是个文件夹）不开事务：定时重试只是再取一次它的应用 ID，不碰 WFP。
+    #[test]
+    fn app_ids_are_resolved_once_before_transactions() {
+        let (api, mut w) = wfp();
+        set_nics(&api, Some(two_physical_and_tun()));
+        let dir = PathBuf::from("C:\\vpn");
+        let mut r = rules(&["C:\\a.exe", "C:\\b.exe"], true);
+        r.block_all.as_mut().unwrap().allow_apps = vec![dir.clone()];
+        let mut p = lock_policy(&[]);
+        p.allow_apps = vec![dir.clone()];
+        r.leak_lock = Some(p);
+        api.0.borrow_mut().fail_app_id.insert(dir.clone());
+        let app_ids = || api.0.borrow().app_ids;
+        // 放行：锁（dir）、IPv6 兜底（a、b、dir）
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(app_ids(), 4);
+        // 阻断：a、b 各加 4 层也只取一次；全局例外（本工具、dir）
+        w.block().unwrap();
+        assert_eq!(app_ids(), 8);
+        assert_eq!(api.0.borrow().count(|e| e.what == "block app C:\\a.exe"), 6, "{:?}", api.0.borrow().active());
+        assert_eq!(api.0.borrow().count(|e| e.what.contains("C:\\vpn")), 0);
+        assert!(w.has_pending());
+        let d = w.degraded().unwrap();
+        assert!(d.contains("例外程序") && d.contains("允许的程序"), "{d}");
+        let commits = api.0.borrow().commits;
+        for _ in 0..5 {
+            w.set_rules(r.clone()).unwrap();
+            assert!(w.has_pending());
+        }
+        assert_eq!(api.0.borrow().commits, commits, "取不到应用 ID：不开事务");
+        assert_eq!(app_ids(), 8 + 5 * 3, "每次重试：主子层、IPv6 兜底、锁各取一次 dir 的应用 ID");
+        // 取得到了：各补一个小事务
+        api.0.borrow_mut().fail_app_id.clear();
+        w.set_rules(r).unwrap();
+        let s = api.0.borrow();
+        assert_eq!(s.commits, commits + 3);
+        assert_eq!(s.count(|e| e.what == "allow app C:\\vpn"), 6);
+        assert_eq!(s.count(|e| e.what == "lock allow app C:\\vpn"), 4);
+        drop(s);
+        assert!(!w.has_pending() && w.degraded().is_none(), "{:?}", w.degraded());
+    }
+
+    /// set_rules（改设置、定时重试）不重新列网卡：网卡只在网络变化、锁的设置变了、上次没能按网卡装好时才列。
+    #[test]
+    fn lock_lists_nics_only_when_needed() {
+        let (api, mut w) = wfp();
+        set_nics(&api, Some(two_physical_and_tun()));
+        let scans = || api.0.borrow().nic_scans;
+        let mut r = rules(&["C:\\a.exe"], false);
+        r.leak_lock = Some(lock_policy(&[]));
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(scans(), 1);
+        for _ in 0..5 {
+            w.set_rules(r.clone()).unwrap();
+        }
+        r.apps.push(PathBuf::from("C:\\b.exe"));
+        w.set_rules(r.clone()).unwrap();
+        w.block().unwrap();
+        assert_eq!(scans(), 1, "锁的设置、网络都没变：沿用上次的网卡");
+        // 网络变化：重新列
+        w.network_changed().unwrap();
+        assert_eq!(scans(), 2);
+        // 要守护的 VPN 网卡变了：重新列，虚拟交换机也不上锁了
+        r.leak_lock.as_mut().unwrap().vpn_interfaces = vec!["vEthernet (Default Switch)".to_owned()];
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(scans(), 3);
+        assert_eq!(api.0.borrow().count(|e| e.what == "lock allow interfaces [5, 9]"), 4);
+        // 列不出网卡：之后每次同步都再列，列出来以后又沿用
+        set_nics(&api, None);
+        w.network_changed().unwrap();
+        assert!(w.has_pending());
+        set_nics(&api, Some(two_physical_and_tun()));
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(scans(), 5);
+        assert!(!w.has_pending());
+        w.set_rules(r.clone()).unwrap();
+        assert_eq!(scans(), 5);
+        // 上次按新网卡更新失败：重试时重新列（不能拿没装上的旧范围当作已经装好）
+        let mut nics = two_physical_and_tun();
+        nics.push(nic(12, "wg0", "WireGuard Tunnel", 53, false));
+        set_nics(&api, Some(nics));
+        api.0.borrow_mut().fail_commit = true;
+        assert!(w.network_changed().is_err());
+        heal(&api);
+        w.set_rules(r).unwrap();
+        assert_eq!(scans(), 7);
+        assert_eq!(api.0.borrow().count(|e| e.what == "lock allow interfaces [5, 9, 12]"), 4);
+        assert!(!w.has_pending());
     }
 
     /// 放行的事务提交失败：仍然阻断，记录不变。
@@ -1806,10 +2443,14 @@ mod tests {
         w.set_rules(r.clone()).unwrap();
         assert_eq!(api.0.borrow().commits, commits);
         assert!(!w.has_pending());
-        // 出现后：下一次同步补上
+        // 出现后（最多 5 秒后发现）：下一次同步只补它的放行
         api.0.borrow_mut().missing.remove(&later);
+        five_seconds_later(&w);
         assert!(w.has_pending());
+        let before: Vec<u64> = api.0.borrow().committed.keys().copied().collect();
         w.set_rules(r.clone()).unwrap();
+        assert_eq!(api.0.borrow().committed.len(), before.len() + 4);
+        assert!(before.iter().all(|id| api.0.borrow().committed.contains_key(id)), "锁原来的过滤器不动");
         assert_eq!(api.0.borrow().count(|e| e.lock && e.what.contains("sing-box")), 4);
         assert!(!w.has_pending());
 

@@ -8,6 +8,16 @@ pub use crate::win::{autostart, procs};
 #[cfg(target_os = "macos")]
 pub use crate::mac::procs;
 
+/// 标题为 `title` 的窗口（主窗口）是否显示着（没有隐藏；最小化也算显示着）。
+#[cfg(windows)]
+pub fn window_shown(title: &str) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible};
+    let w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: w 以 0 结尾，在调用期间有效
+    unsafe { FindWindowW(PCWSTR::null(), PCWSTR(w.as_ptr())).is_ok_and(|h| IsWindowVisible(h).as_bool()) }
+}
+
 #[cfg(windows)]
 pub fn pick_exe_files() -> Vec<PathBuf> {
     rfd::FileDialog::new()

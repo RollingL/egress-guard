@@ -18,6 +18,8 @@ use super::{ifaces, is_public, stun, Judge, Verdict};
 const PER_SERVER: Duration = Duration::from_millis(1600);
 /// 最多从多少个网卡地址分别测试。
 const MAX_BOUND: usize = 12;
+/// 解析 STUN 服务器的域名最多等多久（各个服务器同时解析）。
+const RESOLVE_WAIT: Duration = Duration::from_secs(5);
 
 /// 一条 STUN 测试路径的结果（srflx 候选）。
 #[derive(Debug, Clone, Serialize)]
@@ -51,6 +53,8 @@ pub struct WebRtcReport {
     pub egress: Option<IpAddr>,
     /// 无法解析的 STUN 服务器及原因。
     pub unresolved: Vec<String>,
+    /// 超出上限（[`MAX_BOUND`]）没有单独测试的网卡地址（「网卡 地址」）。
+    pub skipped: Vec<String>,
 }
 
 impl WebRtcReport {
@@ -92,16 +96,16 @@ pub fn run(
     judge: &Judge,
     cancel: &(dyn Fn() -> bool + Sync),
 ) -> WebRtcReport {
-    // 解析 STUN 服务器（每个服务器每种地址族只用第一个地址）
+    // 解析 STUN 服务器（每个服务器每种地址族只用第一个地址）。同时解析、最多等 RESOLVE_WAIT：
+    // 系统的解析器出问题时，一个一个解析要等各自的超时加起来。取消后不再解析
+    let lookups: Vec<anyhow::Result<Vec<SocketAddr>>> = std::thread::scope(|sc| {
+        let jobs: Vec<_> = servers.iter().map(|s| sc.spawn(move || stun::resolve(s, RESOLVE_WAIT, cancel))).collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err(anyhow::anyhow!("解析线程异常退出")))).collect()
+    });
     let mut resolved: Vec<(String, Vec<SocketAddr>)> = Vec::new();
     let mut unresolved = Vec::new();
-    for s in servers {
-        // 解析也会发出 DNS 查询：取消后不再解析
-        if cancel() {
-            unresolved.push(format!("{s}：测试已取消"));
-            continue;
-        }
-        match stun::resolve(s) {
+    for (s, found) in servers.iter().zip(lookups) {
+        match found {
             Ok(addrs) => {
                 let mut pick = Vec::new();
                 if let Some(a) = addrs.iter().find(|a| a.is_ipv4()) {
@@ -123,19 +127,17 @@ pub fn run(
         .map(|a| HostAddr { iface: a.name.clone(), ip: a.ip, verdict: judge.host(a.ip) })
         .collect();
 
-    // 要测的路径：默认路由 IPv4；有公网 IPv6 地址时再测默认路由 IPv6；然后是每个网卡地址
+    // 要测的路径：默认路由 IPv4；有公网 IPv6 地址时再测默认路由 IPv6；然后是各网卡地址（见 bound_paths）
     let mut binds: Vec<(Option<String>, IpAddr)> = vec![(None, IpAddr::V4(Ipv4Addr::UNSPECIFIED))];
     if hosts.iter().any(|h| h.ip.is_ipv6() && is_public(h.ip)) {
         binds.push((None, IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
     }
-    binds.extend(
-        hosts
-            .iter()
-            // IPv6 只测全球单播地址（ULA 本来就上不了外网）
-            .filter(|h| h.ip.is_ipv4() || is_public(h.ip))
-            .take(MAX_BOUND)
-            .map(|h| (Some(h.iface.clone()), h.ip)),
-    );
+    let (bound, skipped) = bound_paths(&hosts, MAX_BOUND);
+    binds.extend(bound.iter().map(|h| (Some(h.iface.clone()), h.ip)));
+    let skipped: Vec<String> = skipped.iter().map(|h| format!("{} {}", h.iface, h.ip)).collect();
+    if !skipped.is_empty() {
+        log::info!("WebRTC 测试：网卡地址超过 {MAX_BOUND} 个，没有单独测试：{}", skipped.join("、"));
+    }
 
     let paths = std::thread::scope(|s| {
         let jobs: Vec<_> = binds
@@ -148,7 +150,26 @@ pub fn run(
         jobs.into_iter().filter_map(|j| j.join().ok()).collect()
     });
 
-    WebRtcReport { paths, hosts, egress, unresolved }
+    WebRtcReport { paths, hosts, egress, unresolved, skipped }
+}
+
+/// 从哪些网卡地址分别测试：先是全部 IPv4 地址，再是每个网卡的第一个全球单播 IPv6 地址，一共最多 `max` 个。
+/// 返回要测的和超出上限没有测的。
+///
+/// IPv6 只测全球单播地址（ULA 本来就上不了外网）；同一网卡上其余的 IPv6 地址多是隐私 / 临时地址，走同一条路，
+/// 浏览器也只从其中一个发送（它们都列在网卡地址里，照样判定）。以前按网卡顺序取前 `max` 个，每个 IPv6 地址各占一个名额，
+/// 排在后面的网卡（第二块网卡、USB 共享网络）的 IPv4 可能根本没测，结论却是「未发现泄露」。
+fn bound_paths(hosts: &[HostAddr], max: usize) -> (Vec<&HostAddr>, Vec<&HostAddr>) {
+    let mut v6_ifaces: Vec<&str> = Vec::new();
+    let mut all: Vec<&HostAddr> = hosts.iter().filter(|h| h.ip.is_ipv4()).collect();
+    for h in hosts.iter().filter(|h| h.ip.is_ipv6() && is_public(h.ip)) {
+        if !v6_ifaces.contains(&h.iface.as_str()) {
+            v6_ifaces.push(&h.iface);
+            all.push(h);
+        }
+    }
+    let skipped = all.split_off(max.min(all.len()));
+    (all, skipped)
 }
 
 /// 网卡地址里浏览器会当作候选的：去掉回环、未指定、IPv4 链路本地（169.254）、IPv6 链路本地（fe80::）。
@@ -213,6 +234,33 @@ mod tests {
         assert!(r.paths.iter().all(|p| p.mapped.is_none()));
     }
 
+    /// 本机回环上的假 STUN 服务器：默认路由的路径拿到映射地址并按白名单判定（服务器写成 IP 时不用解析）。
+    #[test]
+    fn run_against_loopback_server() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            while let Ok((n, from)) = server.recv_from(&mut buf) {
+                if n < 20 {
+                    continue;
+                }
+                // 绑定成功响应，MAPPED-ADDRESS 为 203.0.113.7:4000
+                let mut m = vec![0x01, 0x01, 0x00, 0x0c, 0x21, 0x12, 0xa4, 0x42];
+                m.extend_from_slice(&buf[8..20]);
+                m.extend_from_slice(&[0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x0f, 0xa0, 203, 0, 113, 7]);
+                let _ = server.send_to(&m, from);
+            }
+        });
+        let j = Judge::from_strings(&["203.0.113.0/24".to_owned()], &[]);
+        let r = run(&[addr.to_string()], None, &j, &|| false);
+        assert!(r.unresolved.is_empty(), "{:?}", r.unresolved);
+        let p = &r.paths[0];
+        assert_eq!((p.iface.as_deref(), p.mapped), (None, Some("203.0.113.7:4000".parse().unwrap())), "{p:?}");
+        assert_eq!((p.verdict, p.server.as_deref()), (Verdict::Whitelisted, Some(addr.to_string().as_str())));
+    }
+
     fn path(iface: Option<&str>, mapped: Option<&str>) -> StunPath {
         StunPath {
             iface: iface.map(Into::into),
@@ -239,6 +287,7 @@ mod tests {
             ],
             egress: None,
             unresolved: vec![],
+            skipped: vec![],
         };
         let j = Judge::from_strings(&["203.0.113.0/24".to_owned()], &[]);
         let r = r.judged(&j);
@@ -249,6 +298,35 @@ mod tests {
         assert_eq!(r.hosts[0].verdict, Verdict::Local);
         assert_eq!(r.exposed_hosts(), 1);
         assert!(r.any_response());
+    }
+
+    /// 网卡地址先测全部 IPv4，再测每个网卡的一个全球单播 IPv6：一块网卡上一堆隐私 IPv6 地址不会把后面网卡的 IPv4 挤掉。
+    #[test]
+    fn bound_paths_prefer_ipv4() {
+        let h = |iface: &str, ip: &str| HostAddr { iface: iface.into(), ip: ip.parse().unwrap(), verdict: Verdict::Local };
+        let hosts = vec![
+            h("WLAN", "192.168.1.5"),
+            h("WLAN", "2001:db8:a::1"),
+            h("WLAN", "2001:db8:a::2"),
+            h("WLAN", "2001:db8:a::3"),
+            h("WLAN", "2001:db8:a::4"),
+            h("WLAN", "fd00::5"),
+            h("以太网", "2001:db8:b::1"),
+            h("以太网", "10.0.0.5"),
+            h("以太网", "2001:db8:b::2"),
+            h("USB", "172.20.10.2"),
+        ];
+        let ips = |v: &[&HostAddr]| v.iter().map(|x| x.ip.to_string()).collect::<Vec<_>>();
+        let (bound, skipped) = bound_paths(&hosts, 12);
+        assert_eq!(ips(&bound), ["192.168.1.5", "10.0.0.5", "172.20.10.2", "2001:db8:a::1", "2001:db8:b::1"]);
+        assert!(skipped.is_empty());
+        // 名额不够时先保证 IPv4，没测的报出来（以前前 4 个是 WLAN 的 IPv4 和 3 个 IPv6，后两块网卡的 IPv4 都没测）
+        let (bound, skipped) = bound_paths(&hosts, 4);
+        assert_eq!(ips(&bound), ["192.168.1.5", "10.0.0.5", "172.20.10.2", "2001:db8:a::1"]);
+        assert_eq!(ips(&skipped), ["2001:db8:b::1"]);
+        let (bound, skipped) = bound_paths(&hosts, 2);
+        assert_eq!((bound.len(), skipped.len()), (2, 3));
+        assert!(bound_paths(&[], 12).0.is_empty());
     }
 
     #[test]

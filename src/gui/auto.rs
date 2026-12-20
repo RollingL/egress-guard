@@ -4,7 +4,7 @@
 //! 结果写进共享状态，界面打开时显示；需要提醒时发系统通知。
 
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::backend::Backend;
 use super::leak::LeakJob;
 use super::notify;
-use crate::config::RawConfig;
+use crate::config::{RawConfig, UpdateConfig};
 use crate::engine::Status;
 use crate::eventlog::{ConnEvent, Kind};
 use crate::leaktest::Judge;
@@ -53,16 +53,40 @@ fn state_path() -> PathBuf {
 
 impl GuiState {
     pub fn load() -> Self {
-        std::fs::read_to_string(state_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        Self::load_from(&state_path())
     }
 
-    pub fn save(&self) {
-        let path = state_path();
+    fn load_from(path: &Path) -> Self {
+        std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    /// 读出文件里最新的内容，交给 `f` 修改，有变化时写回；返回修改后的内容和 `f` 的结果。
+    /// 界面线程和几个后台线程各改各的字段：读、改、写要一个接一个地进行，
+    /// 否则同时修改时后写的会把先写的改动覆盖掉（例如刚点的「忽略这个版本」）。
+    pub fn update<R>(f: impl FnOnce(&mut Self) -> R) -> (Self, R) {
+        Self::update_at(&state_path(), f)
+    }
+
+    fn update_at<R>(path: &Path, f: impl FnOnce(&mut Self) -> R) -> (Self, R) {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = Self::load_from(path);
+        let before = state.clone();
+        let r = f(&mut state);
+        if state != before {
+            state.save_to(path);
+        }
+        (state, r)
+    }
+
+    fn save_to(&self, path: &Path) {
         if let Some(d) = path.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        if let Err(e) = std::fs::write(&path, serde_json::to_string_pretty(self).unwrap_or_default()) {
-            log::warn!("无法保存 {}: {e}", path.display());
+        // 先写临时文件再替换：写到一半退出时不会留下不完整的文件（读不出来就等于什么都没记住）
+        let data = serde_json::to_string_pretty(self).unwrap_or_default();
+        if let Err(e) = crate::config::write_atomic(path, data.as_bytes(), None) {
+            log::warn!("无法保存 {}: {e:#}", path.display());
         }
     }
 }
@@ -251,8 +275,8 @@ const RETRY_AFTER: Duration = Duration::from_secs(3600);
 pub struct UpdateChecker {
     pub config: Arc<Mutex<RawConfig>>,
     pub state: Arc<Mutex<UpdateState>>,
-    /// 「立即检查」按钮。
-    pub manual: Receiver<()>,
+    /// 「立即检查」按钮：用正在编辑（可能还没保存）的仓库和令牌检查这一次。
+    pub manual: Receiver<UpdateConfig>,
     pub ctx: egui::Context,
 }
 
@@ -267,12 +291,12 @@ impl UpdateChecker {
     fn run(self) {
         let mut wait = FIRST_CHECK;
         loop {
-            let manual = match self.manual.recv_timeout(wait) {
-                Ok(()) => true,
-                Err(RecvTimeoutError::Timeout) => false,
+            // 定时检查按已保存的设置
+            let (cfg, manual) = match self.manual.recv_timeout(wait) {
+                Ok(c) => (c, true),
+                Err(RecvTimeoutError::Timeout) => (self.config.lock().unwrap().update.clone(), false),
                 Err(RecvTimeoutError::Disconnected) => return,
             };
-            let cfg = self.config.lock().unwrap().update.clone();
             if !cfg.check && !manual {
                 // 关闭期间每分钟看一次设置，重新打开后很快就会检查
                 wait = DISABLED_POLL;
@@ -299,11 +323,15 @@ impl UpdateChecker {
             }
             // 同一个新版本只通知一次（用户忽略的版本不通知）
             if let Some(rel) = st.newer().cloned() {
-                let mut gs = GuiState::load();
-                if gs.notified_version != rel.version && gs.dismissed_version != rel.version {
-                    gs.notified_version = rel.version.clone();
-                    gs.save();
-                    drop(st);
+                drop(st);
+                let (_, first) = GuiState::update(|gs| {
+                    let first = gs.notified_version != rel.version && gs.dismissed_version != rel.version;
+                    if first {
+                        gs.notified_version = rel.version.clone();
+                    }
+                    first
+                });
+                if first {
                     notify::show(
                         &format!("Egress Guard {} 已发布", rel.version),
                         &format!("当前是 {}。打开 Egress Guard 查看并下载新版本。", update::CURRENT),
@@ -346,5 +374,37 @@ mod tests {
         assert!(allowed_key(&Status { verified_generation: None, ..allowed() }).is_some(), "旧版本服务");
         // 默认不允许后台自动测试
         assert!(!RawConfig::default().leak_test.auto);
+    }
+
+    #[test]
+    fn state_updates_from_several_threads_are_all_kept() {
+        let dir = std::env::temp_dir().join(format!("eg-gui-state-{}", std::process::id()));
+        let path = dir.join("gui-state.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for j in 0..5 {
+                        GuiState::update_at(&path, |gs| gs.notified_children.push(format!("{i}-{j}")));
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let (state, ()) = GuiState::update_at(&path, |gs| gs.dismissed_version = "1.2.3".into());
+        assert_eq!(state.notified_children.len(), 40, "同时修改时不丢改动");
+        assert_eq!(GuiState::load_from(&path), state);
+        // 没有变化时不写文件
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        GuiState::update_at(&path, |gs| gs.dismissed_version = "1.2.3".into());
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), before);
+        // 坏掉的文件当作什么都没记住
+        std::fs::write(&path, "{").unwrap();
+        assert_eq!(GuiState::load_from(&path), GuiState::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

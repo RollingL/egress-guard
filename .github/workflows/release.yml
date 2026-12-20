@@ -24,6 +24,7 @@ jobs:
     # 手动运行也只发布 main 上的提交
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # actions: read 用来查以前的 CI 结果
     permissions:
       contents: read
@@ -63,7 +64,7 @@ jobs:
               type=$(jq -r .object.type <<<"$obj")
               tag=$(jq -r .object.sha <<<"$obj")
             done
-            [[ "$type" == commit && "$tag" == "$GITHUB_SHA" ]] || { echo "::error::标签 v$V 已存在并指向 $type $tag，不是 $GITHUB_SHA"; exit 1; }
+            [[ "$type" == commit && "$tag" == "$GITHUB_SHA" ]] || { echo "::error::标签 v$V 已存在并指向 $type ${tag}，不是 $GITHUB_SHA"; exit 1; }
           elif ! grep -q "HTTP 404" <<<"$ref"; then
             echo "::error::查询标签失败：$ref"
             exit 1
@@ -72,7 +73,8 @@ jobs:
           echo "release=true" >> "$GITHUB_OUTPUT"
       # 同一份代码已经通过 CI 就不再重跑：比较的是目录树（包括工作流文件本身），不是提交号。
       # PR 分支已经包含最新的 main 时，合并提交的目录树与 PR 最后一个提交的完全相同。
-      # 查询出错一律当作「没测过」，退回到重跑完整的 CI
+      # 运行列表里带着每次运行的提交的目录树（head_commit.tree_id），查一次就够。
+      # 查询出错或超时一律当作「没测过」，退回到重跑完整的 CI
       - id: t
         if: steps.v.outputs.release == 'true'
         env:
@@ -80,12 +82,10 @@ jobs:
         run: |
           set -uo pipefail
           tree=$(git rev-parse 'HEAD^{tree}')
-          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?status=success&per_page=30" \
-            --jq '.workflow_runs[] | "\(.id) \(.head_sha)"' 2>/dev/null) || runs=""
-          while read -r id sha; do
-            [[ -n "$sha" ]] || continue
-            t=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$sha" --jq .tree.sha 2>/dev/null) || continue
-            if [[ "$t" == "$tree" ]]; then
+          runs=$(timeout 60 gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?status=success&per_page=30" \
+            --jq '.workflow_runs[] | "\(.id) \(.head_commit.tree_id // "")"' 2>/dev/null) || runs=""
+          while read -r id t; do
+            if [[ -n "$t" && "$t" == "$tree" ]]; then
               echo "同一份代码已经通过了 CI：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id ，不再重跑"
               echo "tested=true" >> "$GITHUB_OUTPUT"
               exit 0
@@ -103,9 +103,13 @@ jobs:
   windows:
     name: Windows 安装包
     needs: [check, ci]
-    # 跳过了重复的 CI（skipped）也照常打包；CI 失败或被取消则不打包
-    if: ${{ !cancelled() && needs.check.outputs.release == 'true' && (needs.ci.result == 'success' || needs.ci.result == 'skipped') }}
+    # CI 通过才打包；CI 只有在 check 确认同一份代码已经测过（tested）时才可以是跳过（skipped）。
+    # check 本身失败时 CI 也会被跳过，这时不能打包（哪怕它已经输出了 release=true）
+    if: >-
+      ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.release == 'true' &&
+      (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && needs.check.outputs.tested == 'true')) }}
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -131,6 +135,16 @@ jobs:
           }
           $out = & (Join-Path $x 'egress-guard.exe') --version
           if ($out -notmatch [regex]::Escape($v)) { Write-Error "版本不符：$out" }
+          # 不能依赖 VCRUNTIME140.dll（干净的 Windows 上没有；C 运行库按 .cargo/config.toml 静态链接）。
+          # 这台虚拟机装着 Visual Studio，上面运行成功说明不了问题，只能查程序导入的 DLL
+          $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { Write-Error '找不到 dumpbin' }
+          foreach ($f in 'egress-guard.exe', 'egress-guard-gui.exe') {
+            $dlls = & $dumpbin /nologo /dependents (Join-Path $x $f) | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
+            if (-not $dlls) { Write-Error "读不出 $f 导入的 DLL" }
+            "${f}：$($dlls -join ' ')"
+            if ($dlls -match 'vcruntime|msvcp') { Write-Error "$f 依赖 Visual C++ 运行库（$($dlls -match 'vcruntime|msvcp')），干净的 Windows 上打不开" }
+          }
           # 记录摘要，发布时与上传后的远端资产逐一核对
           $sha = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
           "$sha  egress-guard-v$v-windows.zip" | Out-File -Encoding ascii -NoNewline "$zip.sha256"
@@ -144,9 +158,13 @@ jobs:
   macos:
     name: macOS 安装包
     needs: [check, ci]
-    # 跳过了重复的 CI（skipped）也照常打包；CI 失败或被取消则不打包
-    if: ${{ !cancelled() && needs.check.outputs.release == 'true' && (needs.ci.result == 'success' || needs.ci.result == 'skipped') }}
+    # CI 通过才打包；CI 只有在 check 确认同一份代码已经测过（tested）时才可以是跳过（skipped）。
+    # check 本身失败时 CI 也会被跳过，这时不能打包（哪怕它已经输出了 release=true）
+    if: >-
+      ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.release == 'true' &&
+      (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && needs.check.outputs.tested == 'true')) }}
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -169,8 +187,8 @@ jobs:
           app="$x/Egress Guard.app"
           for f in egress-guard egress-guard-gui; do
             [[ -x "$app/Contents/MacOS/$f" ]] || { echo "::error::zip 里缺少 $f"; exit 1; }
-            lipo -archs "$app/Contents/MacOS/$f" | grep -q arm64 || { echo "::error::$f 不是通用二进制"; exit 1; }
-            lipo -archs "$app/Contents/MacOS/$f" | grep -q x86_64 || { echo "::error::$f 不是通用二进制"; exit 1; }
+            archs=" $(lipo -archs "$app/Contents/MacOS/$f") "
+            [[ "$archs" == *" arm64 "* && "$archs" == *" x86_64 "* ]] || { echo "::error::$f 不是通用二进制：${archs}"; exit 1; }
           done
           out=$("$app/Contents/MacOS/egress-guard" --version)
           [[ "$out" == *"$V"* ]] || { echo "::error::版本不符：$out"; exit 1; }
@@ -188,6 +206,7 @@ jobs:
     needs: [check, ci, windows, macos]
     if: ${{ !cancelled() && needs.check.outputs.release == 'true' && needs.windows.result == 'success' && needs.macos.result == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:

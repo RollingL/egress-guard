@@ -51,6 +51,30 @@ fn icon(shade: Shade) -> Option<Icon> {
     Icon::from_rgba(shield_rgba(32, shade), 32, 32).ok()
 }
 
+/// 已经显示在托盘上的图标颜色和提示文字。
+#[derive(Default)]
+struct Shown {
+    shade: Option<Shade>,
+    tooltip: Option<String>,
+}
+
+impl Shown {
+    /// 显示 `s`（只设置变了的部分），返回是否都设置上了。
+    ///
+    /// 设置失败时（例如资源管理器正在重启、登录后任务栏还没出来）托盘库不会记住新的图标和文字，
+    /// 任务栏恢复后显示的仍是旧的；状态又只在变化时才发过来，所以要留着稍后再试。
+    fn update(&mut self, s: &TrayState, set_icon: impl FnOnce(Shade) -> bool, set_tooltip: impl FnOnce(&str) -> bool) -> bool {
+        // 颜色没变时不重新生成、设置图标
+        if self.shade != Some(s.shade) && set_icon(s.shade) {
+            self.shade = Some(s.shade);
+        }
+        if self.tooltip.as_deref() != Some(s.tooltip.as_str()) && set_tooltip(&s.tooltip) {
+            self.tooltip = Some(s.tooltip.clone());
+        }
+        self.shade == Some(s.shade) && self.tooltip.as_deref() == Some(s.tooltip.as_str())
+    }
+}
+
 /// 请求显示主窗口：先走 eframe 的正常流程，若稍后窗口仍未出现，再直接调用 Win32 兜底。
 fn request_show(t: &TrayCtx, fallback_at: &mut Option<Instant>) {
     t.show_requested.store(true, Ordering::SeqCst);
@@ -104,7 +128,9 @@ fn run(t: TrayCtx, state_rx: Receiver<TrayState>) -> anyhow::Result<()> {
     let tray = builder.build()?;
 
     let mut fallback_at: Option<Instant> = None;
-    let mut shown_shade: Option<Shade> = None;
+    let mut shown = Shown::default();
+    // 还没完全设置上的最新状态
+    let mut pending: Option<TrayState> = None;
     let mut msg = MSG::default();
     loop {
         // 菜单和图标的点击都是本线程的窗口消息；新状态由 wake() 投递的消息唤醒。
@@ -144,17 +170,39 @@ fn run(t: TrayCtx, state_rx: Receiver<TrayState>) -> anyhow::Result<()> {
 
         // 只取最新的状态
         if let Some(s) = state_rx.try_iter().last() {
-            // 颜色没变时不重新生成、设置图标
-            if shown_shade != Some(s.shade) {
-                let _ = tray.set_icon(icon(s.shade));
-                shown_shade = Some(s.shade);
+            pending = Some(s);
+        }
+        // 没设置上的部分留到下一轮（最多 2 秒后）再试
+        if let Some(s) = &pending {
+            if shown.update(s, |shade| tray.set_icon(icon(shade)).is_ok(), |tip| tray.set_tooltip(Some(tip)).is_ok()) {
+                pending = None;
             }
-            let _ = tray.set_tooltip(Some(&s.tooltip));
         }
 
         if fallback_at.is_some_and(|d| Instant::now() >= d) {
             fallback_at = None;
             force_show(&t.window_title);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_tray_updates_are_retried() {
+        let mut shown = Shown::default();
+        let s = TrayState { shade: Shade::Green, tooltip: "已放行".into() };
+        // 任务栏还没出来：都没设置上
+        assert!(!shown.update(&s, |_| false, |_| false));
+        // 图标设置上了、文字没有：下一轮只再设置文字
+        assert!(!shown.update(&s, |_| true, |_| false));
+        assert!(shown.update(&s, |_| panic!("图标已经设置过"), |_| true));
+        // 没有变化时什么都不设置
+        assert!(shown.update(&s, |_| panic!("图标没变"), |_| panic!("文字没变")));
+        // 只有文字变了
+        let s = TrayState { shade: Shade::Green, tooltip: "出口 203.0.113.9".into() };
+        assert!(shown.update(&s, |_| panic!("图标没变"), |t| t == "出口 203.0.113.9"));
     }
 }

@@ -9,8 +9,19 @@
 # 这里测的是它与后台服务之间的协议，用的是扩展里同一份 Swift 代码（macos/Shared）。
 #
 # 注意：断网期间 Actions runner 自己也连不上 GitHub，所以断网阶段尽量短。
+#
+# 这个脚本会改动整台机器：删除 /Applications/Egress Guard.app、用这次构建的程序覆盖安装后台服务、改 pf 规则，
+# 最后卸载服务但留下测试用的配置。所以只在 CI 的一次性虚拟机上运行；确实要在自己的 Mac 上跑，设置 EG_E2E_FORCE=1。
+#   scripts/macos/ci-e2e.sh            运行测试（结束时、包括中途出错退出时自动清理，见 cleanup）
+#   scripts/macos/ci-e2e.sh --cleanup  只清理（CI 在测试超时、被取消之后运行）
 set -uo pipefail
 cd "$(dirname "$0")/../.."
+
+if [[ "${GITHUB_ACTIONS:-}" != true && "${EG_E2E_FORCE:-}" != 1 ]]; then
+  echo "这个测试会删除 /Applications/Egress Guard.app、覆盖安装后台服务、修改 pf 规则并留下测试配置，只在 CI 的虚拟机上运行。" >&2
+  echo "确实要在这台机器上运行，请设置 EG_E2E_FORCE=1" >&2
+  exit 2
+fi
 
 APP="$PWD/target/macos/Egress Guard.app"
 CLI="$APP/Contents/MacOS/egress-guard"
@@ -21,9 +32,46 @@ SOCK=/var/run/egress-guard.sock
 MARKER=/var/run/egress-guard.running
 mkdir -p "$SHOTS"
 FAILED=0
+# 本脚本装了后台服务、还没有卸载时为 1
+SERVICE=0
+# 本脚本用 pfctl -E 取得的 pf 启用令牌（要归还）
+EG_T=""
+# 后台运行的剪贴板自检窗口
+CPID=""
 
 step() { echo; echo "==== $* ===="; }
 fail() { echo "FAIL: $*"; FAILED=1; }
+
+# 结束时（包括中途出错退出、被中断）收拾干净，退出码不变：结束还在后台运行的测试程序；卸载后台服务
+# （先停掉服务，再清空本工具锚点里的规则，防泄露锁不会一直锁着网卡）；清掉测试自己的锚点；归还 pf 启用令牌。
+cleanup() {
+  local rc=$?
+  trap '' INT TERM
+  trap - EXIT
+  [[ -n "$CPID" ]] && kill "$CPID" 2>/dev/null
+  pkill -f "$GUI" 2>/dev/null
+  # sudo 启动的后台程序按名字结束：给 sudo 发信号它不一定转发
+  sudo pkill -f "$FEEDTEST" 2>/dev/null
+  sudo pkill -f utun-probe.py 2>/dev/null
+  if [[ "$SERVICE" == 1 ]] && ! sudo "$CLI" service uninstall >/dev/null 2>&1; then
+    echo "清理：卸载后台服务失败，直接停掉服务、清空它的 pf 规则"
+    sudo launchctl bootout system/com.egressguard.daemon 2>/dev/null
+    sudo pfctl -a com.apple/egress-guard -F all 2>/dev/null
+  fi
+  sudo pfctl -a com.apple/100.eg-test -F all 2>/dev/null
+  [[ -n "$EG_T" ]] && sudo pfctl -X "$EG_T" >/dev/null 2>&1
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# 只清理：CI 结束超时的步骤时不一定结束得了这个脚本，先把还在跑的测试结束掉
+if [[ "${1:-}" == --cleanup ]]; then
+  pkill -KILL -f 'ci-e2e\.sh$' 2>/dev/null
+  [[ -e /Library/LaunchDaemons/com.egressguard.daemon.plist ]] && SERVICE=1
+  exit 0
+fi
 
 status_json() { "$CLI" status 2>/dev/null; }
 # 等待状态满足条件（python 表达式，s 为 status 字典）
@@ -40,6 +88,8 @@ wait_for() {
   return 1
 }
 field() { status_json | python3 -c "import json,sys; print(json.load(sys.stdin)['status'].get('$1') or '')"; }
+# 后台服务的日志里某句话出现了几次
+log_count() { local n; n=$(sudo grep -c -- "$1" /Library/Logs/egress-guard.log 2>/dev/null); echo "${n:-0}"; }
 can_reach() { curl -sS -m 8 -o /dev/null "$1"; }
 
 # 截图：启动界面打开指定页面，截全屏
@@ -89,32 +139,60 @@ echo "$SELF" | python3 -c "import json,sys; s=json.load(sys.stdin); print('bundl
 sudo rm -rf "/Applications/Egress Guard.app"
 
 step "复制粘贴：界面与系统剪贴板互通（⌘C / ⌘V）"
+# 自检窗口复制好文字、拿到焦点后写出 $CLIP_OUT.ready，输入框一有内容就写出 $CLIP_OUT 并退出（最多开 60 秒）。
+# 窗口不一定在前台，这时 ⌘V 会送到别的程序：最多按 3 次，每次之前先把它调到前台
 CLIP_OUT=/tmp/eg-clipboard.json
-rm -f "$CLIP_OUT"
+rm -f "$CLIP_OUT" "$CLIP_OUT.ready"
 printf 'before' | pbcopy
-"$GUI" --clipboard-selftest "$CLIP_OUT" 10 >/tmp/eg-clipboard.log 2>&1 &
+"$GUI" --clipboard-selftest "$CLIP_OUT" 60 >/tmp/eg-clipboard.log 2>&1 &
 CPID=$!
-sleep 5
+for _ in $(seq 1 100); do
+  [[ -e "$CLIP_OUT.ready" ]] && break
+  kill -0 "$CPID" 2>/dev/null || break
+  sleep 0.2
+done
+[[ -e "$CLIP_OUT.ready" ]] || echo "WARN：自检窗口 20 秒内没有拿到焦点，下面先把它调到前台再按键"
 COPIED=$(pbpaste)
 [[ "$COPIED" == "egress-guard-copy-ok" ]] && echo "OK：界面里复制的文字到了系统剪贴板" \
   || fail "界面里复制的文字没有到系统剪贴板（pbpaste：${COPIED}）"
 printf '203.0.113.7' | pbcopy
+screencapture -x "$SHOTS/10-clipboard-ready.png" || true
+# 前台程序的名字（不需要辅助功能权限）
+front_app() { lsappinfo info -only name "$(lsappinfo front 2>/dev/null)" 2>/dev/null | tr -d '\n'; }
 # 模拟按下 ⌘V（发给前台程序，需要辅助功能权限；GitHub 的 macOS 虚拟机一般已授予）
 KEYED=0
-if osascript -e 'tell application "System Events" to keystroke "v" using command down' 2>/tmp/eg-key.err; then
-  KEYED=1
-else
-  echo "System Events 发送按键失败：$(cat /tmp/eg-key.err)；改用 CGEvent"
-  osascript -l JavaScript -e "ObjC.import('CoreGraphics');
-    for (const down of [true, false]) {
-      const e = \$.CGEventCreateKeyboardEvent(null, 9, down);
-      \$.CGEventSetFlags(e, \$.kCGEventFlagMaskCommand);
-      \$.CGEventPost(\$.kCGHIDEventTap, e);
-    }" && KEYED=2
+for attempt in 1 2 3; do
+  osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $CPID) to true" >/dev/null 2>&1
+  sleep 0.5
+  if osascript -e 'tell application "System Events" to keystroke "v" using command down' 2>/tmp/eg-key.err; then
+    KEYED=1
+  else
+    echo "System Events 发送按键失败：$(cat /tmp/eg-key.err)；改用 CGEvent"
+    osascript -l JavaScript -e "ObjC.import('CoreGraphics');
+      for (const down of [true, false]) {
+        const e = \$.CGEventCreateKeyboardEvent(null, 9, down);
+        \$.CGEventSetFlags(e, \$.kCGEventFlagMaskCommand);
+        \$.CGEventPost(\$.kCGHIDEventTap, e);
+      }" && KEYED=2
+  fi
+  for _ in $(seq 1 15); do
+    [[ -e "$CLIP_OUT" ]] && break
+    sleep 0.2
+  done
+  [[ -e "$CLIP_OUT" ]] && break
+  kill -0 "$CPID" 2>/dev/null || break
+  echo "第 ${attempt} 次按 ⌘V 后 3 秒内没有粘贴进去；前台程序：$(front_app)"
+done
+# 粘贴进来后自检窗口马上自己退出（最多等 10 秒）；没有粘贴进来就直接结束它
+if [[ -e "$CLIP_OUT" ]]; then
+  for _ in $(seq 1 50); do
+    kill -0 "$CPID" 2>/dev/null || break
+    sleep 0.2
+  done
 fi
-sleep 2
-screencapture -x "$SHOTS/10-clipboard-paste.png" || true
-wait "$CPID"
+kill "$CPID" 2>/dev/null
+wait "$CPID" 2>/dev/null
+CPID=""
 PASTED=$(python3 -c "import json; print(json.load(open('$CLIP_OUT'))['pasted'])" 2>/dev/null)
 echo "输入框内容：${PASTED}（按键方式 ${KEYED}）"
 if [[ "$PASTED" == "203.0.113.7" ]]; then
@@ -127,6 +205,7 @@ else
 fi
 
 step "安装后台服务"
+SERVICE=1
 sudo "$CLI" service install || fail "安装失败"
 ls -l /Library/LaunchDaemons/com.egressguard.daemon.plist /var/run/egress-guard.sock
 # root 运行的服务程序必须只有 root 能改（以前复制时沿用了 .app 里文件的所有者，即普通用户）
@@ -213,7 +292,7 @@ RULES=$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)
 echo "$RULES"
 LEFT=$(echo "$RULES" | grep -v '^$' | grep -v 'inet6' | grep -v ' on lo0 ' || true)
 [[ -z "$LEFT" ]] || fail "放行后锚点里仍有 IPv4 规则：$LEFT"
-echo "$RULES" | grep -q '^block.*inet6' && echo "OK：放行后仍始终阻断 IPv6" || fail "IPv6 默认始终阻断，放行后锚点里却没有 IPv6 阻断规则"
+grep -q '^block.*inet6' <<<"$RULES" && echo "OK：放行后仍始终阻断 IPv6" || fail "IPv6 默认始终阻断，放行后锚点里却没有 IPv6 阻断规则"
 shot 3-allowed-dark overview
 shot 4-settings-dark settings 4
 shot 5-whitelist-dark whitelist 4
@@ -364,7 +443,7 @@ allow_remote = [${RUNNER_LIST#, }]
 TOML
 "$CLI" apply /tmp/eg.toml || fail "apply 失败"
 for _ in $(seq 1 15); do
-  sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null | grep -q ' user ' && break
+  grep -q ' user ' <<<"$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)" && break
   sleep 1
 done
 U_ROOT=$(as_user root https://1.0.0.1)
@@ -408,6 +487,29 @@ B_OUT=$(timed https://1.0.0.1)
 B_DNS=$(dig +short +time=2 +tries=1 example.com @8.8.8.8 2>/dev/null | grep -E '^[0-9.]+$' | head -1)
 B_TUN=$(sudo "$PROBE")
 B_RULES=$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)
+# pf 定时自检（锚点里有规则时每 15 秒一次）：本工具的规则被别人清掉要重新装入，pf 被关掉（pfctl -d）要重新启用，
+# 两种情况都要记日志。放在锁住这一段的最后：pfctl -d 会收回所有启用令牌，包括上面的 EG_T
+H_FLUSH="30 秒内没有重新装入"
+n=$(log_count '本工具的 pf 规则不见了')
+sudo pfctl -a com.apple/egress-guard -F rules 2>/dev/null
+for i in $(seq 1 30); do
+  sleep 1
+  r=$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)
+  grep -q ' on en0 ' <<<"$r" && grep -q '^block drop out quick all' <<<"$r" || continue
+  H_FLUSH="重新装入了，但日志里没有记录"
+  (( $(log_count '本工具的 pf 规则不见了') > n )) && { H_FLUSH="ok ${i}"; break; }
+done
+H_PFD="30 秒内没有重新启用"
+n=$(log_count 'pf 被关掉了')
+sudo pfctl -d >/dev/null 2>&1
+EG_T=""
+for i in $(seq 1 30); do
+  sleep 1
+  grep -q '^Status: Enabled' <<<"$(sudo pfctl -s info 2>/dev/null)" || continue
+  H_PFD="重新启用了，但日志里没有记录"
+  (( $(log_count 'pf 被关掉了') > n )) && { H_PFD="ok ${i}"; break; }
+done
+H_RULES=$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)
 # 关掉锁和全局断网：规则全部撤掉（只剩默认的「始终阻断 IPv6」不涉及，这里没开全局断网）
 cat > /tmp/eg.toml <<TOML
 whitelist = ["$WL"]
@@ -421,6 +523,7 @@ wait_for "not s.get('leak_lock') and not s.get('blocked')" 40 || fail "关掉防
 can_reach https://example.com && echo "OK：关掉锁后网络恢复" || fail "关掉锁后仍不能联网"
 [[ -z "$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)" ]] && echo "OK：关掉锁后锚点里没有规则" || fail "关掉锁后锚点里仍有规则"
 [[ -n "$EG_T" ]] && sudo pfctl -X "$EG_T" >/dev/null 2>&1
+EG_T=""
 # 每块网卡一段规则，内容一样：只打印 en0 那一段
 echo "$L_RULES" | grep ' on en0 '
 echo "规则共 $(echo "$L_RULES" | wc -l | tr -d ' ') 条"
@@ -438,8 +541,9 @@ echo "只开锁：名单内 1.1.1.1（退出码 耗时）${L_IN}；名单外 1.0
 # block return：程序立刻得到「连不上」，而不是一直等到超时（curl 的超时是 8 秒）
 [[ "${L_OUT#* }" -le 3 ]] && echo "OK：被拦的连接立即失败" || fail "被拦的连接等了 ${L_OUT#* } 秒才失败"
 [[ "$L_TUN" == passed* ]] && echo "OK：VPN 虚拟网卡上的流量不受锁影响" || fail "开锁后虚拟网卡上的流量被拦了：$L_TUN"
-echo "$L_RULES" | grep -q ' on en15 ' && echo "OK：还没插上的网卡（en15）也预先锁住" || fail "规则里没有预先锁住 en15"
-echo "$L_RULES" | grep -v ' on en[0-9]' | grep -q . && fail "只开锁时锚点里有不限定在物理网卡上的规则" || echo "OK：锁的规则全部限定在物理网卡上"
+grep -q ' on en15 ' <<<"$L_RULES" && echo "OK：还没插上的网卡（en15）也预先锁住" || fail "规则里没有预先锁住 en15"
+# 用 awk 一次读完再判断：pipefail 下 `grep … | grep -q` 找到后提前退出，前面的 grep 可能因 SIGPIPE 失败，把找到当成没找到
+awk 'NF && !/ on en[0-9]/ {bad = 1} END {exit !bad}' <<<"$L_RULES" && fail "只开锁时锚点里有不限定在物理网卡上的规则" || echo "OK：锁的规则全部限定在物理网卡上"
 [[ "$L_ROOT" != 0 ]] && echo "OK：没有放行账户时 root 的连接同样出不去" || fail "没有放行账户时 root 仍能连上名单外的地址"
 if [[ "$V6_BASE" == passed ]]; then
   [[ "$L_V6" == blocked ]] && echo "OK：物理网卡上的 IPv6 出站被拦住" || fail "开锁后 IPv6 的包仍从物理网卡出去了"
@@ -454,9 +558,9 @@ echo "$U_RULES" | head -8
 [[ "$U_NOBODY" != 0 ]] && echo "OK：放行 root 后 nobody（出口检测）的连接仍被锁住" || fail "放行 root 后 nobody 也能连上名单外的地址"
 [[ -n "$U_DNS_ROOT" ]] && echo "OK：放行 root 后 root 的 UDP 出得去" || fail "放行 root 后 root 的 UDP 仍被拦"
 [[ -z "$U_DNS_USER" ]] && echo "OK：放行 root 后当前用户的 UDP 仍被锁住" || fail "放行 root 后当前用户的 UDP 也出去了"
-echo "$U_RULES" | grep 'pass in' | grep -v -e 'proto tcp .*flags A/A' -e 'proto tcp .*flags R/R' | grep -q . \
+awk '/pass in/ && !/proto tcp .*flags A\/A/ && !/proto tcp .*flags R\/R/ {bad = 1} END {exit !bad}' <<<"$U_RULES" \
   && fail "按账户放行进来的规则里有会放进新连接的" || echo "OK：按账户放行进来的只有已有 TCP 连接的回包（带 ACK / RST），新连接进不来"
-echo "$U_RULES" | grep 'proto tcp' | grep -q 'keep state' && fail "按账户放行的 TCP 规则仍然记状态" || echo "OK：按账户放行的 TCP 不记状态"
+awk '/proto tcp/ && /keep state/ {bad = 1} END {exit !bad}' <<<"$U_RULES" && fail "按账户放行的 TCP 规则仍然记状态" || echo "OK：按账户放行的 TCP 不记状态"
 [[ "$U_STATES" == 0 ]] && echo "OK：root 的 TCP 连接在物理网卡上没有留下 pf 状态" || fail "root 的 TCP 连接留下了 ${U_STATES} 条 pf 状态"
 echo "建了虚拟网卡的程序：${U_OWNERS}；$(cat /tmp/eg-probe.out 2>/dev/null)"
 [[ "$U_OWNER" == 0 ]] && echo "OK：认出了建虚拟网卡的程序和它的账户（root）" || fail "没有认出建虚拟网卡的程序"
@@ -467,7 +571,16 @@ echo "锁 + 全局断网：名单内 1.1.1.1 ${B_IN}；全局断网的例外 1.0
 [[ "$B_OUT" != 0\ * ]] && echo "OK：全局断网的例外地址在物理网卡上不生效" || fail "锁 + 全局断网：全局断网的例外地址在物理网卡上仍能连"
 [[ -z "$B_DNS" ]] && echo "OK：全局断网放行的 DNS 在物理网卡上不生效" || fail "锁 + 全局断网：DNS 查询仍从物理网卡出去了"
 [[ "$B_TUN" == blocked* ]] && echo "OK：断网时虚拟网卡上的流量由全局断网拦住" || fail "锁 + 全局断网：虚拟网卡上的流量没有被拦：$B_TUN"
-echo "$B_RULES" | grep -q '^block drop out quick all' || fail "锁 + 全局断网：锚点里没有全局断网的规则"
+grep -q '^block drop out quick all' <<<"$B_RULES" || fail "锁 + 全局断网：锚点里没有全局断网的规则"
+sudo grep -E '本工具的 pf 规则不见了|pf 被关掉了' /Library/Logs/egress-guard.log | tail -2
+[[ "$H_FLUSH" == ok* ]] && echo "OK：本工具的 pf 规则被清掉后，自检 ${H_FLUSH#ok } 秒内重新装入并记了日志" \
+  || fail "清掉本工具的 pf 规则后：${H_FLUSH}"
+[[ "$H_PFD" == ok* ]] && echo "OK：pf 被关掉（pfctl -d）后，自检 ${H_PFD#ok } 秒内重新启用并记了日志" \
+  || fail "pfctl -d 之后：${H_PFD}"
+# pf 为规则里直接写的地址列表建的匿名表每次装入都换名字（__automatic_<十六进制>_N）：比较前去掉这部分
+pf_norm() { sed -E 's/__automatic_[0-9a-f]+_/__automatic_/g' <<<"$1"; }
+[[ "$(pf_norm "$H_RULES")" == "$(pf_norm "$B_RULES")" ]] && echo "OK：自检恢复后的规则与原来的一样" \
+  || fail "自检恢复后的规则与原来的不一样：$(diff <(pf_norm "$B_RULES") <(pf_norm "$H_RULES") | head -10)"
 
 step "新功能截图：连接记录、VPN 守护、IPv6、检查更新、自动泄露测试、系统通知"
 shot 13-events-light events 5
@@ -511,7 +624,7 @@ can_reach https://example.com && echo "OK：退出后网络恢复" || fail "退�
 [[ -z "$(sudo pfctl -a com.apple/egress-guard -s rules 2>/dev/null)" ]] || fail "退出后锚点里仍有规则"
 
 step "卸载"
-sudo "$CLI" service uninstall || fail "卸载失败"
+if sudo "$CLI" service uninstall; then SERVICE=0; else fail "卸载失败"; fi
 [[ ! -e /Library/LaunchDaemons/com.egressguard.daemon.plist ]] || fail "plist 未删除"
 can_reach https://example.com || fail "卸载后不能联网"
 

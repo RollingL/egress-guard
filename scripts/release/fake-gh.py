@@ -5,6 +5,8 @@
   fail: {"<方法> <路径前缀>": 状态码}   让匹配的请求失败
   corrupt_uploads: true                  上传后远端摘要与内容不符
   ref_race: "<sha>"                      创建标签时假装别人刚建好、指向这个提交
+  latest: <release id>                   现在的「最新发布」（releases/latest；没有时 404）。与 GitHub 一样，
+                                         草稿公开时默认成为最新，带 make_latest=false 时不变
 资产可以带 content（文本）：下载资产时返回它；没有 content 的资产无法下载（404）。
 """
 import hashlib
@@ -103,11 +105,23 @@ if rest == ["releases"] and method == "POST":
          "assets": []}
     st["releases"].append(r)
     out(r)
+if rest == ["releases", "latest"] and method == "GET":
+    for r in st["releases"]:
+        if r["id"] == st.get("latest"):
+            out({k: v for k, v in r.items() if k != "assets"})
+    fail(404, "Not Found")
 if len(rest) == 2 and rest[0] == "releases" and method == "GET":
     out({k: v for k, v in find_release(rest[1]).items() if k != "assets"})
 if len(rest) == 2 and rest[0] == "releases" and method == "PATCH":
     r = find_release(rest[1])
+    was_draft = r["draft"]
+    # GitHub 的 make_latest 是字符串（"true" / "false" / "legacy"），传成布尔值会被拒绝
+    make_latest = body.pop("make_latest", "true")
+    if make_latest not in ("true", "false", "legacy"):
+        fail(422, f"make_latest: {make_latest!r} is not one of true, false, legacy")
     r.update(body)
+    if was_draft and not r["draft"] and make_latest == "true":
+        st["latest"] = r["id"]
     out(r)
 if len(rest) == 3 and rest[0] == "releases" and rest[2] == "assets" and method == "GET":
     out(find_release(rest[1])["assets"])

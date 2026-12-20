@@ -12,7 +12,7 @@
 
 use std::ffi::c_void;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use ipnet::IpNet;
@@ -50,6 +50,18 @@ pub type WfpFirewall = Wfp<WinApi>;
 /// 打开的 WFP 动态会话。
 pub struct WinApi {
     engine: HANDLE,
+    /// 有已经开始、还没提交或回滚的事务。
+    in_txn: bool,
+}
+
+/// FwpmGetAppIdFromFileName0 取到的应用 ID，丢弃时用 FwpmFreeMemory0 释放。
+pub struct AppId(*mut FWP_BYTE_BLOB);
+
+impl Drop for AppId {
+    fn drop(&mut self) {
+        let mut p = self.0 as *mut c_void;
+        unsafe { FwpmFreeMemory0(&mut p) };
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -89,7 +101,7 @@ impl WinApi {
             },
             "FwpmEngineOpen0",
         )?;
-        let api = Self { engine };
+        let api = Self { engine, in_txn: false };
 
         // 两个子层都用很高的权重；谁先谁后不影响结果（任何一个子层阻断，连接就被阻断）
         for (key, name, weight) in
@@ -111,7 +123,7 @@ impl WinApi {
     }
 
     /// 添加一个过滤器。权限阻断会清除动作权限，低优先级子层的放行无法覆盖。
-    fn add_raw(&self, sub: Sub, layer: &Layer, f: &Filter<'_>, conds: &mut [FWPM_FILTER_CONDITION0]) -> Result<u64> {
+    fn add_raw(&self, sub: Sub, layer: &Layer, f: &Filter<'_, AppId>, conds: &mut [FWPM_FILTER_CONDITION0]) -> Result<u64> {
         let what = f.describe();
         let permit = f.permit();
         let lock = sub == Sub::Lock;
@@ -140,19 +152,37 @@ impl WinApi {
 }
 
 impl Api for WinApi {
+    type AppId = AppId;
+
     fn begin(&mut self) -> Result<()> {
-        check(unsafe { FwpmTransactionBegin0(self.engine, 0) }, "FwpmTransactionBegin0")
+        check(unsafe { FwpmTransactionBegin0(self.engine, 0) }, "FwpmTransactionBegin0")?;
+        self.in_txn = true;
+        Ok(())
     }
 
     fn commit(&mut self) -> Result<()> {
-        check(unsafe { FwpmTransactionCommit0(self.engine) }, "FwpmTransactionCommit0")
+        // 提交失败时事务还开着，由调用方回滚（abort）
+        check(unsafe { FwpmTransactionCommit0(self.engine) }, "FwpmTransactionCommit0")?;
+        self.in_txn = false;
+        Ok(())
     }
 
     fn abort(&mut self) {
         unsafe { FwpmTransactionAbort0(self.engine) };
+        self.in_txn = false;
     }
 
-    fn add(&mut self, sub: Sub, layer: &Layer, f: &Filter<'_>) -> Result<u64> {
+    fn app_id(&self, p: &Path) -> Result<AppId> {
+        let path_w = wide(&p.to_string_lossy());
+        let mut blob: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
+        check(
+            unsafe { FwpmGetAppIdFromFileName0(PCWSTR(path_w.as_ptr()), &mut blob) },
+            &format!("FwpmGetAppIdFromFileName0({})", p.display()),
+        )?;
+        Ok(AppId(blob))
+    }
+
+    fn add(&mut self, sub: Sub, layer: &Layer, f: &Filter<'_, AppId>) -> Result<u64> {
         match f {
             Filter::Loopback => self.add_raw(sub, layer, f, &mut [cond_flags(FWP_CONDITION_FLAG_IS_LOOPBACK)]),
             Filter::Dhcp { client, server } => self.add_raw(
@@ -219,25 +249,17 @@ impl Api for WinApi {
                 self.add_raw(sub, layer, f, &mut c)
             }
             Filter::BlockAll => self.add_raw(sub, layer, f, &mut []),
-            Filter::App { path, .. } => {
-                let path_w = wide(&path.to_string_lossy());
-                let mut app_id: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
-                check(
-                    unsafe { FwpmGetAppIdFromFileName0(PCWSTR(path_w.as_ptr()), &mut app_id) },
-                    &format!("FwpmGetAppIdFromFileName0({})", path.display()),
-                )?;
+            // 应用 ID 在事务开始之前取好（见 app_id），各层共用，由调用方释放
+            Filter::App { id, .. } => {
                 let mut cond = [FWPM_FILTER_CONDITION0 {
                     fieldKey: FWPM_CONDITION_ALE_APP_ID,
                     matchType: FWP_MATCH_EQUAL,
                     conditionValue: FWP_CONDITION_VALUE0 {
                         r#type: FWP_BYTE_BLOB_TYPE,
-                        Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: app_id },
+                        Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: id.0 },
                     },
                 }];
-                let r = self.add_raw(sub, layer, f, &mut cond);
-                let mut p = app_id as *mut c_void;
-                unsafe { FwpmFreeMemory0(&mut p) };
-                r
+                self.add_raw(sub, layer, f, &mut cond)
             }
         }
     }
@@ -265,6 +287,16 @@ impl Api for WinApi {
 
 impl Drop for WinApi {
     fn drop(&mut self) {
+        // 引擎 panic 展开时不关闭会话：阻断规则、防泄露锁留在 WFP 里继续生效（与 macOS 的 pf、网络扩展一样），
+        // 动态会话到进程退出时才由系统清理。只回滚 panic 时还没提交的事务：已提交的规则不受影响，
+        // 否则它一直占着 WFP 的事务，其他程序（包括系统防火墙）都改不了规则
+        if std::thread::panicking() {
+            if self.in_txn {
+                unsafe { FwpmTransactionAbort0(self.engine) };
+            }
+            log::error!("引擎异常退出，WFP 阻断规则保持不变（程序退出时由系统移除）");
+            return;
+        }
         // 关闭动态会话后，系统自动删除本会话的全部子层与过滤器
         unsafe { FwpmEngineClose0(self.engine) };
         log::info!("WFP 会话已关闭，所有阻断规则已移除");

@@ -1,6 +1,6 @@
 [package]
 name = "egress-guard"
-version = "0.9.19"
+version = "0.9.20"
 edition = "2021"
 description = "根据本机公网出口 IP 判断是否阻断选中应用（Windows：WFP；macOS：网络扩展）或全部网络（Windows：WFP；macOS：pf）的连接"
 
@@ -61,6 +61,8 @@ windows = { version = "0.62", features = [
     "Win32_System_TaskScheduler",
     "Win32_System_Variant",
     "Win32_System_Threading",
+    # 界面：只读映射系统字体文件（不复制进内存）
+    "Win32_System_Memory",
     "Win32_System_Diagnostics_ToolHelp",
     # 子进程识别：一次系统调用取到全部进程的父 PID 与创建时间
     "Wdk_System_SystemInformation",

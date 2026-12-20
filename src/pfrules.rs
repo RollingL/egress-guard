@@ -30,6 +30,9 @@ pub const PROBE_USER: &str = "nobody";
 ///
 /// `probe`：这份规则只是从「始终阻断 IPv6」改为「检测 IPv6 出口」后的过渡保留，要放行本工具的出口检测
 /// （与全局断网相同，按检测子进程的用户放行 TCP），否则 IPv6 出口永远验证不了。
+///
+/// 放行期间出去的 IPv6 立即拒绝（`block return`）而不是丢弃：程序马上得到「连不上」，改用 IPv4，
+/// 不会每个连接都先等 IPv6 超时（先连 IPv6、不并行尝试的程序会因此慢上好几秒）。
 pub fn render_v6(policy: &BlockAllPolicy, probe: bool) -> String {
     let mut s = String::from("# egress-guard：始终阻断 IPv6\n");
     let mut line = |l: &str| {
@@ -61,7 +64,7 @@ pub fn render_v6(policy: &BlockAllPolicy, probe: bool) -> String {
         line(&format!("pass out quick inet6 from any to {{ {list} }} no state"));
         line(&format!("pass in quick inet6 from {{ {list} }} to any no state"));
     }
-    line("block drop out quick inet6 all");
+    line("block return out quick inet6 all");
     line("block drop in quick inet6 all");
     s
 }
@@ -261,6 +264,15 @@ pub fn parse_token(output: &str) -> Option<String> {
     })
 }
 
+/// `pfctl -s info` 的输出里 pf 是不是开着（"Status: Enabled for …" / "Status: Disabled for …"）；看不出来时为 None。
+pub fn pf_enabled(info: &str) -> Option<bool> {
+    info.lines().find_map(|l| match l.trim_start().strip_prefix("Status:")?.split_whitespace().next()? {
+        "Enabled" => Some(true),
+        "Disabled" => Some(false),
+        _ => None,
+    })
+}
+
 /// 主规则集（`pfctl -sr` 的输出）是否会评估 `com.apple/*` 子锚点。
 pub fn has_apple_anchor(main_rules: &str) -> bool {
     main_rules.lines().any(|l| {
@@ -344,7 +356,8 @@ mod tests {
         assert!(!text.contains("198.51.100.7") && !text.contains("192.168.0.0/16"));
         assert!(text.contains("{ fe80::/10, fc00::/7, ff00::/8, 2001:db8::/32 }"), "{text}");
         assert!(text.contains("neighbrsol"));
-        assert_eq!(lines[lines.len() - 2], "block drop out quick inet6 all");
+        // 出去的立即拒绝（程序马上改用 IPv4），进来的丢弃
+        assert_eq!(lines[lines.len() - 2], "block return out quick inet6 all");
         assert_eq!(lines[lines.len() - 1], "block drop in quick inet6 all");
         let strict = render_v6(&BlockAllPolicy::default(), false);
         assert!(!strict.contains("port 53") && !strict.contains("fe80::/10"));
@@ -353,7 +366,7 @@ mod tests {
         let probe = render_v6(&BlockAllPolicy::default(), true);
         assert!(probe.contains("pass out quick inet6 proto tcp from any to any user nobody flags S/SA keep state"), "{probe}");
         let lines: Vec<&str> = probe.lines().collect();
-        assert_eq!(lines[lines.len() - 2], "block drop out quick inet6 all");
+        assert_eq!(lines[lines.len() - 2], "block return out quick inet6 all");
     }
 
     fn names(v: &[&str]) -> Vec<String> {
@@ -529,6 +542,17 @@ mod tests {
         let main = "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n";
         assert!(has_apple_anchor(main));
         assert!(!has_apple_anchor("scrub-anchor \"com.apple/*\" all fragment reassemble\n"));
+    }
+
+    #[test]
+    fn pf_status_from_info() {
+        let on = "No ALTQ support in kernel\nALTQ related functions disabled\nStatus: Enabled for 0 days 00:12:05           Debug: Urgent\n\nState Table                          Total             Rate\n  current entries                        3\n";
+        assert_eq!(pf_enabled(on), Some(true));
+        let off = "Status: Disabled for 0 days 00:00:04          Debug: Urgent\n";
+        assert_eq!(pf_enabled(off), Some(false));
+        // 看不出来（输出格式变了、读失败）：不当作关着
+        assert_eq!(pf_enabled("No ALTQ support in kernel\n"), None);
+        assert_eq!(pf_enabled(""), None);
     }
 
     #[test]

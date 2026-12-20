@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 用假 gh（fake-gh.py）测试 publish.sh 的各种情况：新建、续传、已公开、冲突草稿、标签冲突与并发、
-# 鉴权失败、远端摘要不符、缺少安装包。失败的情况必须保持未公开，正常重跑只产生一个 Release。
+# 鉴权失败、远端摘要不符、缺少安装包、是否标为最新发布。失败的情况必须保持未公开，正常重跑只产生一个 Release。
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=$(mktemp -d)
@@ -24,10 +24,10 @@ check() {
   local rc=0
   run || rc=$?
   if [[ "$expect" == ok && $rc -ne 0 ]] || [[ "$expect" == fail && $rc -eq 0 ]]; then
-    echo "FAIL $name：退出码 $rc"; cat "$WORK/out"; failed=1; return
+    echo "FAIL ${name}：退出码 $rc"; cat "$WORK/out"; failed=1; return
   fi
   if [[ "$(state "$cond")" != true ]]; then
-    echo "FAIL $name：状态不符（$cond）"; cat "$WORK/out"; jq . "$FAKE_GH_STATE"; failed=1; return
+    echo "FAIL ${name}：状态不符（${cond}）"; cat "$WORK/out"; jq . "$FAKE_GH_STATE"; failed=1; return
   fi
   echo "ok   $name"
 }
@@ -35,7 +35,7 @@ published_once='([.releases[] | select(.tag_name == "v'$V'" and .draft == false)
 none_public='([.releases[] | select(.draft == false)] | length == 0)'
 
 echo '{}' >"$FAKE_GH_STATE"
-check "全新发布" ok "$published_once"
+check "全新发布" ok "$published_once and .latest == .releases[0].id"
 
 # 再跑一次：已公开，跳过，不新建
 check "同版本已公开时跳过" ok "$published_once and (([.calls[] | select(startswith(\"POST\"))] | length == 4))"
@@ -108,6 +108,19 @@ echo '{"fail": {"PATCH repos/owner/repo/releases": 500}}' >"$FAKE_GH_STATE"
 check "公开失败时保持草稿" fail "$none_public and (.releases | length == 1)"
 jq 'del(.fail)' "$FAKE_GH_STATE" >"$WORK/s" && mv "$WORK/s" "$FAKE_GH_STATE"
 check "公开失败后重跑" ok "$published_once"
+
+# 最新发布：已经有更新的版本（1.2.10 高于 1.2.3，按字符串比较则相反）时只公开、不标为最新；
+# 现在的最新发布更旧时标为最新；查询出错时保持草稿
+ours_public='([.releases[] | select(.tag_name == "v'$V'" and .draft == false)] | length == 1)'
+ours_id='([.releases[] | select(.tag_name == "v'$V'")][0].id)'
+jq -n '{releases: [{id: 50, tag_name: "v1.2.10", target_commitish: "x", name: "x", body: "", draft: false, assets: []}], latest: 50}' >"$FAKE_GH_STATE"
+check "已有更新的版本时不标为最新" ok "$ours_public and .latest == 50"
+jq -n '{releases: [{id: 50, tag_name: "v1.2.2", target_commitish: "x", name: "x", body: "", draft: false, assets: []}], latest: 50}' >"$FAKE_GH_STATE"
+check "比现在的最新发布新时标为最新" ok "$ours_public and .latest == $ours_id"
+echo '{"fail": {"GET repos/owner/repo/releases/latest": 500}}' >"$FAKE_GH_STATE"
+check "查询最新发布失败时不公开" fail "$none_public and (.releases | length == 1)"
+jq 'del(.fail)' "$FAKE_GH_STATE" >"$WORK/s" && mv "$WORK/s" "$FAKE_GH_STATE"
+check "查询最新发布恢复后重跑" ok "$published_once and .latest == .releases[0].id"
 
 # 缺少安装包
 rm "$WORK/dist/egress-guard-v$V-macos.zip"

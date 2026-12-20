@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -203,6 +203,80 @@ fn is_direct(key: &str, roots: &Roots) -> bool {
     roots.contains(key)
 }
 
+/// 最近几次扫描里见到的目标进程和已归属到受控应用的后代进程：PID → 创建时间、所属受控应用。
+///
+/// 父进程在识别线程看到子进程之前就退出时（启动器启动游戏后马上退出、批处理或 PowerShell 包装、
+/// 已识别程序启动工作进程后退出），子进程的祖先链在快照里断开。Windows 上孤儿进程仍保留原来的父 PID，
+/// 靠这里记住的父进程接上；macOS 上孤儿进程的父进程会变成 launchd（PID 1），用不到这里。
+/// 父进程只活了不到一个扫描间隔、一次也没被看到时仍然接不上。
+#[derive(Default)]
+pub struct Tainted {
+    procs: HashMap<u32, TaintedProc>,
+    /// 已经做过的扫描次数。
+    scans: u64,
+}
+
+struct TaintedProc {
+    created: u64,
+    roots: Roots,
+    /// 最后一次作为目标或已归属的后代出现在快照里的扫描。
+    seen: u64,
+    /// 之后快照里同一 PID 的另一个进程（PID 已被复用）最早的创建时间：这个进程在那之前已经退出，
+    /// 那之后创建的进程不会是它的子进程。
+    reused: Option<u64>,
+    /// 第一次不在快照里时，那次快照里最晚的创建时间。它的子进程都在它退出前创建，还活着的都在那次快照里，
+    /// 所以都不晚于这个时间；更晚创建的是复用了这个 PID、又在两次扫描之间退出的进程的子进程。
+    gone: Option<u64>,
+}
+
+/// 进程退出后还记住它几次扫描（约 6 秒）。
+const TAINT_SCANS: u64 = 3;
+
+impl Tainted {
+    pub fn is_empty(&self) -> bool {
+        self.procs.is_empty()
+    }
+
+    /// 快照里已经没有（或 PID 已被复用）的父进程 `ppid`：最近见过、而且不晚于子进程创建时，返回它所属的受控应用。
+    fn parent(&self, ppid: u32, child_created: u64) -> Option<&Roots> {
+        let t = self.procs.get(&ppid)?;
+        (t.created <= child_created
+            && t.reused.is_none_or(|r| child_created < r)
+            && t.gone.is_none_or(|g| child_created <= g))
+            .then_some(&t.roots)
+    }
+
+    /// 记下这次扫描的结果（`roots[i]`：第 i 个进程是目标或已归属的后代时，它所属的受控应用），
+    /// 忘掉几次扫描都没再见到的。
+    fn update(&mut self, procs: &[ProcEntry], roots: Vec<Option<Roots>>) {
+        self.scans += 1;
+        for (p, roots) in procs.iter().zip(roots) {
+            match roots {
+                // 创建时间未知的无法排除 PID 复用，不记
+                Some(roots) if p.created != 0 => {
+                    let t = TaintedProc { created: p.created, roots, seen: self.scans, reused: None, gone: None };
+                    self.procs.insert(p.pid, t);
+                }
+                _ => {
+                    if let Some(t) = self.procs.get_mut(&p.pid).filter(|t| t.created != p.created) {
+                        t.reused = Some(t.reused.map_or(p.created, |r| r.min(p.created)));
+                    }
+                }
+            }
+        }
+        let scans = self.scans;
+        self.procs.retain(|_, t| scans - t.seen < TAINT_SCANS);
+        // 这次快照里没有的（已经退出）：记下这次快照里最晚的创建时间（见 `TaintedProc::gone`）
+        let present: HashSet<(u32, u64)> = procs.iter().map(|p| (p.pid, p.created)).collect();
+        let newest = procs.iter().map(|p| p.created).max();
+        for (pid, t) in &mut self.procs {
+            if t.gone.is_none() && !present.contains(&(*pid, t.created)) {
+                t.gone = newest;
+            }
+        }
+    }
+}
+
 /// 找出所有“祖先链上有目标进程”的进程，以及最近那个目标祖先所属的受控应用。
 /// `targets`：目标程序的规范路径 → 它所属的受控应用（规范路径）。
 ///
@@ -210,16 +284,26 @@ fn is_direct(key: &str, roots: &Roots) -> bool {
 /// 它可能这次是被另一个受控应用启动的，需要补记这个来源。
 /// 祖先链经过一个不是目标的浏览器（待确认或已忽略）时断开：浏览器自己的辅助进程、
 /// 从浏览器里打开的程序都不属于受控应用。
+/// 父进程已经不在快照里（或 PID 已被复用）时，看 `recent` 里记住的最近几次扫描见过的目标和后代；
+/// 这次的目标进程和找到的后代也记进去。
 /// 返回 (进程下标, 所属受控应用)。
-pub fn descendants_of_targets(procs: &[ProcEntry], targets: &HashMap<String, Roots>) -> Vec<(usize, Roots)> {
+pub fn descendants_of_targets(
+    procs: &[ProcEntry],
+    targets: &HashMap<String, Roots>,
+    recent: &mut Tainted,
+) -> Vec<(usize, Roots)> {
     let by_pid: HashMap<u32, usize> = procs.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
     // 每个进程只规范化一次路径（祖先链会反复经过同一个进程）
     let hits: Vec<Option<(&String, &Roots)>> = procs
         .iter()
         .map(|p| if p.path.is_empty() { None } else { lookup_target(&normalize(&p.path), targets) })
         .collect();
-    let target_of = |p: &ProcEntry| by_pid.get(&p.pid).and_then(|&i| hits[i]);
-    let browser_at = |i: usize| !procs[i].path.is_empty() && is_browser(&normalize(&procs[i].path));
+    // 是不是浏览器：同上，祖先链反复经过同一个进程时只判断一次
+    let browser: Vec<std::cell::OnceCell<bool>> = procs.iter().map(|_| std::cell::OnceCell::new()).collect();
+    let browser_at =
+        |i: usize| *browser[i].get_or_init(|| !procs[i].path.is_empty() && is_browser(&normalize(&procs[i].path)));
+    // 记住的进程只归属到还在配置里的受控应用（设置可能刚改过）
+    let active: HashSet<&String> = targets.values().flatten().collect();
     let mut out = Vec::new();
     for (i, p) in procs.iter().enumerate() {
         if p.pid <= 4 || hits[i].is_some_and(|(k, r)| is_direct(k, r)) {
@@ -227,27 +311,44 @@ pub fn descendants_of_targets(procs: &[ProcEntry], targets: &HashMap<String, Roo
         }
         let mut cur = p;
         for _ in 0..32 {
-            let Some(&pi) = by_pid.get(&cur.ppid) else { break };
-            let parent = &procs[pi];
-            // 创建时间未知（0）时无法排除 PID 复用，保守起见断开链条；
-            // 父进程比子进程晚创建，说明父 PID 已被复用，同样断开。
-            if parent.pid == cur.pid
-                || parent.created == 0
-                || cur.created == 0
-                || parent.created > cur.created
-            {
+            // 创建时间未知（0）时无法排除 PID 复用，保守起见断开链条
+            if cur.created == 0 || cur.ppid == cur.pid {
                 break;
             }
-            if let Some((_, roots)) = target_of(parent) {
-                out.push((i, roots.clone()));
-                break;
+            match by_pid.get(&cur.ppid).map(|&pi| (pi, &procs[pi])) {
+                // 父进程还在。比子进程晚创建的不是父进程（父 PID 已被复用），按已经退出处理
+                Some((pi, parent)) if parent.created != 0 && parent.created <= cur.created => {
+                    if let Some((_, roots)) = hits[pi] {
+                        out.push((i, roots.clone()));
+                        break;
+                    }
+                    if browser_at(pi) {
+                        break;
+                    }
+                    cur = parent;
+                }
+                Some((_, parent)) if parent.created == 0 => break,
+                // 父进程已经退出（Windows 上孤儿进程保留原来的父 PID）：最近见过的目标或后代也算
+                _ => {
+                    if let Some(r) = recent.parent(cur.ppid, cur.created) {
+                        let roots: Roots = r.iter().filter(|r| active.contains(r)).cloned().collect();
+                        if !roots.is_empty() {
+                            out.push((i, roots));
+                        }
+                    }
+                    break;
+                }
             }
-            if browser_at(pi) {
-                break;
-            }
-            cur = parent;
         }
     }
+    // 记下这次的目标进程和找到的后代。不是目标的浏览器不记：经过它的祖先链要断开
+    let mut tainted: Vec<Option<Roots>> = hits.iter().map(|h| h.map(|(_, r)| r.clone())).collect();
+    for (i, roots) in &out {
+        if tainted[*i].is_none() && !browser_at(*i) {
+            tainted[*i] = Some(roots.clone());
+        }
+    }
+    recent.update(procs, tainted);
     out
 }
 
@@ -418,37 +519,79 @@ pub struct Found {
 /// 子程序只要还有一个所属应用在配置里就继续生效；全部移出配置后不再生效。
 ///
 /// 用户确认要阻断的浏览器记为 `#confirmed<TAB>规范路径`：旧版本把它当注释跳过（照旧直接阻断浏览器）。
+///
+/// 改动先记在内存里，由 [`Learned::flush`] 一次写入（识别线程每轮扫描最多写一次）。
 pub struct Learned {
     file: Option<PathBuf>,
     /// 规范路径 → (原始路径, 所属受控应用的规范路径)
     map: BTreeMap<String, (PathBuf, Roots)>,
     /// 用户确认要阻断的浏览器（规范路径）。
     confirmed: BTreeSet<String>,
+    /// 有改动还没写入文件。
+    dirty: bool,
+    /// 文件在、但读不出来（不是「不存在」）：先不写入，免得用不全的记录把它覆盖掉；之后再试着读（[`Learned::retry_read`]）。
+    unread: bool,
+    /// 上一次写文件失败了：之后每一轮重试（只在第一次失败时警告），写成功时说一声。
+    save_failed: bool,
 }
 
 const CONFIRMED_PREFIX: &str = "#confirmed\t";
 
 impl Learned {
     pub fn load(file: Option<PathBuf>) -> Self {
-        let mut map = BTreeMap::new();
-        let mut confirmed = BTreeSet::new();
-        if let Some(text) = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
-            for line in text.lines() {
-                if let Some(p) = line.strip_prefix(CONFIRMED_PREFIX) {
-                    confirmed.insert(normalize(p.trim()));
-                }
-            }
-            for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-                // 没有所属应用的旧格式记录直接丢弃
-                if let Some((child, root)) = line.split_once('\t') {
-                    map.entry(normalize(child.trim()))
-                        .or_insert_with(|| (PathBuf::from(child.trim()), Roots::new()))
-                        .1
-                        .insert(normalize(root.trim()));
-                }
+        let mut me =
+            Self { file, map: BTreeMap::new(), confirmed: BTreeSet::new(), dirty: false, unread: false, save_failed: false };
+        if let Err(e) = me.read_file() {
+            me.unread = true;
+            if let Some(f) = &me.file {
+                log::warn!("无法读取子进程记录 {}: {e}；先不写入这个文件（免得覆盖原有的记录），稍后再试", f.display());
             }
         }
-        Self { file, map, confirmed }
+        me
+    }
+
+    /// 读入文件里的记录，与内存里的合并。文件不存在不算出错。
+    fn read_file(&mut self) -> std::io::Result<()> {
+        let Some(f) = &self.file else { return Ok(()) };
+        let bytes = match std::fs::read(f) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        // 逐行解析：手工用其他编码（GBK 等）编辑过、有字节不是 UTF-8 时，只影响那几行，其余的记录照常读入
+        let text = String::from_utf8_lossy(&bytes);
+        if matches!(text, std::borrow::Cow::Owned(_)) {
+            log::warn!("子进程记录 {} 里有不是 UTF-8 的内容（可能用其他编码编辑过），这几行的路径无法识别", f.display());
+        }
+        for line in text.lines() {
+            if let Some(p) = line.strip_prefix(CONFIRMED_PREFIX) {
+                self.confirmed.insert(normalize(p.trim()));
+                continue;
+            }
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            // 没有所属应用的旧格式记录直接丢弃
+            if let Some((child, root)) = line.split_once('\t') {
+                self.map
+                    .entry(normalize(child.trim()))
+                    .or_insert_with(|| (PathBuf::from(child.trim()), Roots::new()))
+                    .1
+                    .insert(normalize(root.trim()));
+            }
+        }
+        Ok(())
+    }
+
+    /// 之前读不出来的文件再读一次：读到了就与内存里的记录合并，之后照常写入。
+    pub fn retry_read(&mut self) {
+        if self.unread && self.read_file().is_ok() {
+            self.unread = false;
+            if let Some(f) = &self.file {
+                log::info!("已读取子进程记录 {}", f.display());
+            }
+        }
     }
 
     /// 用户确认阻断这个浏览器，返回是否是新的确认。
@@ -456,7 +599,7 @@ impl Learned {
         if !self.confirmed.insert(normalize_path(path)) {
             return false;
         }
-        self.save();
+        self.dirty = true;
         true
     }
 
@@ -467,14 +610,16 @@ impl Learned {
         if !entry.1.insert(root_norm.to_owned()) {
             return false;
         }
-        self.save();
+        self.dirty = true;
         true
     }
 
     pub fn clear(&mut self) {
         self.map.clear();
         self.confirmed.clear();
-        self.save();
+        // 用户要清空：文件里原有的记录都不要了，读不出来也照样覆盖
+        self.unread = false;
+        self.dirty = true;
     }
 
     /// (规范路径, 原始路径, 所属受控应用的规范路径)
@@ -482,8 +627,17 @@ impl Learned {
         self.map.iter().map(|(k, (p, r))| (k, p, r))
     }
 
-    fn save(&self) {
-        let Some(f) = &self.file else { return };
+    /// 有改动时写入文件（整个文件重写并同步到磁盘）。文件读不出来时先不写，等读到以后合并再写；
+    /// 写失败时留着改动，下一轮再写。
+    pub fn flush(&mut self) {
+        if self.dirty && !self.unread {
+            self.dirty = !self.save();
+        }
+    }
+
+    /// 写入文件，返回是否成功（没有文件时算成功）。
+    fn save(&mut self) -> bool {
+        let Some(f) = &self.file else { return true };
         let mut text = String::from("# egress-guard 自动识别的子进程程序：子程序路径<TAB>所属受控应用（可删除此文件以清空）\n");
         for (p, roots) in self.map.values() {
             for root in roots {
@@ -494,8 +648,21 @@ impl Learned {
             text.push_str(&format!("{CONFIRMED_PREFIX}{c}\n"));
         }
         // 原子替换：写到一半崩溃不会留下截断的记录
-        if let Err(e) = crate::config::write_atomic(f, text.as_bytes(), None) {
-            log::warn!("无法保存子进程记录 {}: {e}", f.display());
+        match crate::config::write_atomic(f, text.as_bytes(), None) {
+            Ok(()) => {
+                if std::mem::take(&mut self.save_failed) {
+                    log::info!("子进程记录已保存到 {}", f.display());
+                }
+                true
+            }
+            Err(e) => {
+                if std::mem::replace(&mut self.save_failed, true) {
+                    log::debug!("仍然无法保存子进程记录 {}: {e}", f.display());
+                } else {
+                    log::warn!("无法保存子进程记录 {}: {e}；之后每一轮重试", f.display());
+                }
+                false
+            }
         }
     }
 }
@@ -668,20 +835,23 @@ fn any_target_running(procs: &[ProcEntry], targets: &HashMap<String, Roots>) -> 
 }
 
 /// 根据一次进程快照记下受控应用（及已识别程序）启动的子程序和它们的来源。
-/// 返回是否有目标进程正在运行（没有时不必找后代）。
+/// `recent`：最近几次扫描见过的目标和后代（父进程已经退出的子进程靠它归属）。
+/// 返回是否找了后代：没有目标进程在运行、最近也没见过目标和后代时不必找。
 fn learn_children(
     s: &WatchSettings,
     learned: &mut Learned,
     dir_exes: &[(PathBuf, Roots)],
     procs: &[ProcEntry],
     system_dirs: &[String],
+    recent: &mut Tainted,
 ) -> bool {
     let t = targets(s, learned, dir_exes);
-    if !any_target_running(procs, &t) {
+    // 目标进程刚刚退出时还要找：它启动的子进程可能这次才第一次出现
+    if recent.is_empty() && !any_target_running(procs, &t) {
         return false;
     }
     let excluded: HashSet<String> = s.exclude.iter().map(|p| normalize_path(p)).collect();
-    for (i, roots) in descendants_of_targets(procs, &t) {
+    for (i, roots) in descendants_of_targets(procs, &t, recent) {
         let p = &procs[i];
         if p.path.is_empty() {
             continue;
@@ -719,6 +889,7 @@ fn run(
     tx: Sender<Event>,
 ) {
     let mut learned = Learned::load(learned_file);
+    let mut recent = Tainted::default();
     let mut dir_exes: Vec<(PathBuf, Roots)> = Vec::new();
     // 目录结果对应的设置版本、上一轮核对完成的时刻、正在分批进行的这一轮核对
     let mut scanned_version: Option<u64> = None;
@@ -731,19 +902,24 @@ fn run(
         if Arc::strong_count(&settings) == 1 {
             return;
         }
-        let s = {
-            let mut g = settings.lock().unwrap();
-            if std::mem::take(&mut g.clear_learned) {
-                learned.clear();
-                log::info!("已清空子进程识别记录");
-            }
-            for p in std::mem::take(&mut g.confirm) {
-                if learned.confirm(&p) {
-                    log::info!("用户确认阻断浏览器: {}", p.display());
-                }
-            }
-            g.clone()
+        // 只在锁里取走引擎转来的请求（清空记录、确认浏览器），锁外处理：引擎处理配置和请求时也要拿这把锁
+        let (s, clear, confirm) = {
+            let mut g = settings.lock().unwrap_or_else(PoisonError::into_inner);
+            let clear = std::mem::take(&mut g.clear_learned);
+            let confirm = std::mem::take(&mut g.confirm);
+            (g.clone(), clear, confirm)
         };
+        if clear {
+            learned.clear();
+            recent = Tainted::default();
+            log::info!("已清空子进程识别记录");
+        }
+        for p in confirm {
+            if learned.confirm(&p) {
+                log::info!("用户确认阻断浏览器: {}", p.display());
+            }
+        }
+        learned.retry_read();
 
         // 第一次和设置变了时一次扫完（与以前一样立即生效）；之后每 DIR_RESCAN 完整核对一轮，
         // 分批进行，整轮完成后才替换旧结果
@@ -764,16 +940,23 @@ fn run(
 
         // 子进程识别
         if s.mode == ChildMode::Tree && !s.apps.is_empty() {
-            learn_children(&s, &mut learned, &dir_exes, &snapshot(), &system_dirs);
+            learn_children(&s, &mut learned, &dir_exes, &snapshot(), &system_dirs, &mut recent);
+        } else {
+            // 不识别期间看不到进程的变化，之前记住的进程不再可信
+            recent = Tainted::default();
         }
 
         let found = collect(&s, &learned, &dir_exes);
         if last_sent.as_ref() != Some(&found) {
             if tx.send(Event::ExtraApps(found.clone())).is_err() {
+                learned.flush();
                 return; // 引擎已退出
             }
             last_sent = Some(found);
         }
+        // 先让引擎按新结果阻断，再写文件：写文件要整个重写并同步到磁盘（还可能等杀毒软件扫描），
+        // 一轮识别到几个新程序也只写一次
+        learned.flush();
 
         std::thread::sleep(POLL);
     }
@@ -799,7 +982,7 @@ mod tests {
         ];
         let root = normalize(r"C:\Apps\Foo\foo.exe");
         let targets: HashMap<String, Roots> = [(root.clone(), [root.clone()].into())].into();
-        let found = descendants_of_targets(&procs, &targets);
+        let found = descendants_of_targets(&procs, &targets, &mut Tainted::default());
         let mut pids: Vec<u32> = found.iter().map(|(i, _)| procs[*i].pid).collect();
         pids.sort();
         // 500 路径未知，但创建时间已知，可作为中间节点
@@ -820,7 +1003,7 @@ mod tests {
         let targets: HashMap<String, Roots> = [(root.clone(), [root.clone()].into())].into();
         assert_eq!(lookup_target(&normalize(&procs[1].path), &targets).map(|(k, _)| k), Some(&root));
         assert_eq!(lookup_target(&normalize(&procs[3].path), &targets), None);
-        let found = descendants_of_targets(&procs, &targets);
+        let found = descendants_of_targets(&procs, &targets, &mut Tainted::default());
         let pids: Vec<u32> = found.iter().map(|(i, _)| procs[*i].pid).collect();
         assert_eq!(pids, vec![300]);
     }
@@ -831,10 +1014,160 @@ mod tests {
         let procs = vec![p(100, 1, 99, r"C:\Apps\Foo\foo.exe"), p(200, 100, 20, r"C:\Other\x.exe")];
         let root = normalize(r"C:\Apps\Foo\foo.exe");
         let targets: HashMap<String, Roots> = [(root.clone(), [root].into())].into();
-        assert!(descendants_of_targets(&procs, &targets).is_empty());
+        assert!(descendants_of_targets(&procs, &targets, &mut Tainted::default()).is_empty());
         // 父进程创建时间未知时，也不认定父子关系
         let procs = vec![p(100, 1, 0, r"C:\Apps\Foo\foo.exe"), p(200, 100, 20, r"C:\Other\x.exe")];
-        assert!(descendants_of_targets(&procs, &targets).is_empty());
+        assert!(descendants_of_targets(&procs, &targets, &mut Tainted::default()).is_empty());
+    }
+
+    fn pids(found: &[(usize, Roots)], procs: &[ProcEntry]) -> Vec<u32> {
+        found.iter().map(|(i, _)| procs[*i].pid).collect()
+    }
+
+    /// 父进程已经退出（启动器启动游戏后马上退出、包装脚本、已识别程序启动工作进程后退出）：
+    /// 用最近几次扫描见过的目标和后代接上祖先链（Windows 上孤儿进程保留原来的父 PID）。
+    #[test]
+    fn exited_parents_are_remembered() {
+        let launcher = r"C:\Games\Launcher\launcher.exe";
+        let root = normalize(launcher);
+        let targets: HashMap<String, Roots> = [(root.clone(), [root.clone()].into())].into();
+
+        // 启动器启动游戏后马上退出：下一次扫描只看到游戏
+        let mut recent = Tainted::default();
+        let s1 = vec![p(100, 1, 10, launcher), p(900, 1, 5, r"C:\Other\x.exe")];
+        assert!(descendants_of_targets(&s1, &targets, &mut recent).is_empty());
+        let s2 = vec![p(200, 100, 20, r"D:\Game\game.exe"), p(900, 1, 5, r"C:\Other\x.exe")];
+        let found = descendants_of_targets(&s2, &targets, &mut recent);
+        assert_eq!(pids(&found, &s2), vec![200]);
+        assert_eq!(found[0].1, Roots::from([root.clone()]));
+        // 归属了的后代也记住：游戏退出后才出现的子进程同样归属
+        let s3 = vec![p(300, 200, 30, r"D:\Game\crash-reporter.exe")];
+        assert_eq!(pids(&descendants_of_targets(&s3, &targets, &mut recent), &s3), vec![300]);
+
+        // 包装脚本：cmd.exe 只在一次快照里出现过，之后退出了（受控应用还在）
+        let mut recent = Tainted::default();
+        let s1 = vec![p(100, 1, 10, launcher), p(150, 100, 15, r"C:\Windows\System32\cmd.exe")];
+        assert_eq!(pids(&descendants_of_targets(&s1, &targets, &mut recent), &s1), vec![150]);
+        let s2 = vec![p(100, 1, 10, launcher), p(200, 150, 20, r"D:\Game\game.exe")];
+        assert_eq!(pids(&descendants_of_targets(&s2, &targets, &mut recent), &s2), vec![200]);
+
+        // 已识别的辅助程序启动工作进程后退出（受控应用没在运行）
+        let helper = r"D:\Shared\helper.exe";
+        let with_helper: HashMap<String, Roots> =
+            [(root.clone(), [root.clone()].into()), (normalize(helper), [root.clone()].into())].into();
+        let mut recent = Tainted::default();
+        let s1 = vec![p(400, 1, 40, helper)];
+        assert!(descendants_of_targets(&s1, &with_helper, &mut recent).is_empty());
+        let s2 = vec![p(410, 400, 41, r"D:\Shared\worker.exe")];
+        let found = descendants_of_targets(&s2, &with_helper, &mut recent);
+        assert_eq!(pids(&found, &s2), vec![410]);
+        assert_eq!(found[0].1, Roots::from([root.clone()]));
+
+        // 父进程还在、但中间的进程是第一次见到：照样经过它往上找到记住的
+        let mut recent = Tainted::default();
+        descendants_of_targets(&[p(100, 1, 10, launcher)], &targets, &mut recent);
+        let s2 = vec![p(150, 100, 15, r"C:\Windows\System32\cmd.exe"), p(200, 150, 20, r"D:\Game\game.exe")];
+        assert_eq!(pids(&descendants_of_targets(&s2, &targets, &mut recent), &s2), vec![150, 200]);
+    }
+
+    /// 记住的父进程有这些限制：PID 复用、只记几次扫描、浏览器、创建时间未知、已移出配置的受控应用、
+    /// macOS 上父进程变成 launchd 的孤儿。
+    #[test]
+    fn remembered_parents_have_limits() {
+        let launcher = r"C:\Games\Launcher\launcher.exe";
+        let root = normalize(launcher);
+        let targets: HashMap<String, Roots> = [(root.clone(), [root.clone()].into())].into();
+        let seen = |recent: &mut Tainted| {
+            descendants_of_targets(&[p(100, 1, 10, launcher)], &targets, recent);
+        };
+        let orphan = vec![p(200, 100, 20, r"D:\Game\game.exe")];
+
+        // PID 被另一个进程复用：复用之前创建的孤儿仍然归属，之后创建的（新进程的子进程）不算
+        let mut recent = Tainted::default();
+        seen(&mut recent);
+        let s2 = vec![
+            p(100, 1, 50, r"C:\Other\unrelated.exe"),
+            p(200, 100, 20, r"D:\Game\game.exe"),
+            p(210, 100, 60, r"C:\Other\child.exe"),
+        ];
+        assert_eq!(pids(&descendants_of_targets(&s2, &targets, &mut recent), &s2), vec![200]);
+        // 复用 PID 的进程也退出了：记得 PID 已被复用，它的子进程仍然不算
+        let s3 = vec![p(210, 100, 60, r"C:\Other\child.exe")];
+        assert!(descendants_of_targets(&s3, &targets, &mut recent).is_empty());
+
+        // PID 在两次扫描之间被复用、复用它的进程也已经退出（一次也没被看到）：
+        // 目标退出后第一次扫描之后才创建的进程不是它的子进程
+        let mut recent = Tainted::default();
+        seen(&mut recent);
+        let s2 = vec![p(200, 100, 20, r"D:\Game\game.exe"), p(900, 1, 40, r"C:\Other\x.exe")];
+        assert_eq!(pids(&descendants_of_targets(&s2, &targets, &mut recent), &s2), vec![200]);
+        let s3 = vec![p(210, 100, 60, r"C:\Other\child.exe"), p(220, 100, 35, r"D:\Game\late.exe")];
+        assert_eq!(pids(&descendants_of_targets(&s3, &targets, &mut recent), &s3), vec![220]);
+
+        // 记住的父进程比子进程晚创建：不是它的子进程
+        let mut recent = Tainted::default();
+        seen(&mut recent);
+        assert!(descendants_of_targets(&[p(200, 100, 5, r"D:\Game\game.exe")], &targets, &mut recent).is_empty());
+
+        // 退出后还记得几次扫描，再往后就忘了
+        let mut recent = Tainted::default();
+        seen(&mut recent);
+        for _ in 1..TAINT_SCANS {
+            descendants_of_targets(&[], &targets, &mut recent);
+        }
+        assert_eq!(pids(&descendants_of_targets(&orphan, &targets, &mut recent), &orphan), vec![200]);
+        let mut recent = Tainted::default();
+        seen(&mut recent);
+        for _ in 0..TAINT_SCANS {
+            descendants_of_targets(&[], &targets, &mut recent);
+        }
+        assert!(descendants_of_targets(&orphan, &targets, &mut recent).is_empty());
+        assert!(recent.is_empty());
+
+        // 待确认的浏览器退出后，从它打开的程序不算
+        let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        let mut recent = Tainted::default();
+        let s1 = vec![p(100, 1, 10, launcher), p(200, 100, 20, chrome)];
+        assert_eq!(pids(&descendants_of_targets(&s1, &targets, &mut recent), &s1), vec![200]);
+        let s2 = vec![p(100, 1, 10, launcher), p(300, 200, 30, r"D:\Downloads\setup.exe")];
+        assert!(descendants_of_targets(&s2, &targets, &mut recent).is_empty());
+
+        // 受控应用已经移出配置：记住的来源不再算
+        let mut recent = Tainted::default();
+        seen(&mut recent);
+        let other = normalize(r"C:\Apps\Other\other.exe");
+        let others: HashMap<String, Roots> = [(other.clone(), [other].into())].into();
+        assert!(descendants_of_targets(&orphan, &others, &mut recent).is_empty());
+
+        // 创建时间未知（打不开）的进程不记
+        let mut recent = Tainted::default();
+        descendants_of_targets(&[p(100, 1, 0, launcher)], &targets, &mut recent);
+        assert!(recent.is_empty());
+
+        // macOS：孤儿进程的父进程变成 launchd（PID 1），不归属
+        let mut recent = Tainted::default();
+        seen(&mut recent);
+        assert!(descendants_of_targets(&[p(200, 1, 20, r"D:\Game\game.exe")], &targets, &mut recent).is_empty());
+    }
+
+    /// 启动器启动游戏后马上退出：下一次扫描时已经没有目标进程在运行，也要找后代，游戏照常识别、阻断；
+    /// 几次扫描以后忘掉，没有目标进程时又直接返回。
+    #[test]
+    fn child_of_exited_launcher_is_learned() {
+        let sys = vec![normalize(r"C:\Windows")];
+        let launcher = r"C:\Games\Launcher\launcher.exe";
+        let s = WatchSettings { apps: vec![PathBuf::from(launcher)], mode: ChildMode::Tree, ..Default::default() };
+        let mut learned = Learned::load(None);
+        let mut recent = Tainted::default();
+        assert!(learn_children(&s, &mut learned, &[], &[p(100, 1, 10, launcher)], &sys, &mut recent));
+        assert!(learn_children(&s, &mut learned, &[], &[p(200, 100, 20, r"D:\Game\game.exe")], &sys, &mut recent));
+        let found = collect(&s, &learned, &[]);
+        assert_eq!(found.extra, vec![ExtraApp { path: PathBuf::from(r"D:\Game\game.exe"), source: Source::Child }]);
+        for _ in 0..TAINT_SCANS {
+            learn_children(&s, &mut learned, &[], &[], &sys, &mut recent);
+        }
+        assert!(recent.is_empty());
+        assert!(!learn_children(&s, &mut learned, &[], &[p(900, 1, 90, r"C:\Other\x.exe")], &sys, &mut recent));
     }
 
     #[test]
@@ -880,17 +1213,105 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("eg-learned-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("learned-apps.txt");
+        let _ = std::fs::remove_file(&f);
         let mut l = Learned::load(Some(f.clone()));
         assert!(l.add(Path::new(r"C:\A\b.exe"), "c:\\a\\root.exe"));
         assert!(!l.add(Path::new(r"c:/a/B.EXE"), "c:\\a\\root.exe"));
+        // 改动先记在内存里，flush 时才写入
+        assert!(!f.exists());
+        l.flush();
         let l2 = Learned::load(Some(f.clone()));
         assert_eq!(l2.iter().count(), 1);
         assert!(l2.iter().next().unwrap().2.contains("c:\\a\\root.exe"));
         // 同一个子程序还属于另一个受控应用：多一行，重新载入后两个来源都在
         assert!(l.add(Path::new(r"C:\A\b.exe"), "c:\\other\\two.exe"));
+        l.flush();
         let l3 = Learned::load(Some(f.clone()));
         assert_eq!(l3.iter().next().unwrap().2.len(), 2);
         assert_eq!(std::fs::read_to_string(&f).unwrap().lines().filter(|l| !l.starts_with('#')).count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 写文件失败（这里是目录还不存在）：改动留着，下一轮再写，而不是丢掉。
+    #[test]
+    fn failed_learned_save_is_retried() {
+        let dir = std::env::temp_dir().join(format!("eg-learned-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = dir.join("learned-apps.txt");
+        let mut l = Learned::load(Some(f.clone()));
+        assert!(l.add(Path::new(r"C:\A\b.exe"), "c:\\a\\root.exe"));
+        l.flush();
+        assert!(!f.exists() && l.dirty, "写失败时留着改动");
+        std::fs::create_dir_all(&dir).unwrap();
+        l.flush();
+        assert!(!l.dirty);
+        assert_eq!(Learned::load(Some(f.clone())).iter().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 子进程记录里有不是 UTF-8 的字节（用其他编码手工编辑过）：只影响那几行，其余记录和确认照常读入、写回。
+    #[test]
+    fn learned_survives_non_utf8_lines() {
+        let dir = std::env::temp_dir().join(format!("eg-learned-gbk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("learned-apps.txt");
+        let mut bytes = b"# header\nC:\\A\\good.exe\tc:\\a\\root.exe\n".to_vec();
+        // GBK 编码的「游戏」
+        bytes.extend_from_slice(b"D:\\\xd3\xce\xcf\xb7\\game.exe\tc:\\a\\root.exe\n");
+        bytes.extend_from_slice(b"#confirmed\tc:\\x\\chrome.exe\n");
+        std::fs::write(&f, &bytes).unwrap();
+        let mut l = Learned::load(Some(f.clone()));
+        assert!(l.iter().any(|(k, _, _)| k == "c:\\a\\good.exe"));
+        assert_eq!(l.iter().count(), 2);
+        assert!(l.confirmed.contains("c:\\x\\chrome.exe"));
+        // 之后的改动照常写入，原有的记录和确认都还在
+        assert!(l.add(Path::new(r"C:\A\new.exe"), "c:\\a\\root.exe"));
+        l.flush();
+        let l2 = Learned::load(Some(f.clone()));
+        assert_eq!(l2.iter().count(), 3);
+        assert!(l2.iter().any(|(k, _, _)| k == "c:\\a\\good.exe"));
+        assert!(l2.confirmed.contains("c:\\x\\chrome.exe"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 子进程记录在、但读不出来（不是不存在）：不能拿不全的记录覆盖它；读到以后与这期间识别到的合并再写。
+    /// 用户要清空时照样覆盖。
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_learned_file_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("eg-learned-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("learned-apps.txt");
+        let is_link = |f: &Path| std::fs::symlink_metadata(f).unwrap().file_type().is_symlink();
+        // 读不出来：这里用指向自己的符号链接代替共享冲突、没下载的 OneDrive 占位文件等
+        std::os::unix::fs::symlink(&f, &f).unwrap();
+        let mut l = Learned::load(Some(f.clone()));
+        assert!(l.add(Path::new(r"C:\A\new.exe"), "c:\\a\\root.exe"));
+        l.flush();
+        assert!(is_link(&f), "不能覆盖读不出来的文件");
+        // 还是读不出来：仍然不写
+        l.retry_read();
+        l.flush();
+        assert!(is_link(&f));
+        // 能读了：合并后写入，原有的记录和确认都在
+        std::fs::remove_file(&f).unwrap();
+        std::fs::write(&f, "C:\\A\\old.exe\tc:\\a\\root.exe\n#confirmed\tc:\\x\\chrome.exe\n").unwrap();
+        l.retry_read();
+        l.flush();
+        let l2 = Learned::load(Some(f.clone()));
+        let keys: Vec<&String> = l2.iter().map(|(k, _, _)| k).collect();
+        assert_eq!(keys, vec!["c:\\a\\new.exe", "c:\\a\\old.exe"]);
+        assert!(l2.confirmed.contains("c:\\x\\chrome.exe"));
+
+        // 读不出来时用户要清空：照样覆盖
+        std::fs::remove_file(&f).unwrap();
+        std::os::unix::fs::symlink(&f, &f).unwrap();
+        let mut l = Learned::load(Some(f.clone()));
+        l.clear();
+        l.flush();
+        assert!(!is_link(&f));
+        assert_eq!(Learned::load(Some(f.clone())).iter().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -936,7 +1357,7 @@ mod tests {
         ];
         let s = WatchSettings { apps: vec![PathBuf::from(r"C:\Apps\Foo\foo.exe")], mode: ChildMode::Tree, ..Default::default() };
         let mut l = Learned::load(Some(f.clone()));
-        learn_children(&s, &mut l, &[], &procs, &sys);
+        learn_children(&s, &mut l, &[], &procs, &sys, &mut Tainted::default());
         let found = collect(&s, &l, &[]);
         let names: Vec<_> = found.extra.iter().map(|x| x.path.to_string_lossy().into_owned()).collect();
         assert_eq!(names, vec![r"C:\Apps\Foo\helper.exe"]);
@@ -944,6 +1365,7 @@ mod tests {
         // 浏览器的子进程、从浏览器打开的程序都没有记下
         assert!(!l.iter().any(|(k, _, _)| k.contains("setup.exe")));
         // 重新载入后仍是待确认，不会当成已确认
+        l.flush();
         let l2 = Learned::load(Some(f.clone()));
         assert_eq!(collect(&s, &l2, &[]).pending.len(), 1);
 
@@ -954,10 +1376,11 @@ mod tests {
 
         // 确认：阻断，之后从它启动的程序照常识别；确认记录会保存
         assert!(l.confirm(Path::new(&chrome.to_uppercase())));
-        learn_children(&s, &mut l, &[], &procs, &sys);
+        learn_children(&s, &mut l, &[], &procs, &sys, &mut Tainted::default());
         let found = collect(&s, &l, &[]);
         assert!(found.pending.is_empty());
         assert_eq!(found.extra.len(), 3, "{:?}", found.extra);
+        l.flush();
         let l3 = Learned::load(Some(f.clone()));
         assert!(collect(&s, &l3, &[]).pending.is_empty());
         // 旧版本把确认记录当注释，浏览器那一行照常读到
@@ -966,7 +1389,7 @@ mod tests {
 
         // 清空记录后重新待确认
         l.clear();
-        learn_children(&s, &mut l, &[], &procs, &sys);
+        learn_children(&s, &mut l, &[], &procs, &sys, &mut Tainted::default());
         assert_eq!(collect(&s, &l, &[]).pending.len(), 1);
 
         // 受控应用本身就是浏览器：它启动的浏览器程序不需要确认
@@ -974,7 +1397,7 @@ mod tests {
         let procs = vec![p(100, 1, 10, chrome), p(200, 100, 20, other)];
         let s = WatchSettings { apps: vec![PathBuf::from(chrome)], mode: ChildMode::Tree, ..Default::default() };
         let mut l = Learned::load(None);
-        learn_children(&s, &mut l, &[], &procs, &sys);
+        learn_children(&s, &mut l, &[], &procs, &sys, &mut Tainted::default());
         let found = collect(&s, &l, &[]);
         assert!(found.pending.is_empty());
         assert_eq!(found.extra.len(), 1);
@@ -1011,12 +1434,12 @@ mod tests {
         let s = WatchSettings { apps: vec![PathBuf::from(r"C:\Apps\A\a.exe")], mode: ChildMode::Tree, ..Default::default() };
         let mut learned = Learned::load(None);
         let others = [p(10, 1, 1, r"C:\Other\x.exe"), p(11, 10, 2, r"C:\Other\y.exe")];
-        assert!(!learn_children(&s, &mut learned, &[], &others, &sys));
+        assert!(!learn_children(&s, &mut learned, &[], &others, &sys, &mut Tainted::default()));
         assert_eq!(learned.iter().count(), 0);
-        assert!(learn_children(&s, &mut learned, &[], &[p(20, 1, 3, r"C:\Apps\A\A.EXE"), p(21, 20, 4, r"D:\h.exe")], &sys));
+        assert!(learn_children(&s, &mut learned, &[], &[p(20, 1, 3, r"C:\Apps\A\A.EXE"), p(21, 20, 4, r"D:\h.exe")], &sys, &mut Tainted::default()));
         assert_eq!(learned.iter().count(), 1);
         // 只剩已识别的辅助程序在运行：它的子进程也要识别
-        assert!(learn_children(&s, &mut learned, &[], &[p(30, 1, 5, r"D:\h.exe")], &sys));
+        assert!(learn_children(&s, &mut learned, &[], &[p(30, 1, 5, r"D:\h.exe")], &sys, &mut Tainted::default()));
     }
 
     /// 两个独立的受控应用先后启动同一个（在两者目录之外的）辅助程序：两个来源都记下，
@@ -1036,13 +1459,14 @@ mod tests {
         let both = settings(&[a, b]);
         let mut learned = Learned::load(Some(f.clone()));
         // A 启动 helper
-        learn_children(&both, &mut learned, &[], &[p(10, 1, 1, a), p(11, 10, 2, h)], &sys);
+        learn_children(&both, &mut learned, &[], &[p(10, 1, 1, a), p(11, 10, 2, h)], &sys, &mut Tainted::default());
         // B 启动同一个 helper（这时 helper 已经是目标，也要补记 B）
-        learn_children(&both, &mut learned, &[], &[p(20, 1, 3, b), p(21, 20, 4, h)], &sys);
+        learn_children(&both, &mut learned, &[], &[p(20, 1, 3, b), p(21, 20, 4, h)], &sys, &mut Tainted::default());
         let roots: Vec<&String> = learned.iter().next().unwrap().2.iter().collect();
         assert_eq!(roots, vec![&normalize(a), &normalize(b)]);
 
         // 重启后仍在
+        learned.flush();
         let learned = Learned::load(Some(f.clone()));
         let paths = |s: &WatchSettings| -> Vec<String> {
             collect(s, &learned, &[]).extra.iter().map(|e| e.path.to_string_lossy().into_owned()).collect()
@@ -1057,7 +1481,7 @@ mod tests {
 
         // PID 复用：父进程比子进程晚创建，不继承来源
         let mut learned = Learned::load(None);
-        learn_children(&both, &mut learned, &[], &[p(30, 1, 9, a), p(31, 30, 5, r"D:\X\other.exe")], &sys);
+        learn_children(&both, &mut learned, &[], &[p(30, 1, 9, a), p(31, 30, 5, r"D:\X\other.exe")], &sys, &mut Tainted::default());
         assert_eq!(learned.iter().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1156,9 +1580,14 @@ mod tests {
         names.sort();
         assert_eq!(names, vec![r"C:\Apps\Foo\helper.exe".to_string(), r"D:\Tools\worker.exe".to_string()]);
         assert!(x.iter().all(|e| e.source == Source::Child));
-        // 已持久化
-        let text = std::fs::read_to_string(&learned).unwrap();
-        assert!(text.contains("worker.exe") && !text.contains("cmd.exe"));
+        // 已持久化（先发结果给引擎，随后写入文件）
+        let read = || std::fs::read_to_string(&learned).unwrap_or_default();
+        let t = Instant::now();
+        while !read().contains("worker.exe") && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let text = read();
+        assert!(text.contains("worker.exe") && text.contains("helper.exe") && !text.contains("cmd.exe"), "{text}");
 
         // 忽略 worker.exe
         {

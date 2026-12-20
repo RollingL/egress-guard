@@ -189,12 +189,43 @@ fn launchctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// 写入 root 拥有的文件（后台服务的 plist）：内容、权限都没变时不动它；否则先写到同目录下唯一的临时文件、
+/// 落盘之后再改名替换。中途断电不会留下写了一半的 plist（launchd 读不了，开机就没有保护），
+/// 安装和服务自己改「开机自动启动」同时写时也不会互相踩到对方的临时文件。
 fn write_root_file(path: &Path, text: &str, mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).with_context(|| format!("无法写入 {}", tmp.display()))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("无法写入 {}", path.display()))
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let same = std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o7777 == mode)
+        && std::fs::read_to_string(path).is_ok_and(|old| old == text);
+    if same {
+        return Ok(());
+    }
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    fn write_synced(tmp: &Path, text: &str, mode: u32) -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).custom_flags(libc::O_NOFOLLOW).open(tmp)?;
+        f.write_all(text.as_bytes())?;
+        // 创建时的权限受 umask 影响，这里按要求设好
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        f.sync_all()
+    }
+    let r = write_synced(&tmp, text, mode)
+        .with_context(|| format!("无法写入 {}", tmp.display()))
+        .and_then(|()| std::fs::rename(&tmp, path).with_context(|| format!("无法写入 {}", path.display())));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return r;
+    }
+    // 改名也要落盘
+    if let Some(dir) = path.parent() {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
 }
 
 /// 安装（或更新）后台服务并启动。需要 root。
@@ -370,6 +401,9 @@ pub fn launchd_listener() -> Result<Option<UnixListener>> {
     for extra in it {
         unsafe { libc::close(extra) };
     }
+    // launchd 给的描述符没有 FD_CLOEXEC：不设的话 pfctl、以 nobody 运行的检测子进程都会继承这个监听套接字，
+    // 能替服务接受界面和网络扩展的连接
+    unsafe { libc::fcntl(first, libc::F_SETFD, libc::FD_CLOEXEC) };
     Ok(Some(unsafe { UnixListener::from_raw_fd(first) }))
 }
 

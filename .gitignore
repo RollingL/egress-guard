@@ -1,5 +1,7 @@
 /target
 config.toml
+# 上一行也会忽略 Cargo 的配置（Windows 静态链接 C 运行库），它要提交
+!/.cargo/config.toml
 learned-apps.txt
 egress-guard.log
 config.toml.last-good

@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, FILETIME};
@@ -55,7 +56,13 @@ struct Cached {
     path: String,
     /// 能否打开这个进程。打不开时对外报告的创建时间为 0，识别时会断开祖先链（与以前一致）。
     opened: bool,
+    /// 没查到路径（打不开、查询失败）的项到这个时刻之后重新查：受保护的进程不必每 2 秒打开一次，
+    /// 偶尔一次查询失败也不能一直当作查不到。查到了路径的项为 None。
+    retry_at: Option<Instant>,
 }
+
+/// 没查到路径的进程多久之后再查一次。
+const RETRY_FAILED: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct Scanner {
@@ -89,6 +96,7 @@ impl Scanner {
         if self.path_buf.is_empty() {
             self.path_buf = vec![0u16; 32768];
         }
+        let now = Instant::now();
         let mut out = Vec::with_capacity(list.len());
         let mut next: HashMap<u32, Cached> = HashMap::with_capacity(list.len());
         for SysProc { pid, ppid, created, name_hash } in list {
@@ -96,17 +104,27 @@ impl Scanner {
                 continue;
             }
             // PID 可能在两次快照之间被复用：父进程、创建时间、映像名都一致才算同一个进程。
-            // 创建时间取不到（0）时不复用，每次重新查询
-            let hit = self
-                .cache
-                .remove(&pid)
-                .filter(|c| c.ppid == ppid && c.created == created && c.name_hash == name_hash && created != 0);
+            // 创建时间取不到（0）时不复用，每次重新查询；没查到路径的项过一段时间再查
+            let hit = self.cache.remove(&pid).filter(|c| {
+                c.ppid == ppid
+                    && c.created == created
+                    && c.name_hash == name_hash
+                    && created != 0
+                    && c.retry_at.is_none_or(|t| now < t)
+            });
             let entry = hit.unwrap_or_else(|| {
-                let (path, opened) = match path_and_time(pid, &mut self.path_buf) {
-                    (_, 0) => (None, false),
-                    (path, _) => (path, true),
-                };
-                Cached { ppid, created, name_hash, path: path.unwrap_or_default(), opened }
+                let failed = Some(now + RETRY_FAILED);
+                match path_and_time(pid, &mut self.path_buf) {
+                    // 打开的已经不是快照里的那个进程（两次调用之间它退出了、PID 被新进程复用）：
+                    // 新进程的路径不能算到快照里的这一项（父进程不同）上。这次不报告路径，下次重新查
+                    (_, t) if t != 0 && created != 0 && t != created => {
+                        Cached { ppid, created, name_hash, path: String::new(), opened: false, retry_at: Some(now) }
+                    }
+                    (Some(path), t) if t != 0 => Cached { ppid, created, name_hash, path, opened: true, retry_at: None },
+                    (path, t) => {
+                        Cached { ppid, created, name_hash, path: path.unwrap_or_default(), opened: t != 0, retry_at: failed }
+                    }
+                }
             });
             let created = if entry.opened { entry.created } else { 0 };
             out.push(ProcEntry { pid, ppid, created, path: entry.path.clone() });

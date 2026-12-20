@@ -20,6 +20,7 @@ jobs:
   linux:
     name: 单元测试（Linux）
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -36,6 +37,7 @@ jobs:
   windows:
     name: Windows 构建
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -45,6 +47,19 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: cargo build --release
+      # C 运行库静态链接（.cargo/config.toml）：程序不能依赖 VCRUNTIME140.dll，干净的 Windows 上没有它。
+      # 这台虚拟机装着 Visual Studio，运行一下看不出来，只能查程序导入的 DLL
+      - name: 检查程序不依赖 Visual C++ 运行库
+        shell: pwsh
+        run: |
+          $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { Write-Error '找不到 dumpbin' }
+          foreach ($f in 'egress-guard.exe', 'egress-guard-gui.exe') {
+            $dlls = & $dumpbin /nologo /dependents "target\release\$f" | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
+            if (-not $dlls) { Write-Error "读不出 $f 导入的 DLL" }
+            "${f}：$($dlls -join ' ')"
+            if ($dlls -match 'vcruntime|msvcp') { Write-Error "$f 依赖 Visual C++ 运行库（$($dlls -match 'vcruntime|msvcp')），干净的 Windows 上打不开" }
+          }
       # GitHub 的 Windows 虚拟机没有显卡驱动，只有 OpenGL 1.1，界面（OpenGL 2.0+）打不开。
       # 自检时把 Mesa 的软件渲染 opengl32.dll 放在程序旁边（只在 CI 的临时目录里，发布的程序不带）。
       - name: 准备软件渲染的 OpenGL（Mesa llvmpipe）
@@ -54,12 +69,13 @@ jobs:
         run: |
           # 固定版本（不用 latest），避免第三方发布新版本改变测试环境；下载后按 GitHub 记录的摘要校验
           $tag = '26.3.1'
-          $rel = Invoke-RestMethod -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } "https://api.github.com/repos/pal1000/mesa-dist-win/releases/tags/$tag"
+          # github.com 偶尔返回 503：下载都重试几次，不让一次出错就让整个作业失败
+          $rel = Invoke-RestMethod -MaximumRetryCount 4 -RetryIntervalSec 15 -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } "https://api.github.com/repos/pal1000/mesa-dist-win/releases/tags/$tag"
           $asset = $rel.assets | Where-Object { $_.name -eq "mesa3d-$tag-release-msvc.7z" } | Select-Object -First 1
           if (-not $asset) { $rel.assets.name; Write-Error '找不到 Mesa 发布包' }
           "Mesa $($rel.tag_name)：$($asset.name)（$($asset.digest)）"
           $dir = Join-Path $env:RUNNER_TEMP 'mesa'
-          Invoke-WebRequest $asset.browser_download_url -OutFile "$dir.7z"
+          Invoke-WebRequest -MaximumRetryCount 4 -RetryIntervalSec 15 $asset.browser_download_url -OutFile "$dir.7z"
           if ($asset.digest) {
             $sha = (Get-FileHash -Algorithm SHA256 "$dir.7z").Hash.ToLower()
             if ("sha256:$sha" -ne $asset.digest) { Write-Error "Mesa 发布包摘要不符：$sha" }
@@ -70,24 +86,77 @@ jobs:
           Copy-Item target\release\egress-guard-gui.exe $gui
           Copy-Item (Join-Path $dir 'x64\*.dll') $gui
           Get-ChildItem $gui | Select-Object Name, Length
+      # 自检窗口复制好文字、拿到焦点后写出 clipboard.json.ready，输入框一有内容就写出 clipboard.json 并退出。
+      # 窗口不一定在前台（Windows 的前台锁），这时 Ctrl+V 会送到别的窗口：最多按 3 次，每次之前确认它在前台
       - name: 复制粘贴：界面与系统剪贴板互通（Ctrl+C / Ctrl+V）
         shell: pwsh
         env:
           GALLIUM_DRIVER: llvmpipe
         run: |
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class Clip {
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
+            [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
+            public static string Title(IntPtr h) { var s = new StringBuilder(256); GetWindowText(h, s, s.Capacity); return s.ToString(); }
+          }
+          '@
           $out = Join-Path $env:RUNNER_TEMP 'clipboard.json'
+          $ready = "$out.ready"
+          Remove-Item $out, $ready -ErrorAction SilentlyContinue
           Set-Clipboard -Value 'before'
           $err = Join-Path $env:RUNNER_TEMP 'clipboard.err'
-          $p = Start-Process (Join-Path $env:RUNNER_TEMP 'gui\egress-guard-gui.exe') -ArgumentList '--clipboard-selftest', $out, '16' -PassThru -RedirectStandardError $err
-          Start-Sleep 8
+          # 最后一个参数是最长运行秒数（粘贴进来就提前退出）
+          $p = Start-Process (Join-Path $env:RUNNER_TEMP 'gui\egress-guard-gui.exe') -ArgumentList '--clipboard-selftest', $out, '90' -PassThru -RedirectStandardError $err
+          # 留住进程句柄，退出后才读得到退出码
+          $null = $p.Handle
+          $t = (Get-Date).AddSeconds(30)
+          while (-not (Test-Path $ready) -and -not $p.HasExited -and (Get-Date) -lt $t) { Start-Sleep -Milliseconds 200 }
           if ($p.HasExited) { Get-Content $err -ErrorAction SilentlyContinue; Write-Error "自检窗口启动失败（退出码 $($p.ExitCode)）" }
+          if (-not (Test-Path $ready)) { Write-Warning '自检窗口 30 秒内没有拿到焦点，下面把它调到前台' }
           $copied = Get-Clipboard -Raw
           if ($copied -ne 'egress-guard-copy-ok') { Write-Error "界面里复制的文字没有到系统剪贴板：$copied" }
           else { 'OK：界面里复制的文字到了系统剪贴板' }
           Set-Clipboard -Value '203.0.113.7'
-          Add-Type -AssemblyName System.Windows.Forms
-          [System.Windows.Forms.SendKeys]::SendWait('^v')
-          if (-not $p.WaitForExit(30000)) { $p.Kill(); Write-Error '自检窗口没有按时退出' }
+          $h = [Clip]::FindWindow([NullString]::Value, 'Egress Guard 剪贴板自检')
+          if ($h -eq [IntPtr]::Zero) { Write-Warning '按标题找不到自检窗口，没法把它调到前台' }
+          for ($i = 1; $i -le 3 -and -not (Test-Path $out) -and -not $p.HasExited; $i++) {
+            $fg = [Clip]::GetForegroundWindow()
+            if ($h -ne [IntPtr]::Zero -and $fg -ne $h) {
+              "第 $i 次：前台窗口是「$([Clip]::Title($fg))」，先把自检窗口调到前台"
+              [Clip]::SetForegroundWindow($h) | Out-Null
+              Start-Sleep -Milliseconds 300
+              $r = New-Object Clip+RECT
+              if ([Clip]::GetForegroundWindow() -ne $h -and [Clip]::GetWindowRect($h, [ref]$r)) {
+                # 系统不让切换（前台锁）：把窗口置顶，再点一下它的中间（点击总能激活窗口）
+                [Clip]::SetWindowPos($h, [IntPtr]::new(-1), 0, 0, 0, 0, 0x43) | Out-Null
+                [Clip]::SetCursorPos([int](($r.Left + $r.Right) / 2), [int](($r.Top + $r.Bottom) / 2)) | Out-Null
+                [Clip]::mouse_event(0x2, 0, 0, 0, [UIntPtr]::Zero)
+                [Clip]::mouse_event(0x4, 0, 0, 0, [UIntPtr]::Zero)
+                Start-Sleep -Milliseconds 300
+              }
+            }
+            [System.Windows.Forms.SendKeys]::SendWait('^v')
+            $t = (Get-Date).AddSeconds(3)
+            while (-not (Test-Path $out) -and -not $p.HasExited -and (Get-Date) -lt $t) { Start-Sleep -Milliseconds 100 }
+            if (-not (Test-Path $out)) { "第 $i 次按 Ctrl+V 后 3 秒内没有粘贴进去，前台窗口是「$([Clip]::Title([Clip]::GetForegroundWindow()))」" }
+          }
+          if (-not (Test-Path $out)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            Get-Content $err -ErrorAction SilentlyContinue
+            Write-Error 'Ctrl+V 没有把系统剪贴板的内容粘贴进输入框（按了 3 次）'
+          }
+          if (-not $p.WaitForExit(15000)) { $p.Kill(); Write-Error '自检窗口没有按时退出' }
           $pasted = (Get-Content $out -Raw | ConvertFrom-Json).pasted
           "输入框内容：$pasted"
           if ($pasted -ne '203.0.113.7') { Write-Error 'Ctrl+V 没有把系统剪贴板的内容粘贴进输入框' }
@@ -95,7 +164,7 @@ jobs:
       - name: 泄露测试（命令行，DNS 与 WebRTC）
         shell: pwsh
         run: |
-          $ip = (Invoke-RestMethod https://api.ipify.org).Trim()
+          $ip = (Invoke-RestMethod -MaximumRetryCount 4 -RetryIntervalSec 15 https://api.ipify.org).Trim()
           $cfg = Join-Path $env:RUNNER_TEMP 'leak.toml'
           "whitelist = [`"$ip`"]`n[ui]`nappearance = `"light`"" | Set-Content -Encoding utf8 $cfg
           target\release\egress-guard.exe -c $cfg leak-test
@@ -210,9 +279,11 @@ jobs:
           if (-not (Select-String -Quiet -Path $log -Pattern '"kind":"restore"')) { Write-Error '连接记录里没有恢复' }
           # 系统通知（Toast）：发一条测试通知，截全屏看右下角
           $err = Join-Path $env:RUNNER_TEMP 'notify.err'
-          $n = Start-Process $gui -ArgumentList '--notify-selftest' -PassThru -Wait -RedirectStandardError $err
+          $n = Start-Process $gui -ArgumentList '--notify-selftest' -PassThru -RedirectStandardError $err
+          $null = $n.Handle
+          if (-not $n.WaitForExit(60000)) { $n.Kill(); Write-Warning '通知自检 60 秒没有结束' }
           Get-Content $err -ErrorAction SilentlyContinue
-          if ($n.ExitCode -ne 0) { Write-Warning "通知自检失败（退出码 $($n.ExitCode)）" }
+          if ($n.HasExited -and $n.ExitCode -ne 0) { Write-Warning "通知自检失败（退出码 $($n.ExitCode)）" }
           Start-Sleep 2
           Capture 'notification.png' $false
           Get-ChildItem $shots | Select-Object Name, Length
@@ -232,6 +303,7 @@ jobs:
   macos:
     name: macOS 构建与端到端测试
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -256,7 +328,14 @@ jobs:
           plutil -p "$EXT/Contents/Info.plist"
           codesign -dvv "$EXT" 2>&1 | head -20
       - name: 端到端测试（pf 全局断网、按应用断网的规则推送）
+        timeout-minutes: 30
         run: scripts/macos/ci-e2e.sh
+      # 测试超时、被取消时脚本自己的清理不一定来得及运行，防泄露锁可能还锁着网卡：
+      # 卸载后台服务、清掉测试装的 pf 规则，后面的上传才连得上 GitHub
+      - name: 清理端到端测试留下的后台服务和 pf 规则
+        if: always()
+        timeout-minutes: 5
+        run: scripts/macos/ci-e2e.sh --cleanup
       - uses: actions/upload-artifact@v4
         if: always()
         with:

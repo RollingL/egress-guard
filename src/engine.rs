@@ -4,8 +4,8 @@
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,16 @@ use crate::{logbuf, vpn};
 
 /// 阻断规则同步失败后的重试间隔。
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// 检测失败后第一次重试的间隔：之后每失败一次加倍（5、10、20、40 秒……），不超过检测间隔。
+const DETECT_RETRY: Duration = Duration::from_secs(5);
+
+/// 定时自检拦截规则（例如 macOS 上 pf 有没有被其他软件关掉、规则还在不在）的间隔。
+const HEALTH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// 规则推送给 macOS 网络扩展之后，过了确认的宽限时间（`filterfeed::ACK_GRACE`）再看一次状态：
+/// 扩展一直没确认时界面上才会出现提示（没有别的事件时引擎不会自己刷新状态）。
+const ACK_RECHECK: Duration = Duration::from_millis(3200);
 
 /// 「没有实际变化、已忽略」的系统网络通知最多每隔这么久在日志里汇总一次（第一次立即记）。
 const IGNORED_LOG_INTERVAL: Duration = Duration::from_secs(600);
@@ -53,6 +63,8 @@ pub enum Event {
     ConfirmChild(PathBuf),
     /// 只刷新状态（例如 macOS 网络扩展连上或断开）。
     Refresh,
+    /// 后台服务启动时设定配置版本的起点（见 `daemon::run`）：不改配置，只改 [`Status::config_version`]。
+    ConfigVersion(u64),
 }
 
 /// 引擎对外报告的状态快照。macOS 上由后台服务通过本地套接字发给界面。
@@ -178,7 +190,7 @@ impl EngineHandle {
 
     /// 等待引擎线程结束。
     pub fn join(&self) -> Result<()> {
-        match self.join.lock().unwrap().take() {
+        match self.join.lock().unwrap_or_else(PoisonError::into_inner).take() {
             Some(h) => h.join().map_err(|_| anyhow!("引擎线程异常退出"))?,
             None => Ok(()),
         }
@@ -209,19 +221,73 @@ pub fn spawn_with_state(
     reporter: Reporter,
     state: StateFn,
 ) -> EngineHandle {
+    let backend = if dry_run { Backend::DryRun } else { Backend::Open };
+    spawn_backend(cfg, backend, Box::new(feed_version), strict, learned_file, reporter, state)
+}
+
+/// 读推送给 macOS 网络扩展的规则的版本（平时是 [`feed_version`]；测试里换成自己的规则中转）。
+type FeedFn = Box<dyn Fn() -> u64 + Send>;
+
+/// 引擎用哪个拦截后端。
+enum Backend {
+    /// 打开真正的拦截后端（打不开时进入模拟模式，见 `strict`）。
+    Open,
+    /// 只模拟，不修改网络。
+    DryRun,
+    /// 测试：在引擎线程里用这个函数建后端（引擎循环的测试不在 macOS 上跑，见测试里的说明）。
+    #[cfg(all(test, not(target_os = "macos")))]
+    Custom(Box<dyn FnOnce() -> Box<dyn Firewall> + Send>),
+}
+
+fn spawn_backend(
+    cfg: Config,
+    backend: Backend,
+    feed: FeedFn,
+    strict: bool,
+    learned_file: Option<PathBuf>,
+    reporter: Reporter,
+    state: StateFn,
+) -> EngineHandle {
     let (tx, rx) = mpsc::channel();
     let loop_tx = tx.clone();
     let join = std::thread::Builder::new()
         .name("engine".into())
-        .spawn(move || run(cfg, dry_run, strict, learned_file, loop_tx, rx, reporter, state))
+        .spawn(move || {
+            let report = reporter.clone();
+            // 引擎里出现 panic（程序缺陷）：拦截后端在 panic 展开时不清理，阻断规则、防泄露锁保持原样
+            // （见 PfFirewall、FeedFirewall、Windows WinApi 的 Drop）；报告引擎已停止，而不是让界面一直显示最后的状态。
+            // 后台服务随之以错误退出，由 launchd 重启
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(cfg, backend, feed, strict, learned_file, loop_tx, rx, reporter, state)
+            }))
+            .unwrap_or_else(|p| {
+                let msg = panic_message(p.as_ref());
+                log::error!("引擎线程异常退出，阻断规则保持不变：{msg}");
+                let status = Status {
+                    backend_error: Some(format!("引擎线程异常退出，已有的阻断规则保持不变，重新启动程序后恢复：{msg}")),
+                    ..Default::default()
+                };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| report(&status)));
+                Err(anyhow!("引擎线程异常退出：{msg}"))
+            })
+        })
         .expect("无法创建引擎线程");
     EngineHandle { tx, join: Mutex::new(Some(join)) }
+}
+
+/// panic 携带的说明（panic!、expect 的文字）。
+fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "未知原因".to_owned())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run(
     cfg: Config,
-    dry_run: bool,
+    backend: Backend,
+    feed_version: FeedFn,
     strict: bool,
     learned_file: Option<PathBuf>,
     tx: Sender<Event>,
@@ -230,6 +296,10 @@ fn run(
     state: StateFn,
 ) -> Result<()> {
     let mut status = Status { running: true, per_app: true, ..Default::default() };
+    let dry_run = matches!(backend, Backend::DryRun);
+    // 推送给 macOS 网络扩展的规则的版本：在启动时第一次提交规则（启动先阻断）之前记下，
+    // 第一份规则也会安排确认宽限期过后的状态刷新（见 ack_recheck）
+    let mut feed_seen = feed_version();
 
     // 网卡变化监听，需在整个循环期间保持存活；注册失败时稍后重试（见下面的 recover）
     let net = NetNotifier::new(tx.clone());
@@ -250,11 +320,14 @@ fn run(
     let mut guarded: Vec<vpn::Link> = Vec::new();
     let mut vpn_links: Vec<vpn::Link> = vpn::links(&adapters, &cfg.vpn);
 
-    let fw: Box<dyn Firewall> = if dry_run {
-        status.simulated = true;
-        Box::new(DryRunFirewall::default())
-    } else {
-        match open_backend(&cfg, tx.clone()) {
+    let fw: Box<dyn Firewall> = match backend {
+        Backend::DryRun => {
+            status.simulated = true;
+            Box::new(DryRunFirewall::default())
+        }
+        #[cfg(all(test, not(target_os = "macos")))]
+        Backend::Custom(make) => make(),
+        Backend::Open => match open_backend(&cfg, tx.clone()) {
             Ok(fw) => fw,
             Err(e) if strict => {
                 status.running = false;
@@ -298,9 +371,9 @@ fn run(
 
     // 关联程序识别：先同步载入已知的，再启动后台线程持续识别
     let system_dirs = discovery::default_system_dirs();
-    let mut watch_version = 0u64;
-    let watch = Arc::new(Mutex::new(WatchSettings::from_config(&cfg, watch_version)));
-    let initial = discovery::initial_extra(&watch.lock().unwrap(), learned_file.clone(), &system_dirs);
+    let watch = Arc::new(Mutex::new(WatchSettings::from_config(&cfg, 0)));
+    let initial =
+        discovery::initial_extra(&watch.lock().unwrap_or_else(PoisonError::into_inner), learned_file.clone(), &system_dirs);
     if !initial.extra.is_empty() {
         log::info!("载入 {} 个已识别的关联程序", initial.extra.len());
     }
@@ -313,7 +386,14 @@ fn run(
 
     let mut detector = Arc::new(Detectors::new(&cfg));
     let mut generation: u64 = 0;
-    let mut checking = false;
+    // 正在进行的检测所属的代次。网络或配置变了（代次加一）时不等还没返回的旧检测，立即按新的代次再测：
+    // 最多同时两个（一个当前代次的、一个过期的），过期的结果返回后丢弃
+    let mut in_flight: Vec<u64> = Vec::new();
+    // 最近一次有检测结果的代次：过期的结果返回时，这一代已经有结果就不再重测
+    let mut tested: Option<u64> = None;
+    // 最新的代次，给检测线程看：自己的代次过期了就不再查剩下的服务（macOS 上结束检测子进程），
+    // 早点让出名额给新的检测
+    let latest = Arc::new(AtomicU64::new(generation));
     let mut next_check: Option<Instant> = Some(Instant::now());
     let mut debounce_until: Option<Instant> = None;
     // 这一轮网络变化开始的时刻：变化一直不停时，防抖最多推迟到这之后 MAX_SETTLE
@@ -324,20 +404,33 @@ fn run(
     // 拦截后端打开失败（不是用户要求的模拟）、网卡变化监听注册失败时，按退避间隔重新尝试
     let mut backend_retry = Backoff::new(!dry_run && status.simulated && cfg!(any(windows, target_os = "macos")));
     let mut watch_retry = Backoff::new(watcher.is_none() && cfg!(any(windows, target_os = "macos")));
+    // 定时自检拦截规则；规则推送给网络扩展后等确认的宽限时间过了再看一次状态
+    let mut next_health: Option<Instant> = Some(later(HEALTH_INTERVAL));
+    let mut ack_recheck: Option<Instant> = None;
+    // 有暂不存在的程序在等它出现（Windows）：下一次查它出现了没有的时刻。记在循环外，其他事件不会把它往后推
+    let mut next_file_check: Option<Instant> = None;
 
-    let start_check = |checking: &mut bool, detector: &Arc<Detectors>, generation: u64| {
-        if *checking {
+    let start_check = |in_flight: &mut Vec<u64>, detector: &Arc<Detectors>, generation: u64| {
+        // 这一代已经在测；或者已经有两个在跑（一个过期的、一个上一代的）：等它们返回再说
+        if in_flight.contains(&generation) || in_flight.len() >= 2 {
             return;
         }
-        *checking = true;
+        in_flight.push(generation);
+        latest.store(generation, Ordering::Relaxed);
         let det = detector.clone();
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            // 检测里出现 panic 也要回报结果，否则 checking 一直为真，之后再也不会检测
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| det.detect()))
+        let done = tx.clone();
+        let current = latest.clone();
+        let spawned = std::thread::Builder::new().name("detect".into()).spawn(move || {
+            let stale = || current.load(Ordering::Relaxed) != generation;
+            // 检测里出现 panic 也要回报结果，否则一直算作正在检测，这一代再也不会检测
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| det.detect_until(&stale)))
                 .unwrap_or_else(|_| Err(anyhow!("检测线程异常退出")));
-            let _ = tx.send(Event::Detected { generation, result });
+            let _ = done.send(Event::Detected { generation, result });
         });
+        if let Err(e) = spawned {
+            // 开不出线程（资源耗尽）：当作一次失败的检测，按失败处理，稍后重试
+            let _ = tx.send(Event::Detected { generation, result: Err(anyhow!("无法创建检测线程: {e}")) });
+        }
     };
 
     // VPN 守护中的网卡断开时立即阻断。返回是否因此阻断了
@@ -365,7 +458,7 @@ fn run(
         }};
     }
 
-    update_status(&mut status, &ctrl, checking);
+    update_status(&mut status, &ctrl, false);
     status.vpn_connected = vpn::names(&vpn_links);
     reporter(&status);
     // 上一次报告的状态：没有变化时不再报告（每个事件、每次定时器到期都会走一遍循环）
@@ -377,8 +470,16 @@ fn run(
         } else {
             next_retry = None;
         }
+        if ctrl.waiting_for_files() {
+            next_file_check.get_or_insert_with(|| later(RETRY_INTERVAL));
+        } else {
+            next_file_check = None;
+        }
         let deadline =
-            [next_check, debounce_until, next_retry, backend_retry.at, watch_retry.at].into_iter().flatten().min();
+            [next_check, debounce_until, next_retry, backend_retry.at, watch_retry.at, next_health, ack_recheck, next_file_check]
+                .into_iter()
+                .flatten()
+                .min();
         let event = match deadline {
             Some(d) => rx.recv_timeout(d.saturating_duration_since(Instant::now())),
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -438,7 +539,7 @@ fn run(
             Ok(Event::CheckNow) => {
                 log::info!("手动触发检测");
                 next_check = None;
-                start_check(&mut checking, &detector, generation);
+                start_check(&mut in_flight, &detector, generation);
             }
             Ok(Event::Reconfigure(new_cfg, version)) => {
                 log::info!(
@@ -447,14 +548,19 @@ fn run(
                     new_cfg.whitelist.len()
                 );
                 detector = Arc::new(Detectors::new(&new_cfg));
-                watch_version += 1;
                 {
-                    let mut w = watch.lock().unwrap();
-                    let clear = w.clear_learned;
-                    let confirm = std::mem::take(&mut w.confirm);
-                    *w = WatchSettings::from_config(&new_cfg, watch_version);
-                    w.clear_learned = clear;
-                    w.confirm = confirm;
+                    // 识别用到的设置变了才换版本：版本一变，识别线程会立即把受控应用所在的目录整个重扫一遍
+                    // （只改了白名单等其他设置时不必）
+                    let mut w = watch.lock().unwrap_or_else(PoisonError::into_inner);
+                    let new = WatchSettings::from_config(&new_cfg, w.version + 1);
+                    if (&new.apps, new.mode, new.include_app_dir, &new.exclude) != (&w.apps, w.mode, w.include_app_dir, &w.exclude) {
+                        // 还没被识别线程取走的请求（清空记录、确认浏览器）保留
+                        let clear = w.clear_learned;
+                        let confirm = std::mem::take(&mut w.confirm);
+                        *w = new;
+                        w.clear_learned = clear;
+                        w.confirm = confirm;
+                    }
                 }
                 status.config_version = version;
                 status.config_apply_error = match ctrl.reconfigure(*new_cfg) {
@@ -464,16 +570,15 @@ fn run(
                         Some(format!("{e:#}"))
                     }
                 };
-                // 守护的网卡设置可能变了：不再算 VPN 的网卡不再守护（而不是当作断开）
+                // 守护的网卡按新配置和现在的网卡重新确定：不再算 VPN 的网卡不再守护（而不是当作断开）；
+                // 新配置让阻断变成了放行（例如白名单加上了当前出口）、刚打开 VPN 守护或者改了 VPN 网卡时，
+                // 现在连着的 VPN 网卡立即开始守护，不等这次重新检测返回：检测期间 VPN 断开也立即阻断
                 vpn_links = vpn::links(&adapters, &ctrl.config().vpn);
                 status.vpn_connected = vpn::names(&vpn_links);
-                if !ctrl.config().vpn.guard {
-                    guarded.clear();
-                }
-                guarded.retain(|g| vpn_links.iter().any(|l| l.same(g)));
+                guarded = guard_links(&ctrl, &adapters);
                 generation += 1;
                 next_check = None;
-                start_check(&mut checking, &detector, generation);
+                start_check(&mut in_flight, &detector, generation);
             }
             Ok(Event::ExtraApps(Found { extra, pending })) => {
                 if extra != status.extra_apps {
@@ -486,10 +591,10 @@ fn run(
                 status.pending_children = pending;
             }
             Ok(Event::ClearLearned) => {
-                watch.lock().unwrap().clear_learned = true;
+                watch.lock().unwrap_or_else(PoisonError::into_inner).clear_learned = true;
             }
             Ok(Event::ConfirmChild(path)) => {
-                watch.lock().unwrap().confirm.push(path);
+                watch.lock().unwrap_or_else(PoisonError::into_inner).confirm.push(path);
             }
             Ok(Event::Adapters(a)) => {
                 adapters = a;
@@ -508,9 +613,13 @@ fn run(
                 }
             }
             Ok(Event::Refresh) => {}
+            Ok(Event::ConfigVersion(v)) => status.config_version = v,
             Ok(Event::Detected { generation: g, result }) => {
-                checking = false;
+                if let Some(i) = in_flight.iter().position(|x| *x == g) {
+                    in_flight.swap_remove(i);
+                }
                 if g == generation {
+                    tested = Some(generation);
                     let ok = result.is_ok();
                     if let Err(e) = ctrl.on_detection(result) {
                         log::error!("{e:#}");
@@ -528,16 +637,18 @@ fn run(
                     if !guarded.is_empty() && vcfg.check_interval_secs > 0 {
                         interval = interval.min(Duration::from_secs(vcfg.check_interval_secs));
                     }
-                    // 网络变化后的下一次检测提前，以便 VPN 等慢速连接建立后尽快放行
-                    let wait = if after_change { interval.min(Duration::from_secs(15)) } else { interval };
+                    let wait = next_wait(interval, after_change, if ok { 0 } else { ctrl.failures() });
                     after_change = false;
                     if debounce_until.is_none() {
                         next_check = Some(later(wait));
                     }
-                } else if debounce_until.is_none() {
-                    // 检测期间网络或配置变了，结果作废，立刻重测
+                } else {
+                    // 检测期间网络或配置变了，结果作废。这一代还没开始测（检测名额满了）时立刻重测；
+                    // 已经测完的不重测，下一次定时检测照常（否则失败时连续失败次数会多算）
                     log::debug!("丢弃过期的检测结果");
-                    start_check(&mut checking, &detector, generation);
+                    if debounce_until.is_none() && tested != Some(generation) {
+                        start_check(&mut in_flight, &detector, generation);
+                    }
                 }
             }
             // 到期的定时任务在下面统一处理：持续有事件时也照样按时执行
@@ -553,11 +664,11 @@ fn run(
                 change_started = None;
                 after_change = true;
                 log::info!("网络发生变化，重新检测出口 IP");
-                start_check(&mut checking, &detector, generation);
+                start_check(&mut in_flight, &detector, generation);
             }
             if next_check.is_some_and(|d| d <= now) {
                 next_check = None;
-                start_check(&mut checking, &detector, generation);
+                start_check(&mut in_flight, &detector, generation);
             }
             if backend_retry.due(now) {
                 match open_backend(ctrl.config(), tx.clone()) {
@@ -572,7 +683,7 @@ fn run(
                         // 模拟期间的检测不算数：重新检测
                         generation += 1;
                         next_check = None;
-                        start_check(&mut checking, &detector, generation);
+                        start_check(&mut in_flight, &detector, generation);
                     }
                     Err(e) => {
                         let wait = backend_retry.failed();
@@ -592,16 +703,19 @@ fn run(
                     watch_retry.failed();
                 }
             }
+            // 到了查等着出现的程序的时候（现查，不用缓存的结果）：出现了就现在补上规则，不等重试间隔。
+            // 下一次的时刻在循环开头重新安排（还有程序在等时）
+            if next_file_check.is_some_and(|d| d <= now) {
+                next_file_check = None;
+                if ctrl.files_appeared() {
+                    next_retry = Some(now);
+                }
+            }
             if next_retry.is_some_and(|d| d <= now) {
                 next_retry = None;
                 let was_blocked = ctrl.is_blocked();
-                match ctrl.retry_pending() {
-                    Err(e) => log::warn!("重试同步阻断规则失败，稍后再试: {e:#}"),
-                    // 应用新配置时没完成的部分已经重试成功：这一版配置现在生效了
-                    Ok(()) if !ctrl.needs_retry() && status.config_apply_error.take().is_some() => {
-                        log::info!("配置（版本 {}）已生效", status.config_version);
-                    }
-                    Ok(()) => {}
+                if let Err(e) = ctrl.retry_pending() {
+                    log::warn!("重试同步阻断规则失败，稍后再试: {e:#}");
                 }
                 // 重试让放行生效了：与检测后直接放行一样，开始守护正在使用的 VPN 网卡、按守护间隔检测
                 if was_blocked && !ctrl.is_blocked() {
@@ -616,6 +730,30 @@ fn run(
                     }
                 }
             }
+            if next_health.is_some_and(|d| d <= now) {
+                next_health = Some(later(HEALTH_INTERVAL));
+                // 模拟模式下没有真正装上的规则可查
+                if !status.simulated {
+                    if let Err(e) = ctrl.health_check() {
+                        log::error!("拦截规则自检发现问题，稍后重试: {e:#}");
+                    }
+                }
+            }
+            if ack_recheck.is_some_and(|d| d <= now) {
+                // 只是到时间重新算一遍状态（见下面的 update_status）
+                ack_recheck = None;
+            }
+        }
+
+        // 应用新配置时没完成的部分（规则同步、切换）都已经完成，或者被之后的决定取代：这一版配置现在生效了
+        if status.config_apply_error.is_some() && !ctrl.needs_retry() {
+            status.config_apply_error = None;
+            log::info!("配置（版本 {}）已生效", status.config_version);
+        }
+        let v = feed_version();
+        if v != feed_seen {
+            feed_seen = v;
+            ack_recheck = Some(later(ACK_RECHECK));
         }
 
         // 没有要保护的对象时不守护，也不定时检查网卡（网络变化通知照样更新界面上的 VPN 状态）
@@ -625,9 +763,10 @@ fn run(
         }
         status.vpn_guarded = vpn::names(&guarded);
         status.generation = generation;
+        latest.store(generation, Ordering::Relaxed);
         vpn_watch.set_active(!guarded.is_empty());
         vpn_watch.set_paused(idle);
-        update_status(&mut status, &ctrl, checking);
+        update_status(&mut status, &ctrl, in_flight.contains(&generation));
         if status != reported {
             reporter(&status);
             reported.clone_from(&status);
@@ -670,6 +809,18 @@ fn guard_links(ctrl: &Controller, adapters: &[Adapter]) -> Vec<vpn::Link> {
     } else {
         Vec::new()
     }
+}
+
+/// 一次检测完成后等多久再测：平时是检测间隔；网络变化后的下一次检测提前（最多 15 秒），
+/// 以便 VPN 等慢速连接建立后尽快放行；检测失败（`failures` 是连续失败次数）时很快再测一次
+/// （5、10、20、40 秒……），而不是等满一个间隔：连续失败够了次数才按设置阻断或放行，网络恢复后也能尽快放行。
+/// 都不超过检测间隔。
+fn next_wait(interval: Duration, after_change: bool, failures: u32) -> Duration {
+    let mut wait = if after_change { interval.min(Duration::from_secs(15)) } else { interval };
+    if failures > 0 {
+        wait = wait.min(DETECT_RETRY.saturating_mul(1 << (failures - 1).min(16)));
+    }
+    wait
 }
 
 /// 防抖的截止时刻：每次变化都从现在起再等 `debounce`，但从这一轮变化开始算最多等 [`max_settle`]。
@@ -732,6 +883,17 @@ fn update_status(s: &mut Status, ctrl: &Controller, checking: bool) {
     s.degraded = ctrl.degraded();
     s.limitation = ctrl.limitation();
     s.leak_lock = ctrl.leak_lock();
+}
+
+/// 推送给 macOS 网络扩展的规则的版本（见 `filterfeed`；其他平台没有网络扩展，始终为 0）。
+#[cfg(target_os = "macos")]
+fn feed_version() -> u64 {
+    crate::filterfeed::hub().version()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn feed_version() -> u64 {
+    0
 }
 
 /// 网卡/地址/路由变化监听；返回值需保持存活。
@@ -825,6 +987,220 @@ mod tests {
         let mut raw = crate::config::RawConfig::default();
         raw.leak_lock.enabled = true;
         assert!(!nothing_to_protect(&Config::from_raw(raw).unwrap()));
+    }
+
+    #[test]
+    fn failed_checks_are_retried_sooner() {
+        let s = Duration::from_secs;
+        assert_eq!(next_wait(s(60), false, 0), s(60));
+        assert_eq!(next_wait(s(60), true, 0), s(15));
+        let waits: Vec<Duration> = (1..=6).map(|n| next_wait(s(60), false, n)).collect();
+        assert_eq!(waits, [s(5), s(10), s(20), s(40), s(60), s(60)]);
+        assert_eq!(next_wait(s(60), false, u32::MAX), s(60));
+        // 检测间隔本来就短：不会因为失败反而变长
+        assert_eq!(next_wait(s(3), false, 1), s(3));
+        assert_eq!(next_wait(s(600), true, 2), s(10));
+    }
+
+    #[test]
+    fn panic_payload_is_readable() {
+        let p = std::panic::catch_unwind(|| panic!("出错了 {}", 1)).unwrap_err();
+        assert_eq!(panic_message(p.as_ref()), "出错了 1");
+        let p = std::panic::catch_unwind(|| std::panic::panic_any(7u8)).unwrap_err();
+        assert_eq!(panic_message(p.as_ref()), "未知原因");
+    }
+
+    /// 等网络扩展确认规则的宽限时间过了才重新算状态，否则「还没确认」的提示出不来。
+    #[cfg(unix)]
+    #[test]
+    fn ack_recheck_is_after_grace() {
+        assert!(ACK_RECHECK > crate::filterfeed::ACK_GRACE);
+    }
+
+    // 下面几个测试真的运行引擎循环。与 tests/ 里的引擎测试一样不在 macOS 上跑（以 root 运行时检测走降权子进程，
+    // 测试程序不认识那个子命令）；它们测的是与平台无关的引擎逻辑。
+
+    /// 本机的假检测服务：每个请求都回复 `ip`。
+    #[cfg(not(target_os = "macos"))]
+    fn ip_server(ip: &'static str) -> u16 {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut b = [0u8; 2048];
+                let _ = s.read(&mut b);
+                let body = format!("{ip}\n");
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        port
+    }
+
+    /// 一个受控应用、只用本机假检测服务的配置。
+    #[cfg(not(target_os = "macos"))]
+    fn local_config(port: u16, whitelist: &str) -> Config {
+        let mut raw = crate::config::RawConfig { whitelist: vec![whitelist.into()], ..Default::default() };
+        raw.apps = vec![if cfg!(windows) { r"C:\a\curl.exe" } else { "/usr/bin/curl" }.into()];
+        raw.detect.services = vec![format!("http://127.0.0.1:{port}/")];
+        Config::from_raw(raw).unwrap()
+    }
+
+    /// 网络状态一直不变：系统发来的网络通知都当作没有实际变化。
+    #[cfg(not(target_os = "macos"))]
+    fn fixed_state() -> StateFn {
+        let ip: IpAddr = "192.168.1.5".parse().unwrap();
+        let snap = Snapshot::from_parts(
+            vec![("eth0".into(), "eth0".into(), vec![ip])],
+            None,
+            std::collections::BTreeMap::new(),
+            Some(ip),
+            None,
+        );
+        Arc::new(move |_| Some(snap.clone()))
+    }
+
+    /// 模仿 Windows 后端对暂不存在的程序的处理：程序不在时加不上规则，也不算 has_pending，只报告在等它出现；
+    /// has_pending 最多每 5 秒查一次文件（其间沿用上一次的结果），files_appeared 现查。
+    #[cfg(not(target_os = "macos"))]
+    struct WaitingFw {
+        exists: Arc<AtomicBool>,
+        installed: Arc<AtomicBool>,
+        /// 引擎调用 files_appeared 的次数。
+        checks: Arc<AtomicU64>,
+        blocked: bool,
+        cached: std::cell::Cell<Option<(Instant, bool)>>,
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    impl WaitingFw {
+        fn look(&self) -> bool {
+            let v = self.exists.load(Ordering::SeqCst);
+            self.cached.set(Some((Instant::now(), v)));
+            v
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    impl Firewall for WaitingFw {
+        fn block(&mut self) -> Result<()> {
+            self.blocked = true;
+            Ok(())
+        }
+        fn unblock(&mut self) -> Result<()> {
+            self.blocked = false;
+            Ok(())
+        }
+        fn is_blocked(&self) -> bool {
+            self.blocked
+        }
+        fn set_rules(&mut self, _: crate::controller::Rules) -> Result<()> {
+            self.cached.set(None);
+            if self.exists.load(Ordering::SeqCst) {
+                self.installed.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+        fn has_pending(&self) -> bool {
+            if self.installed.load(Ordering::SeqCst) {
+                return false;
+            }
+            match self.cached.get() {
+                Some((at, v)) if at.elapsed() < RETRY_INTERVAL => v,
+                _ => self.look(),
+            }
+        }
+        fn waiting_for_files(&self) -> bool {
+            !self.installed.load(Ordering::SeqCst)
+        }
+        fn files_appeared(&self) -> bool {
+            self.checks.fetch_add(1, Ordering::SeqCst);
+            self.look()
+        }
+    }
+
+    /// 等着出现的程序出现了：最多一个检查间隔（5 秒）就补上规则。事件不断（网卡通知、刷新）时也一样，
+    /// 不会被一直往后推，也不会再多等一个重试间隔。
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn appeared_file_is_blocked_within_one_check_despite_events() {
+        let exists = Arc::new(AtomicBool::new(false));
+        let installed = Arc::new(AtomicBool::new(false));
+        let checks = Arc::new(AtomicU64::new(0));
+        let (e, i, c) = (exists.clone(), installed.clone(), checks.clone());
+        let make = move || -> Box<dyn Firewall> {
+            Box::new(WaitingFw { exists: e, installed: i, checks: c, blocked: false, cached: Default::default() })
+        };
+        let port = ip_server("203.0.113.9");
+        let reporter: Reporter = Arc::new(|_| {});
+        let eng = spawn_backend(
+            local_config(port, "203.0.113.0/24"),
+            Backend::Custom(Box::new(make)),
+            Box::new(|| 0),
+            false,
+            None,
+            reporter,
+            fixed_state(),
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!installed.load(Ordering::SeqCst));
+
+        // 程序出现了；其间事件不断（每 0.2 秒一个）
+        let t0 = Instant::now();
+        exists.store(true, Ordering::SeqCst);
+        while !installed.load(Ordering::SeqCst) {
+            assert!(t0.elapsed() < Duration::from_secs(6), "程序出现 6 秒了还没有补上规则");
+            eng.send(Event::Refresh);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        // 按检查间隔现查，不是每个事件都去查文件
+        let n = checks.load(Ordering::SeqCst);
+        assert!((1..=2).contains(&n), "查了 {n} 次");
+        // 补上之后不再等
+        std::thread::sleep(Duration::from_millis(5500));
+        assert_eq!(checks.load(Ordering::SeqCst), n);
+        let _ = eng.shutdown();
+    }
+
+    /// 启动时第一次提交的规则（启动先阻断）网络扩展一直没有确认：确认的宽限时间一过界面上就有提示，
+    /// 不用等下一个事件或下一次自检（15 秒后）。
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn unacked_first_rules_are_reported_after_grace() {
+        use crate::filterfeed::{FeedFirewall, FilterHello, FilterHub, CAP_ACK, CAP_BLOCK_IPV6};
+        let hub: &'static FilterHub = Box::leak(Box::default());
+        // 支持确认的扩展连着，但一直不确认
+        let caps = vec![CAP_BLOCK_IPV6.into(), CAP_ACK.into()];
+        let _ext = hub.register(FilterHello { version: "0.9.20".into(), protocol: 1, caps });
+        // 出口不在白名单：一直阻断，启动之后规则不再变
+        let port = ip_server("203.0.113.9");
+        let last: Arc<Mutex<Option<Status>>> = Arc::default();
+        let l = last.clone();
+        let reporter: Reporter = Arc::new(move |s| *l.lock().unwrap() = Some(s.clone()));
+        let make = move || -> Box<dyn Firewall> { Box::new(FeedFirewall::new(Box::new(DryRunFirewall::default()), hub)) };
+        let t = Instant::now();
+        let eng = spawn_backend(
+            local_config(port, "198.51.100.0/24"),
+            Backend::Custom(Box::new(make)),
+            Box::new(move || hub.version()),
+            false,
+            None,
+            reporter,
+            fixed_state(),
+        );
+        loop {
+            let s = last.lock().unwrap().clone();
+            if s.as_ref().and_then(|s| s.degraded.as_deref()).is_some_and(|d| d.contains("还没有确认")) {
+                let s = s.unwrap();
+                assert!(s.blocked && s.verified_generation.is_some(), "{s:?}");
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(6), "宽限时间过了还没有提示：{s:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(t.elapsed() > crate::filterfeed::ACK_GRACE);
+        assert_eq!(hub.version(), 1, "启动之后规则没有再变");
+        let _ = eng.shutdown();
     }
 
     #[test]

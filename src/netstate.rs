@@ -71,15 +71,12 @@ impl Snapshot {
     /// 按网卡列表（引擎刚列出的）读取当前状态。`adapters` 为 None（列不出网卡）时返回 None。
     pub fn take(adapters: Option<&[Adapter]>) -> Option<Snapshot> {
         let adapters = adapters?;
-        let routes = platform::routes();
-        let mut ifnames = BTreeMap::new();
-        if let Some(list) = &routes {
-            for r in list {
-                ifnames.entry(r.ifindex).or_insert_with(|| platform::if_name(r.ifindex));
-            }
-        }
+        let (routes, ifnames) = match platform::routes() {
+            Some((routes, names)) => (Some(routes), names),
+            None => (None, BTreeMap::new()),
+        };
         Some(Snapshot::from_parts(
-            adapters.iter().map(|a| (a.id.clone(), a.name.clone(), a.addrs.clone())).collect(),
+            nic_list(adapters, cfg!(target_os = "macos")),
             routes,
             ifnames,
             source(false),
@@ -158,6 +155,8 @@ impl Snapshot {
         }
 
         match (&self.routes, &newer.routes) {
+            // 大多数通知前后路由表完全一样：整表相等就不必按地址族筛选、求差集
+            (Some(ra), Some(rb)) if ra == rb => {}
             (Some(ra), Some(rb)) => {
                 let ra: BTreeSet<&Route> = ra.iter().filter(|r| keep(&r.dst)).collect();
                 let rb: BTreeSet<&Route> = rb.iter().filter(|r| keep(&r.dst)).collect();
@@ -223,6 +222,16 @@ pub fn changed(old: Option<&Snapshot>, new: Option<&Snapshot>, ipv6: Ipv6Mode) -
     }
 }
 
+/// 参与比较的网卡（标识、名称、地址）。`skip_ignored`（macOS）：跳过 AirDrop、低延迟 Wi-Fi 等
+/// 不关心的接口（见 [`ignored_interface`]）：它们频繁开关、换地址，与出口无关，路由里同样跳过。
+fn nic_list(adapters: &[Adapter], skip_ignored: bool) -> Vec<(String, String, Vec<IpAddr>)> {
+    adapters
+        .iter()
+        .filter(|a| !(skip_ignored && ignored_interface(&a.name)))
+        .map(|a| (a.id.clone(), a.name.clone(), a.addrs.clone()))
+        .collect()
+}
+
 /// 系统去公网时选用的源地址：UDP 套接字 connect 一个固定的公网地址，只查路由表、不发数据包。
 fn source(v6: bool) -> Option<IpAddr> {
     let (bind, target) = if v6 { ("[::]:0", "[2001:4860:4860::8888]:443") } else { ("0.0.0.0:0", "8.8.8.8:443") };
@@ -238,8 +247,9 @@ pub fn ignored_interface(name: &str) -> bool {
 
 /// 解析 macOS `sysctl(NET_RT_DUMP)` 的结果：一串 rt_msghdr，每条后面跟着 rtm_addrs 指明的地址。
 /// 只保留启用的网段路由（不含主机路由、ARP/邻居表项、按目的地克隆的路由、组播和广播路由）。
+/// 同时返回查过的接口名称：每个接口只查一次（macOS 上每查一次名称都要把全部网卡列一遍）。
 #[cfg(any(test, target_os = "macos"))]
-pub fn parse_rt_dump(buf: &[u8], if_name: impl Fn(u32) -> String) -> Vec<Route> {
+pub fn parse_rt_dump(buf: &[u8], if_name: impl Fn(u32) -> String) -> (Vec<Route>, BTreeMap<u32, String>) {
     /// rt_msghdr 的长度（macOS：12 个字段 + 14 个 u32 的 rt_metrics）。
     const HDR: usize = 92;
     const RTF_UP: i32 = 0x1;
@@ -251,6 +261,7 @@ pub fn parse_rt_dump(buf: &[u8], if_name: impl Fn(u32) -> String) -> Vec<Route> 
     let u16_at = |b: &[u8], o: usize| u16::from_ne_bytes([b[o], b[o + 1]]);
     let i32_at = |b: &[u8], o: usize| i32::from_ne_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
     let mut out = Vec::new();
+    let mut names: BTreeMap<u32, String> = BTreeMap::new();
     let mut off = 0;
     while off + 4 <= buf.len() {
         let len = u16_at(buf, off) as usize;
@@ -298,13 +309,13 @@ pub fn parse_rt_dump(buf: &[u8], if_name: impl Fn(u32) -> String) -> Vec<Route> 
                 }
             }
         }
-        let name = if_name(index);
-        if ignored_interface(&name) {
+        let name = names.entry(index).or_insert_with(|| if_name(index));
+        if ignored_interface(name) {
             continue;
         }
         out.push(Route { dst, prefix, ifindex: index, gateway: gw.filter(|g| !g.is_unspecified()) });
     }
-    out
+    (out, names)
 }
 
 /// sockaddr_in / sockaddr_in6 里的地址；其他类型（AF_LINK 等）为 None。
@@ -330,6 +341,7 @@ fn sockaddr_ip(sa: &[u8]) -> Option<IpAddr> {
 
 #[cfg(windows)]
 mod platform {
+    use std::collections::BTreeMap;
     use std::net::IpAddr;
 
     use windows::Win32::NetworkManagement::IpHelper::{
@@ -353,8 +365,8 @@ mod platform {
         }
     }
 
-    /// 路由表（IPv4 + IPv6）；读取失败时为 None。
-    pub fn routes() -> Option<Vec<Route>> {
+    /// 路由表（IPv4 + IPv6）和路由里出现的接口的名称；读取失败时为 None。
+    pub fn routes() -> Option<(Vec<Route>, BTreeMap<u32, String>)> {
         let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
         // SAFETY: 系统分配的表在 FreeMibTable 之前一直有效；只读取前 NumEntries 行
         unsafe {
@@ -363,7 +375,7 @@ mod platform {
             }
             let n = (*table).NumEntries as usize;
             let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), n);
-            let out = rows
+            let out: Vec<Route> = rows
                 .iter()
                 .filter_map(|r| {
                     Some(Route {
@@ -375,7 +387,11 @@ mod platform {
                 })
                 .collect();
             FreeMibTable(table as *const _);
-            Some(out)
+            let mut names = BTreeMap::new();
+            for r in &out {
+                names.entry(r.ifindex).or_insert_with(|| if_name(r.ifindex));
+            }
+            Some((out, names))
         }
     }
 
@@ -396,10 +412,12 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
+    use std::collections::BTreeMap;
+
     use super::Route;
 
-    /// 路由表（sysctl NET_RT_DUMP）；读取失败时为 None。
-    pub fn routes() -> Option<Vec<Route>> {
+    /// 路由表（sysctl NET_RT_DUMP）和路由里出现的接口的名称；读取失败时为 None。
+    pub fn routes() -> Option<(Vec<Route>, BTreeMap<u32, String>)> {
         let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_DUMP, 0];
         let mut len: libc::size_t = 0;
         // SAFETY: 先问长度，再按长度（留出余量）读取；两次之间路由表变大时重试
@@ -437,14 +455,12 @@ mod platform {
 /// 其他平台（只用于开发）：没有路由表，只比较网卡地址和源地址。
 #[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
+    use std::collections::BTreeMap;
+
     use super::Route;
 
-    pub fn routes() -> Option<Vec<Route>> {
+    pub fn routes() -> Option<(Vec<Route>, BTreeMap<u32, String>)> {
         None
-    }
-
-    pub fn if_name(_index: u32) -> String {
-        String::new()
     }
 }
 
@@ -652,13 +668,20 @@ mod tests {
         // IPv6：fdfe:dcba:9876::/126 → utun4；fe80::%utun4/64（内核嵌入了接口索引）
         buf.extend(msg(12, UP, &[(1, sin6("fdfe:dcba:9876::")), (2, link.clone()), (4, sin6("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffc"))]));
         buf.extend(msg(12, UP, &[(1, sin6("fe80:c::")), (2, link.clone()), (4, sin6("ffff:ffff:ffff:ffff::"))]));
-        let names = |i: u32| match i {
-            7 => "en0".to_owned(),
-            12 => "utun4".to_owned(),
-            20 => "awdl0".to_owned(),
-            _ => String::new(),
+        let lookups = std::cell::Cell::new(0);
+        let names = |i: u32| {
+            lookups.set(lookups.get() + 1);
+            match i {
+                7 => "en0".to_owned(),
+                12 => "utun4".to_owned(),
+                20 => "awdl0".to_owned(),
+                _ => String::new(),
+            }
         };
-        let got = parse_rt_dump(&buf, names);
+        let (got, seen) = parse_rt_dump(&buf, names);
+        // 每个接口只查一次名称，查到的名称一并返回（写日志用）
+        assert_eq!(lookups.get(), 3);
+        assert_eq!(seen.get(&12).map(String::as_str), Some("utun4"));
         assert_eq!(
             got,
             vec![
@@ -673,7 +696,30 @@ mod tests {
         let kept: Vec<_> = got.into_iter().filter(keep_route).collect();
         assert_eq!(kept.len(), 4);
         // 截断的数据不会越界
-        assert!(parse_rt_dump(&buf[..50], names).is_empty());
+        assert!(parse_rt_dump(&buf[..50], names).0.is_empty());
+    }
+
+    /// macOS：AirDrop、低延迟 Wi-Fi 等接口不参与比较（它们的路由本来就跳过），其他平台照常列入。
+    #[test]
+    fn ignored_interfaces_are_not_compared() {
+        let a = |name: &str, id: &str, addr: &str| Adapter {
+            name: name.into(),
+            id: id.into(),
+            description: String::new(),
+            if_type: 0,
+            addrs: vec![addr.parse().unwrap()],
+        };
+        let list = [a("en0", "4", "192.168.1.5"), a("awdl0", "11", "fd00::1"), a("llw0", "12", "fd00::2"), a("utun4", "20", "10.8.0.2")];
+        let ids = |skip| nic_list(&list, skip).into_iter().map(|n| n.0).collect::<Vec<_>>();
+        assert_eq!(ids(true), ["4", "20"]);
+        assert_eq!(ids(false), ["4", "11", "12", "20"]);
+        // AirDrop 接口换了地址：不算变化
+        let snap = |extra: &str| {
+            let mut l = list.to_vec();
+            l[1].addrs = vec![extra.parse().unwrap()];
+            Snapshot::from_parts(nic_list(&l, true), None, BTreeMap::new(), None, None)
+        };
+        assert_eq!(changed(Some(&snap("fd00::1")), Some(&snap("fd00::9")), Ipv6Mode::Check), None);
     }
 
     /// 在本机上取两次快照：网络没变时两次相同（这台机器的网络在测试期间应当是稳定的）。

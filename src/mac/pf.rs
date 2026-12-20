@@ -15,17 +15,22 @@
 //!   例外程序在这里不生效。防泄露锁要放行代理程序时按账户放行（`allow_users`，通常是 root）；
 //!   为了让用户知道代理内核以哪个账户运行，这里会查出是哪个程序建了现在连着的 utun 虚拟网卡。
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
 use super::paths::PF_LOCK;
-use crate::controller::{Firewall, Rules};
+use crate::controller::{Firewall, Rules, PF_NOT_APPLIED};
 use crate::leaklock::{LeakLockStatus, TunOwner};
 use crate::pfrules::{self, ANCHOR};
 
 const PFCTL: &str = "/sbin/pfctl";
+
+/// pfctl 最长运行时间：超过就杀掉，当作失败（不让引擎线程一直卡在一次 pfctl 上）。
+const PFCTL_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub struct PfFirewall {
     blocked: bool,
@@ -38,6 +43,8 @@ pub struct PfFirewall {
     synced_once: bool,
     /// 上次同步 pf 规则失败：引擎会定时重试（见 has_pending），直到规则真正装上。
     dirty: bool,
+    /// 上次同步、自检失败的原因（`dirty` 时界面上显示，见 `degraded`）。
+    last_error: Option<String>,
     /// 本进程上次清空锚点之后没有再装过规则：放行时不必再运行一次 `pfctl -F`。
     /// 启动时为 false（上次异常退出可能留下了规则），第一次放行一定清空一次。
     anchor_empty: bool,
@@ -83,20 +90,79 @@ pub fn anchor_in_use() -> bool {
     matches!(try_lock(), Ok(None))
 }
 
+/// 子进程的看门狗：到时间还没结束就杀掉它。[`Watchdog::finish`] 在收尸（wait）之前调用，
+/// 之后不会再杀：不会误杀重用了这个进程号的其他进程。
+struct Watchdog {
+    /// None：还在运行；Some(true)：被看门狗杀掉了；Some(false)：已经正常结束。
+    state: Arc<(Mutex<Option<bool>>, Condvar)>,
+}
+
+impl Watchdog {
+    fn start(pid: u32, timeout: Duration) -> Self {
+        let state = Arc::new((Mutex::new(None), Condvar::new()));
+        let s = state.clone();
+        // 线程开不出来时没有看门狗，照常等 pfctl 结束
+        let _ = std::thread::Builder::new().name("pfctl-watchdog".into()).spawn(move || {
+            let (lock, cv) = &*s;
+            let g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let (mut g, _) = cv.wait_timeout_while(g, timeout, |st| st.is_none()).unwrap_or_else(PoisonError::into_inner);
+            if g.is_none() {
+                // SAFETY: 只发信号；进程还没被收尸（见 finish），进程号仍属于它
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                *g = Some(true);
+            }
+        });
+        Self { state }
+    }
+
+    /// 子进程的输出已经读完、马上要收尸：之后不再杀。返回它是不是被看门狗杀掉的。
+    fn finish(&self) -> bool {
+        let (lock, cv) = &*self.state;
+        let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let killed = g.unwrap_or(false);
+        *g = Some(killed);
+        cv.notify_all();
+        killed
+    }
+}
+
 fn pfctl(args: &[&str], stdin: Option<&str>) -> Result<String> {
     let mut cmd = Command::new(PFCTL);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
     let mut child = cmd.spawn().context("无法运行 pfctl")?;
-    if let Some(text) = stdin {
-        child.stdin.take().context("pfctl stdin")?.write_all(text.as_bytes())?;
+    let dog = Watchdog::start(child.id(), PFCTL_TIMEOUT);
+    // stderr 在另一个线程里读：写规则、读 stdout 的同时，pfctl 的报错输出也一直有人读，不会互相等着
+    let mut err_pipe = child.stderr.take();
+    let err_reader = std::thread::Builder::new().name("pfctl-stderr".into()).spawn(move || {
+        let mut v = Vec::new();
+        if let Some(p) = err_pipe.as_mut() {
+            let _ = p.read_to_end(&mut v);
+        }
+        v
+    });
+    // 写入失败（pfctl 提前退出、被看门狗杀掉）时照样往下走：等它结束，报告 pfctl 自己的输出
+    let wrote = match (stdin, child.stdin.take()) {
+        (Some(text), Some(mut pipe)) => pipe.write_all(text.as_bytes()),
+        _ => Ok(()),
+    };
+    let mut out = Vec::new();
+    if let Some(mut p) = child.stdout.take() {
+        let _ = p.read_to_end(&mut out);
     }
-    let out = child.wait_with_output()?;
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
-    if !out.status.success() {
+    let err = err_reader.ok().and_then(|h| h.join().ok()).unwrap_or_default();
+    let killed = dog.finish();
+    let status = child.wait().context("pfctl")?;
+    let mut text = String::from_utf8_lossy(&out).into_owned();
+    text.push_str(&String::from_utf8_lossy(&err));
+    if killed {
+        bail!("pfctl {} 超过 {} 秒没有结束，已终止", args.join(" "), PFCTL_TIMEOUT.as_secs());
+    }
+    if !status.success() {
         bail!("pfctl {} 失败: {}", args.join(" "), text.trim());
     }
+    // pfctl 报告成功、规则却没有全部写进去（不应该发生）：当作失败
+    wrote.with_context(|| format!("pfctl {} 失败：规则没有完整写入", args.join(" ")))?;
     Ok(text)
 }
 
@@ -105,22 +171,35 @@ pub fn flush_anchor() -> Result<()> {
     pfctl(&["-a", ANCHOR, "-F", "rules"], None).map(|_| ())
 }
 
+/// pf 主规则集不评估 `com.apple/*`：本工具锚点里的规则（包括原来的阻断规则）都不起作用。
+#[derive(Debug)]
+struct AnchorNotEvaluated(&'static str);
+
+impl std::fmt::Display for AnchorNotEvaluated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for AnchorNotEvaluated {}
+
 /// 确保主规则集会评估 `com.apple/*` 子锚点；主规则集还没加载（为空）时按 /etc/pf.conf 加载。
-/// 已经加载了不含这个锚点的自定义规则集时报告原因，而不是用 /etc/pf.conf 把它整个替换掉。
+/// 已经加载了不含这个锚点的自定义规则集时报告原因（[`AnchorNotEvaluated`]），而不是用 /etc/pf.conf 把它整个替换掉。
 fn ensure_main_anchor() -> Result<()> {
     let main = pfctl(&["-s", "rules"], None)?;
     if pfrules::has_apple_anchor(&main) {
         return Ok(());
     }
     if pfrules::has_loaded_rules(&main) {
-        bail!(
+        return Err(AnchorNotEvaluated(
             "当前加载的 pf 主规则集不包含 anchor \"com.apple/*\"（可能是其他防火墙软件或自定义的规则），\
-             无法装入本工具的规则。为避免覆盖它，本工具不会重新加载 /etc/pf.conf；请在该规则集中加入这个锚点"
-        );
+             无法装入本工具的规则。为避免覆盖它，本工具不会重新加载 /etc/pf.conf；请在该规则集中加入这个锚点",
+        )
+        .into());
     }
     let conf = std::fs::read_to_string("/etc/pf.conf").unwrap_or_default();
     if !pfrules::has_apple_anchor(&conf) {
-        bail!("/etc/pf.conf 中没有 anchor \"com.apple/*\"，无法装入规则（请恢复系统默认的 pf.conf）");
+        return Err(AnchorNotEvaluated("/etc/pf.conf 中没有 anchor \"com.apple/*\"，无法装入规则（请恢复系统默认的 pf.conf）").into());
     }
     log::info!("pf 主规则集未加载，按 /etc/pf.conf 加载");
     pfctl(&["-f", "/etc/pf.conf"], None)?;
@@ -155,6 +234,7 @@ impl PfFirewall {
             warned_allow_apps: false,
             synced_once: false,
             dirty: false,
+            last_error: None,
             anchor_empty: false,
             lock_ifaces: Vec::new(),
             lock_error: None,
@@ -196,6 +276,7 @@ impl PfFirewall {
     fn sync(&mut self) -> Result<()> {
         let r = self.sync_inner();
         self.dirty = r.is_err();
+        self.last_error = r.as_ref().err().map(|e| format!("{e:#}"));
         // 锁没装上的原因留给界面；装上了（或者没开锁）就清掉
         self.lock_error = match (&r, self.rules.leak_lock.is_some()) {
             (Err(e), true) => Some(format!("pf 规则没有装上：{e:#}")),
@@ -279,6 +360,9 @@ impl PfFirewall {
             return Ok(());
         }
         log::debug!("装入 pf 规则:\n{text}");
+        // 主规则集不再评估 com.apple/*（其他软件换了规则集）时锚点里的规则不起作用：报告失败、稍后重试，
+        // 而不是当作已经生效（主规则集被清空时按 /etc/pf.conf 重新加载）
+        ensure_main_anchor()?;
         // 先装规则再启用，避免 pf 已启用但规则还没到位的空档。整份规则一次替换：
         // 失败时原来的规则（包括原来的锁）保持不变
         self.anchor_empty = false;
@@ -297,6 +381,27 @@ impl PfFirewall {
             self.lock_ifaces = ifaces;
         }
         log::info!("pf 规则已生效：{}", what.join("；"));
+        Ok(())
+    }
+}
+
+impl PfFirewall {
+    /// 定时自检的检查部分：pf 有没有被关掉（重新启用）、主规则集还评估不评估 `com.apple/*`、
+    /// 本工具的锚点里规则还在不在（不在就重新装入）。
+    fn check_in_place(&mut self) -> Result<()> {
+        let info = pfctl(&["-s", "info"], None)?;
+        if pfrules::pf_enabled(&info) == Some(false) {
+            log::warn!("pf 被关掉了（其他软件或手动执行了 pfctl -d），重新启用");
+            // 关掉 pf 时系统收回了全部启用令牌
+            self.token = None;
+            self.enable()?;
+        }
+        ensure_main_anchor()?;
+        let ours = pfctl(&["-a", ANCHOR, "-s", "rules"], None)?;
+        if !pfrules::has_loaded_rules(&ours) {
+            log::warn!("本工具的 pf 规则不见了（可能被其他软件清掉），重新装入");
+            return self.sync();
+        }
         Ok(())
     }
 }
@@ -507,13 +612,27 @@ impl PfFirewall {
             self.blocked = blocked;
             return Ok(());
         }
+        // 已经是这个状态、上次同步也成功了：不用再运行 pfctl（控制器重新提交同一个决定时会走到这里）
+        if blocked == self.blocked && !self.dirty {
+            return Ok(());
+        }
         let before = self.blocked;
         self.blocked = blocked;
         let r = self.sync();
-        if r.is_err() {
-            self.blocked = before;
+        match r {
+            // 放行时主规则集不评估本工具的锚点（其他软件换了规则集）：锚点里原来的阻断规则本来就不起作用，
+            // 放行已经是事实（网络扩展也要跟着放行）。锚点里的锁、IPv6 规则没装上：`dirty` 让引擎继续重试，
+            // `degraded` 在界面上提示
+            Err(e) if !blocked && e.downcast_ref::<AnchorNotEvaluated>().is_some() => {
+                log::warn!("pf 规则没有生效，按已放行处理: {e:#}");
+                Ok(())
+            }
+            Err(e) => {
+                self.blocked = before;
+                Err(e)
+            }
+            Ok(()) => Ok(()),
         }
-        r
     }
 }
 
@@ -563,6 +682,22 @@ impl Firewall for PfFirewall {
         Ok(())
     }
 
+    /// 锚点里有规则时（阻断、始终阻断 IPv6、防泄露锁）才查；正在重试同步时不查（重试会重新装入）。
+    fn health_check(&mut self) -> Result<()> {
+        if self.anchor_empty || !self.synced_once || self.dirty {
+            return Ok(());
+        }
+        let r = self.check_in_place();
+        if let Err(e) = &r {
+            self.dirty = true;
+            self.last_error = Some(format!("{e:#}"));
+            if self.rules.leak_lock.is_some() && self.lock_error.is_none() {
+                self.lock_error = Some(format!("pf 规则没有生效：{e:#}"));
+            }
+        }
+        r
+    }
+
     fn leak_lock(&self) -> Option<LeakLockStatus> {
         self.rules.leak_lock.as_ref()?;
         let error = match &self.lock_error {
@@ -578,10 +713,21 @@ impl Firewall for PfFirewall {
     fn per_app(&self) -> bool {
         false
     }
+
+    /// pf 规则没装上、或者自检发现不起作用：引擎每 5 秒重试，其间界面不能只显示「已阻断」「已放行」。
+    fn degraded(&self) -> Option<String> {
+        let e = self.last_error.as_deref().filter(|_| self.dirty)?;
+        Some(format!("{PF_NOT_APPLIED}，每 5 秒自动重试：{e}"))
+    }
 }
 
 impl Drop for PfFirewall {
     fn drop(&mut self) {
+        // 引擎 panic 展开时不清理：阻断规则、防泄露锁留在 pf 里继续生效，服务被 launchd 重启后原子替换
+        if std::thread::panicking() {
+            log::error!("引擎异常退出，pf 规则保持不变");
+            return;
+        }
         if let Err(e) = flush_anchor() {
             log::error!("清空 pf 规则失败: {e:#}");
         }
