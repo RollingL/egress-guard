@@ -182,7 +182,7 @@ pub fn run(opts: Options) -> Result<()> {
         Loaded::Ok(c) => (c, None),
         Loaded::LastGood { cfg: c, error, broken } => {
             let msg = format!(
-                "后台服务已改用最近一次有效的配置运行（保护设置与上次成功保存时相同）。{}检查各项设置后点「保存并应用」，会覆盖有误的文件。{error}",
+                "后台服务已改用最近一次有效的配置。{}检查设置后点「保存并应用」，覆盖有误的文件。{error}",
                 saved_as(&broken)
             );
             (c, Some(msg))
@@ -195,7 +195,7 @@ pub fn run(opts: Options) -> Result<()> {
             let mut raw = RawConfig::default();
             raw.block_all.enabled = true;
             let msg = format!(
-                "为安全起见，后台服务正按默认设置运行并开启了全局断网。{}检查各项设置后点「保存并应用」，会覆盖损坏的文件。{e}",
+                "后台服务按默认设置运行并开启了全局断网。{}检查设置后点「保存并应用」，覆盖损坏的文件。{e}",
                 saved_as(&broken)
             );
             (Config::from_raw(raw)?, Some(msg))

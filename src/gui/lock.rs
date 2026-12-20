@@ -121,7 +121,7 @@ impl App {
         } else {
             p.accent
         };
-        theme::row(ui, p, "防泄露锁", Some("物理网卡只放行名单内的地址"), |ui| {
+        theme::row(ui, p, "防泄露锁", None, |ui| {
             if theme::text_button(ui, color, &format!("{text}  ›")).clicked() {
                 go = true;
             }
@@ -131,7 +131,7 @@ impl App {
 
     pub(super) fn leak_lock_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.status.lock().unwrap().clone();
-        theme::page_title(ui, p, "防泄露锁", "物理网卡只放行下面的名单，VPN / TUN 虚拟网卡不受影响。");
+        theme::page_title(ui, p, "防泄露锁", "");
 
         // 已经保存为开启、却没有生效：说明原因
         if self.applied.leak_lock.enabled && s.running {

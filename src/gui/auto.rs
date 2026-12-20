@@ -233,7 +233,7 @@ impl LeakScheduler {
                     None => {
                         *notified.lock().unwrap() = None;
                         match o.warn_text() {
-                            Some(w) => format!("没有直接泄露，需要留意：{w}"),
+                            Some(w) => format!("需要留意：{w}"),
                             None => "未发现泄露".to_owned(),
                         }
                     }
@@ -334,7 +334,7 @@ impl UpdateChecker {
                 if first {
                     notify::show(
                         &format!("Egress Guard {} 已发布", rel.version),
-                        &format!("当前是 {}。打开 Egress Guard 查看并下载新版本。", update::CURRENT),
+                        &format!("当前 {}。打开 Egress Guard 下载新版本。", update::CURRENT),
                     );
                 }
             }

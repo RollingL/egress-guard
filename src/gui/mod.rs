@@ -56,46 +56,38 @@ const TITLEBAR_H: f32 = 28.0;
 #[cfg(not(target_os = "macos"))]
 mod text {
     pub const ENGINE_RUNNING: &str = "WFP 运行中";
-    pub const OVERVIEW_SUB: &str = "根据本机公网出口 IP，自动放行或阻断受控应用的网络连接。";
-    pub const DNS_SUB: &str = "域名解析（端口 53）。关闭后本工具也可能无法检测出口 IP";
-    pub const NETWORK_SUB: &str = "出口 IP 不在白名单内时，切断本机的全部网络连接，而不只是受控应用。";
-    pub const BLOCK_ALL_OFF: &str = "关闭时只阻断「受控应用」中的程序";
-    pub const NETWORK_FOOTNOTE: &str = "受控应用不受下面的例外影响，阻断时仍然完全断网。退出程序会立即恢复全部网络。";
-    pub const CHILDREN_SUB: &str = "受控应用启动的其他程序（即使是不同的 exe）自动加入阻断";
-    pub const BACKEND_UNAVAILABLE: &str = "WFP 不可用，当前为模拟模式。请以管理员身份运行。";
-    pub const CLOSE_HINT: &str = "点窗口右上角的 × 会隐藏到托盘，程序继续运行。要退出，请右键托盘图标选择「退出程序」，退出后所有阻断随之解除。";
-    pub const PROGRAM: &str = "exe";
-    pub const APPS_SUB: &str = "出口 IP 不在白名单内时，以下程序的全部网络连接会被阻断。";
-    pub const KILL_EXISTING_SUB: &str = "切换为阻断时，主动断开受控应用的 TCP 连接";
-    pub const SYSTEM_DIRS_HINT: &str = "Windows 系统目录下的程序（cmd、PowerShell、conhost 等）不会被自动加入。识别到的子进程会被记住，下次启动立即生效。";
-    pub const BROWSER_HINT: &str = "受控应用里打开网页链接时，浏览器可能由它启动。阻断按程序生效，一并阻断后无论从哪里打开这个浏览器都会断网。";
+    pub const DNS_SUB: &str = "端口 53；关闭后可能无法检测出口 IP";
+    pub const BLOCK_ALL_OFF: &str = "关闭时只阻断受控应用";
+    pub const NETWORK_FOOTNOTE: &str = "下面的例外不适用于受控应用。退出程序后恢复全部网络。";
+    pub const BACKEND_UNAVAILABLE: &str = "WFP 不可用（模拟模式），请以管理员身份运行。";
+    pub const CLOSE_HINT: &str = "关闭窗口后在托盘继续运行。退出：右键托盘图标 →「退出程序」，同时解除全部阻断。";
+    pub const APPS_FOOTNOTE: &str = "同一 exe 的所有进程都会被阻断。";
+    pub const KILL_EXISTING_SUB: &str = "切换为阻断时断开受控应用的 TCP 连接";
+    pub const SYSTEM_DIRS_HINT: &str = "不自动加入 Windows 系统目录下的程序（cmd、PowerShell、conhost 等）。识别到的程序会被记住。";
     pub const AUTOSTART_TITLE: &str = "登录时自动启动";
-    pub const AUTOSTART_SUB: &str = "以管理员权限在托盘中运行，不弹出 UAC";
-    pub const SELF_SUB: &str = "用于在断网期间继续检测出口 IP，以便自动恢复";
-    pub const VPN_HINT: &str = "部分 VPN（如 WireGuard）由系统内核发送流量，按程序放行无效，请在这里填写 VPN 服务器的 IP。";
+    pub const AUTOSTART_SUB: &str = "以管理员权限在托盘运行，不弹出 UAC";
+    pub const SELF_TITLE: &str = "Egress Guard 本身";
+    pub const VPN_HINT: &str = "内核态 VPN（如 WireGuard）按程序放行无效，需填 VPN 服务器的 IP。";
+    pub const VPN_NICS_HINT: &str = "每行一个网卡名或描述；留空时自动识别 WireGuard、TAP、Wintun、OpenVPN 等";
 }
 
 #[cfg(target_os = "macos")]
 mod text {
     pub const ENGINE_RUNNING: &str = "pf 运行中";
-    pub const OVERVIEW_SUB: &str = "根据本机公网出口 IP，自动放行或阻断受控应用、或者整台 Mac 的网络连接。";
     // macOS 的域名解析由系统服务 mDNSResponder 代为发出，无法只放行本工具的 DNS 查询
-    pub const DNS_SUB: &str = "域名解析（端口 53）。关闭后断网期间无法解析检测服务的域名，出口回到白名单也不会自动恢复";
-    pub const NETWORK_SUB: &str = "出口 IP 不在白名单内时，用 pf 防火墙切断本机的全部网络连接，而不只是受控应用。";
-    pub const BLOCK_ALL_OFF: &str = "关闭时只阻断「受控应用」中的应用（需要启用网络扩展）";
-    pub const NETWORK_FOOTNOTE: &str = "断网时只放行下面列出的连接；启用了网络扩展时，受控应用连这些例外也不能访问。退出程序会立即恢复全部网络。";
-    pub const CHILDREN_SUB: &str = "受控应用启动的其他程序自动加入阻断";
-    pub const BACKEND_UNAVAILABLE: &str = "pf 不可用，当前为模拟模式。";
-    pub const CLOSE_HINT: &str = "关闭窗口后程序在菜单栏继续运行。要退出，请点菜单栏图标选择「退出并解除阻断」。";
-    pub const PROGRAM: &str = "应用";
-    pub const APPS_SUB: &str = "出口 IP 不在白名单内时，以下应用的全部网络连接会被阻断（由网络扩展执行）。";
-    pub const KILL_EXISTING_SUB: &str = "切换为阻断时，立即切断受控应用正在进行的连接（网络扩展会持续检查这些连接）";
-    pub const SYSTEM_DIRS_HINT: &str = "系统目录（/System、/usr、/bin 等）下的程序不会被自动加入。识别到的子进程会被记住。";
-    pub const BROWSER_HINT: &str = "受控应用直接启动浏览器时会出现在这里。阻断按应用生效，一并阻断后无论从哪里打开这个浏览器都会断网。";
+    pub const DNS_SUB: &str = "端口 53；关闭后断网期间无法检测出口 IP，不会自动恢复";
+    pub const BLOCK_ALL_OFF: &str = "关闭时只阻断受控应用（需网络扩展）";
+    pub const NETWORK_FOOTNOTE: &str = "启用网络扩展时，下面的例外不适用于受控应用。退出程序后恢复全部网络。";
+    pub const BACKEND_UNAVAILABLE: &str = "pf 不可用（模拟模式）。";
+    pub const CLOSE_HINT: &str = "关闭窗口后在菜单栏继续运行。退出：菜单栏图标 →「退出并解除阻断」。";
+    pub const APPS_FOOTNOTE: &str = "同一应用的所有进程都会被阻断。";
+    pub const KILL_EXISTING_SUB: &str = "切换为阻断时切断受控应用已有的连接";
+    pub const SYSTEM_DIRS_HINT: &str = "不自动加入系统目录（/System、/usr、/bin 等）下的程序。识别到的程序会被记住。";
     pub const AUTOSTART_TITLE: &str = "开机自动启动";
-    pub const AUTOSTART_SUB: &str = "开机即由后台服务保护，登录后在菜单栏显示图标";
-    pub const SELF_SUB: &str = "检测出口 IP 的请求（以 nobody 身份发出），以便断网期间自动恢复";
-    pub const VPN_HINT: &str = "VPN 断开、正在重连时也会被断网。请在这里填写 VPN 服务器的 IP，让它能重新连上。";
+    pub const AUTOSTART_SUB: &str = "开机即由后台服务保护，登录后显示菜单栏图标";
+    pub const SELF_TITLE: &str = "出口 IP 检测（nobody 账户）";
+    pub const VPN_HINT: &str = "填 VPN 服务器的 IP，断网时 VPN 才能重连。";
+    pub const VPN_NICS_HINT: &str = "每行一个网卡名；留空时自动识别 utun、wg、ppp、ipsec 等";
 }
 
 /// 后台的安装/卸载任务（会弹出系统密码对话框，放在线程里运行）。
@@ -448,7 +440,7 @@ fn load_config(path: &std::path::Path) -> Result<(Config, Option<String>)> {
         config::Loaded::Ok(c) => (c, None),
         config::Loaded::LastGood { cfg: c, error, broken } => {
             let msg = format!(
-                "已改用最近一次有效的配置（受控应用、白名单等与上次成功保存时相同）。{}检查各项设置后点「保存并应用」，会覆盖有误的文件。{error}",
+                "已改用最近一次有效的配置。{}检查设置后点「保存并应用」，覆盖有误的文件。{error}",
                 saved_as(&broken)
             );
             (c, Some(msg))
@@ -456,7 +448,7 @@ fn load_config(path: &std::path::Path) -> Result<(Config, Option<String>)> {
         config::Loaded::Failed { error: e, broken } => {
             log::error!("{e}");
             let msg = format!(
-                "没有可用的最近有效配置，当前按默认设置运行：没有受控应用，也没有开启全局断网，出口不在白名单时不会拦截任何连接。{}请检查各项设置后点「保存并应用」。{e}",
+                "没有可用的有效配置，按默认设置运行：无受控应用、全局断网关闭，不拦截任何连接。{}检查设置后点「保存并应用」。{e}",
                 saved_as(&broken)
             );
             (Config::from_raw(RawConfig::default())?, Some(msg))
@@ -486,7 +478,7 @@ fn load_config(path: &std::path::Path) -> Result<(Config, Option<String>)> {
         Ok(c) => Ok((c, None)),
         Err(e) => {
             log::warn!("配置文件 {} 有误: {e:#}", path.display());
-            let msg = format!("配置文件 {} 有误，连上后台服务后以服务正在使用的设置为准：{e:#}", path.display());
+            let msg = format!("配置文件 {} 有误，连上后台服务后改用服务的设置：{e:#}", path.display());
             Ok((default()?, Some(msg)))
         }
     }
@@ -774,7 +766,7 @@ fn tray_state(s: &Status) -> tray::TrayState {
         (Shade::Amber, shorten(e, 60))
     } else if s.blocked && s.degraded.is_some() {
         // 例如有受控应用的阻断规则没能加上：不能只显示「已阻断」
-        (Shade::Amber, "已阻断，但规则没有全部生效".to_string())
+        (Shade::Amber, "已阻断，部分规则未生效".to_string())
     } else if s.blocked {
         (Shade::Red, "已阻断".to_string())
     } else if s.egress_ip.is_some() {
@@ -818,7 +810,7 @@ fn status_line(s: &Status) -> String {
     } else if let Some(e) = &s.apply_error {
         shorten(e, 40)
     } else if let (true, Some(d)) = (s.blocked, &s.degraded) {
-        format!("已切断网络，但规则没有全部生效：{}", shorten(d, 30))
+        format!("已切断网络，部分规则未生效：{}", shorten(d, 30))
     } else if s.blocked {
         match s.egress_ip {
             Some(ip) => format!("已切断网络：出口 IP {ip} 不在白名单"),
@@ -908,26 +900,26 @@ fn describe(s: &Status, p: &Palette) -> (&'static str, String, Color32) {
             None => ("已停止", "后台引擎没有运行。".into(), p.gray),
         }
     } else if inert(s) {
-        ("未拦截", "出口 IP 没有通过白名单，但网络扩展没有启用、全局断网也没有开启，什么也没有切断。".into(), p.orange)
+        ("未拦截", "出口 IP 不在白名单，但网络扩展和全局断网都未启用，未拦截任何连接。".into(), p.orange)
     } else if let Some(e) = &s.apply_error {
-        ("未生效", format!("{e}。每 5 秒自动重试一次。"), p.orange)
+        ("未生效", format!("{e}。每 5 秒重试。"), p.orange)
     } else if s.blocked {
         let why = match (&s.block_reason, s.egress_ip, &s.detect_error) {
-            (Some(r), _, _) if s.egress_ip.is_some() || !s.checking => format!("{r}。出口回到白名单后会自动恢复。"),
-            (_, Some(_), _) => "出口 IP 不在白名单内。出口回到白名单后会自动恢复。".into(),
-            (_, None, Some(_)) => "无法确定出口 IP，为安全起见保持断网。".into(),
-            (_, None, None) => "正在确认出口 IP，确认前保持断网。".into(),
+            (Some(r), _, _) if s.egress_ip.is_some() || !s.checking => format!("{r}。出口回到白名单后自动恢复。"),
+            (_, Some(_), _) => "出口 IP 不在白名单，回到白名单后自动恢复。".into(),
+            (_, None, Some(_)) => "无法确定出口 IP，保持断网。".into(),
+            (_, None, None) => "确认出口 IP 前保持断网。".into(),
         };
         ("已阻断", why, p.red)
     } else if s.egress_ip.is_some() {
         let why = if s.vpn_guarded.is_empty() {
-            "出口 IP 在白名单内。网络一有变化就会重新检查。".to_owned()
+            "出口 IP 在白名单内。".to_owned()
         } else {
-            format!("出口 IP 在白名单内。VPN（{}）一断开就立即断网。", s.vpn_guarded.join("、"))
+            format!("出口 IP 在白名单内；VPN（{}）断开即断网。", s.vpn_guarded.join("、"))
         };
         ("已放行", why, p.green)
     } else if s.detect_error.is_some() {
-        ("状态未知", "出口 IP 检测失败，按「检测失败时」的设置保持当前状态。".into(), p.orange)
+        ("状态未知", "出口 IP 检测失败，按「检测失败时」的设置处理。".into(), p.orange)
     } else {
         ("检测中", "正在确认出口 IP…".into(), p.gray)
     }
@@ -972,9 +964,9 @@ impl App {
             match r {
                 Applied::Pending => return,
                 // 之后又有一次保存（可能来自另一个界面）：以最新状态为准
-                Applied::Superseded => self.notify(true, "已保存；之后又有新的配置，按最新配置生效"),
-                Applied::ConfigFailed(e) => self.notify(false, format!("已保存，但规则没能按新配置更新：{e}")),
-                Applied::SwitchFailed(e) => self.notify(false, format!("已保存，规则还没生效，正在每 5 秒重试：{e}")),
+                Applied::Superseded => self.notify(true, "已保存；按之后更新的配置生效"),
+                Applied::ConfigFailed(e) => self.notify(false, format!("已保存，规则未更新：{e}")),
+                Applied::SwitchFailed(e) => self.notify(false, format!("已保存，规则未生效（每 5 秒重试）：{e}")),
                 Applied::Done => self.notify(true, "已保存并生效"),
             }
             self.applying = None;
@@ -1046,7 +1038,7 @@ impl App {
     /// Windows 上引擎就在界面进程里，规则放行本程序，不受影响。
     fn probe_blocked_note(&self, ui: &mut egui::Ui, p: &Palette) {
         if cfg!(target_os = "macos") && self.applied.block_all.enabled && self.status.lock().unwrap().blocked {
-            theme::footnote(ui, p, "全局断网正在生效：这里的检测请求也会被切断，会显示失败。放行后再检测，结果才准确。");
+            theme::footnote(ui, p, "全局断网生效中，这里的检测会失败。");
         }
     }
 
@@ -1147,24 +1139,24 @@ impl App {
                     ui,
                     p,
                     "这个应用比后台服务旧",
-                    &format!("后台服务是 {version} 版，这个应用是 {ours} 版。请改用 {version} 或更新版本的 Egress Guard；不要用这个应用重新安装后台服务：旧版的服务可能读不懂新版保存的配置。"),
+                    &format!("后台服务 {version}，应用 {ours}。请改用 {version} 或更新版本的应用，不要用这个应用重装后台服务（旧版服务可能读不懂新配置）。"),
                 );
                 ui.add_space(4.0);
                 return;
             }
             ServiceState::Running { version } => (
                 "后台服务需要更新",
-                format!("后台服务是 {version} 版，界面是 {ours} 版。更新时需要输入管理员密码。"),
+                format!("后台服务 {version}，界面 {ours}。更新需要管理员密码。"),
                 "更新后台服务…",
             ),
             ServiceState::NotInstalled => (
                 "需要安装后台服务",
-                "macOS 上由一个以 root 运行的后台服务负责检测出口 IP、设置 pf 防火墙。安装时需要输入一次管理员密码，之后日常使用不再需要。".to_owned(),
+                "后台服务以 root 运行，负责检测出口 IP 和设置 pf。安装需要输入一次管理员密码。".to_owned(),
                 "安装后台服务…",
             ),
             // 刚启动、还没尝试连接过
             ServiceState::Unreachable(e) if e.is_empty() => return,
-            ServiceState::Unreachable(e) => ("正在连接后台服务", format!("{e}。如果一直连不上，可以重新安装。"), "重新安装…"),
+            ServiceState::Unreachable(e) => ("正在连接后台服务", format!("{e}。一直连不上时可重新安装。"), "重新安装…"),
         };
         let body = match &self.service_error {
             Some(e) => format!("{body}\n上次操作失败：{e}"),
@@ -1198,7 +1190,7 @@ impl App {
         theme::hairline(ui, p);
         let mut action = None;
         let busy = self.service_job.is_some();
-        theme::row(ui, p, "后台服务", Some("以 root 运行，负责检测出口 IP、设置 pf 防火墙"), |ui| {
+        theme::row(ui, p, "后台服务", Some("以 root 运行：检测出口 IP、设置 pf"), |ui| {
             if busy {
                 ui.add(egui::Spinner::new().size(14.0));
             } else if state == ServiceState::NotInstalled {
@@ -1250,7 +1242,7 @@ impl App {
         let mut check_now = false;
         theme::card(ui, p, |ui| {
             let u = &mut self.draft.update;
-            theme::row(ui, p, "自动检查新版本", Some("启动时和之后每天一次，读取 GitHub 上的发布版本；发现新版本时通知你"), |ui| {
+            theme::row(ui, p, "自动检查新版本", Some("启动时和每天一次，查询 GitHub 发布页"), |ui| {
                 theme::toggle(ui, p, &mut u.check);
             });
             theme::hairline(ui, p);
@@ -1263,7 +1255,7 @@ impl App {
                 );
             });
             theme::hairline(ui, p);
-            theme::row(ui, p, "访问令牌", Some("私有仓库才需要：GitHub 细粒度令牌，只给这个仓库 Contents 只读权限"), |ui| {
+            theme::row(ui, p, "访问令牌", Some("仅私有仓库需要：细粒度令牌，Contents 只读"), |ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut u.token)
                         .password(true)
@@ -1308,7 +1300,7 @@ impl App {
             u.token = u.token.trim().to_owned();
             let _ = self.update_tx.send(u);
         }
-        theme::footnote(ui, p, "只读取发布信息，不会自动下载或安装。令牌保存在配置文件里。");
+        theme::footnote(ui, p, "只读取发布信息，不自动下载安装。令牌存在配置文件里。");
     }
 
     // ---------------- VPN 守护、IPv6 ----------------
@@ -1325,13 +1317,13 @@ impl App {
                 ui,
                 p,
                 "VPN 断开时立即断网",
-                Some("放行时记下正在使用的 VPN 网卡，它断开、关闭或失去地址就立即阻断，不等下一次检测"),
+                Some("VPN 网卡断开、关闭或失去地址时立即阻断"),
                 |ui| {
                     theme::toggle(ui, p, &mut v.guard);
                 },
             );
             theme::hairline(ui, p);
-            theme::row(ui, p, "连着 VPN 时的检测间隔", Some("更勤地确认出口 IP，VPN 服务器一侧换了出口也能尽快发现；0 表示与平时相同"), |ui| {
+            theme::row(ui, p, "连着 VPN 时的检测间隔", Some("0 表示与定时检测相同"), |ui| {
                 ui.add(number_input(&mut v.check_interval_secs, 0..=config::MAX_INTERVAL_SECS, " 秒"));
             });
             theme::hairline(ui, p);
@@ -1339,7 +1331,7 @@ impl App {
             ui.label(RichText::new("守护的网卡").color(p.label));
             ui.add_space(-2.0);
             ui.label(
-                RichText::new("每行一个网卡名称（Windows 也可以填网卡描述）。留空时自动识别 utun、wg、ppp、TAP、WireGuard、OpenVPN 等 VPN 网卡")
+                RichText::new(text::VPN_NICS_HINT)
                     .size(12.0)
                     .color(p.secondary),
             );
@@ -1384,11 +1376,11 @@ impl App {
         let status = if !s.vpn_guarded.is_empty() {
             format!("正在守护：{}。", s.vpn_guarded.join("、"))
         } else if !s.vpn_connected.is_empty() {
-            format!("识别到的 VPN：{}（出口通过白名单后开始守护）。", s.vpn_connected.join("、"))
+            format!("识别到 VPN：{}（出口通过白名单后开始守护）。", s.vpn_connected.join("、"))
         } else {
-            "现在没有识别到 VPN 网卡。".to_owned()
+            "未识别到 VPN 网卡。".to_owned()
         };
-        theme::footnote(ui, p, &format!("{status}VPN 重新连上、出口回到白名单后自动恢复。"));
+        theme::footnote(ui, p, &status);
     }
 
     fn ipv6_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1403,21 +1395,21 @@ impl App {
                 );
             });
             let explain = match self.draft.ipv6.mode {
-                Ipv6Mode::Check => "另外只走 IPv6 检测一次出口：本机能直连 IPv6、而 IPv6 出口不在白名单时也阻断（IPv6 流量常常绕过只支持 IPv4 的 VPN）",
+                Ipv6Mode::Check => "另走 IPv6 检测一次出口，IPv6 出口不在白名单时也阻断",
                 Ipv6Mode::Block => {
                     if cfg!(target_os = "macos") {
-                        "放行期间也一直切断 IPv6：受控应用的 IPv6 连接由网络扩展切断，开启全局断网时用 pf 切断整机 IPv6（例外同全局断网）"
+                        "放行时也切断 IPv6：受控应用（网络扩展）；开启全局断网时整机（pf，例外同全局断网）"
                     } else {
-                        "放行期间也一直切断 IPv6：受控应用的 IPv6 连接，开启全局断网时为整机 IPv6（例外同全局断网）。适合不支持 IPv6 的 VPN"
+                        "放行时也切断 IPv6：受控应用；开启全局断网时整机（例外同全局断网）"
                     }
                 }
-                Ipv6Mode::Off => "只按默认路由检测到的出口 IP 决定（0.8 及以前的行为）",
+                Ipv6Mode::Off => "只按默认路由的出口 IP 判断",
             };
             ui.label(RichText::new(explain).size(12.0).color(p.secondary));
             ui.add_space(4.0);
         });
         if self.draft.ipv6.mode == Ipv6Mode::Check {
-            theme::footnote(ui, p, "IPv6 出口不在白名单而又用不到 IPv6 时，可以改为「始终阻断」，或者把 IPv6 出口加入白名单。");
+            theme::footnote(ui, p, "用不到 IPv6 时可改为「始终阻断」，或把 IPv6 出口加入白名单。");
             theme::section(ui, p, &format!("IPv6 查询服务 {} 个", self.draft.ipv6.services.len()));
             let settings = self.probe_settings(crate::egress::Family::V6);
             let defaults = config::Ipv6Config::default().services;
@@ -1425,7 +1417,7 @@ impl App {
             theme::footnote(
                 ui,
                 p,
-                "只走 IPv6、同时请求，第一个成功的结果生效，所以顺序无关；本机有 IPv6 路由却都失败时按检测失败处理。",
+                "只走 IPv6，同时请求，取第一个成功的结果；有 IPv6 路由却全部失败时按检测失败处理。",
             );
         }
     }
@@ -1433,7 +1425,7 @@ impl App {
     // ---------------- 连接记录 ----------------
 
     fn events_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        theme::page_title(ui, p, "连接记录", "每次阻断、恢复的时间、原因和当时的出口 IP，以及自动泄露测试发现的泄露。");
+        theme::page_title(ui, p, "连接记录", "");
         let backend = self.backend.clone();
         let events = self.events_cache.get(ui.ctx(), || backend.events());
         let mut clear = false;
@@ -1457,7 +1449,7 @@ impl App {
         let list: Vec<_> = events.iter().rev().filter(|e| self.event_filter.is_none_or(|k| e.kind == k)).take(SHOWN).collect();
         theme::card(ui, p, |ui| {
             if list.is_empty() {
-                empty_state(ui, p, "暂无记录", "阻断、恢复和自动泄露测试发现的泄露会记在这里。");
+                empty_state(ui, p, "暂无记录", "");
                 return;
             }
             let n = list.len();
@@ -1500,7 +1492,7 @@ impl App {
         theme::footnote(
             ui,
             p,
-            &format!("最多保留最近 {} 条，这里显示最近 {SHOWN} 条。记录文件：{}", crate::eventlog::MAX_EVENTS, file.display()),
+            &format!("保留最近 {} 条，显示最近 {SHOWN} 条。文件：{}", crate::eventlog::MAX_EVENTS, file.display()),
         );
         if clear {
             self.events_cache.invalidate();
@@ -1545,11 +1537,11 @@ impl App {
         if let Some(v) = &s.filter_ext {
             let mut deactivate = false;
             theme::card(ui, p, |ui| {
-                theme::row(ui, p, "按应用断网", Some(&format!("网络扩展 {v} 已连接后台服务，逐个放行或切断受控应用的连接")), |ui| {
+                theme::row(ui, p, "按应用断网", Some(&format!("网络扩展 {v} 已连接后台服务")), |ui| {
                     theme::chip(ui, p.green, "已启用");
                 });
                 theme::hairline(ui, p);
-                theme::row(ui, p, "网络扩展", Some("也可以在「系统设置 → 通用 → 登录项与扩展」中查看"), |ui| {
+                theme::row(ui, p, "网络扩展", Some("系统设置 → 通用 → 登录项与扩展"), |ui| {
                     if st.busy() {
                         ui.add(egui::Spinner::new().size(14.0));
                     } else if theme::text_button(ui, p.red, "停用…").on_hover_text("关闭内容过滤并卸载网络扩展").clicked() {
@@ -1567,42 +1559,39 @@ impl App {
 
         let ext_on = st.ext_enabled == Some(true);
         let (title, mut body, action): (&str, String, Option<(&str, Act)>) = if !st.loaded {
-            ("正在检查网络扩展", "正在向系统查询网络扩展的安装状态…".into(), None)
+            ("正在检查网络扩展", "正在查询…".into(), None)
         } else if !st.bundled {
-            ("这个版本没有附带网络扩展", "应用包里找不到 Egress Guard 网络扩展，无法按应用断网。请使用完整的发布版本，或者使用「全局断网」。".into(), None)
+            ("这个版本没有附带网络扩展", "应用包里没有网络扩展，无法按应用断网。请用完整的发布版本，或改用「全局断网」。".into(), None)
         } else if !st.signed() {
             (
                 "需要签名版本才能按应用断网",
-                "按应用断网依赖 Apple 的网络扩展（内容过滤）。macOS 只加载用 Developer ID 签名、并经过 Apple 公证的网络扩展，\
-                 当前这个版本没有签名，系统会拒绝启用。受控应用可以照常添加、保存，换成签名版本并启用扩展后立即生效；在那之前请使用「全局断网」。"
+                "macOS 只加载经 Developer ID 签名和公证的网络扩展，这个版本未签名，系统会拒绝启用。受控应用照常保存，换成签名版本后生效；在那之前请用「全局断网」。"
                     .into(),
                 Some(("仍要尝试启用…", Act::Activate)),
             )
         } else if st.awaiting_approval() {
             (
                 "等待你在系统设置中允许",
-                "打开「系统设置 → 隐私与安全性」，在页面下方找到 Egress Guard 被阻止的系统扩展，点「允许」并输入密码。\
-                 之后系统会询问是否允许过滤网络内容，请选择「允许」。"
+                "在「系统设置 → 隐私与安全性」中允许 Egress Guard 的系统扩展，再在「过滤网络内容」的提示中选「允许」。"
                     .into(),
                 Some(("打开系统设置", Act::OpenSettings)),
             )
         } else if st.phase == "reboot_required" {
-            ("需要重新启动", "网络扩展将在重新启动 Mac 后生效。".into(), None)
+            ("需要重新启动", "重启 Mac 后生效。".into(), None)
         } else if ext_on && !st.filter_enabled {
             (
                 "内容过滤未开启",
-                "网络扩展已安装，但内容过滤没有开启（可能在系统设置里被关闭了）。开启时系统会询问是否允许过滤网络内容。".into(),
+                "网络扩展已安装，内容过滤未开启。".into(),
                 Some(("开启内容过滤", Act::EnableFilter)),
             )
         } else if ext_on && self.backend.service() != ServiceState::NotApplicable && !s.running {
-            ("等待后台服务", "网络扩展已启用。后台服务运行后，它会自动连接并开始按应用断网。".into(), None)
+            ("等待后台服务", "网络扩展已启用，后台服务运行后自动连接。".into(), None)
         } else if ext_on {
-            ("正在连接后台服务", "网络扩展已启用，正在等待它连接后台服务…如果一直连不上，可以重新启用。".into(), Some(("重新启用", Act::Activate)))
+            ("正在连接后台服务", "网络扩展已启用，等待连接后台服务。一直连不上时可重新启用。".into(), Some(("重新启用", Act::Activate)))
         } else {
             (
                 "启用按应用断网",
-                "受控应用的连接由 Egress Guard 网络扩展逐个放行或切断。启用时系统会先要求你在「系统设置 → 隐私与安全性」中允许这个系统扩展，\
-                 然后询问是否允许过滤网络内容。"
+                "按应用断网需要网络扩展。启用时要在「系统设置 → 隐私与安全性」中允许它，并允许过滤网络内容。"
                     .into(),
                 Some(("启用网络扩展…", Act::Activate)),
             )
@@ -1715,14 +1704,14 @@ impl App {
 
     fn overview(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.status.lock().unwrap().clone();
-        theme::page_title(ui, p, "概览", text::OVERVIEW_SUB);
+        theme::page_title(ui, p, "概览", "");
 
         if let Some(e) = self.backend.config_error() {
             // 0.9.3 起后台服务给出完整说明；更早的服务只给错误本身
             let body = if e.starts_with("后台服务") || e.starts_with("为安全起见") {
                 e
             } else {
-                format!("为安全起见，后台服务正按默认设置运行并开启了全局断网。检查各项设置后点「保存并应用」，会覆盖损坏的文件。{e}")
+                format!("后台服务按默认设置运行并开启了全局断网。检查设置后点「保存并应用」，覆盖损坏的文件。{e}")
             };
             warning_card(ui, p, "后台服务的配置文件有误", &body);
             ui.add_space(4.0);
@@ -1737,7 +1726,7 @@ impl App {
             ui.add_space(4.0);
         }
         if let (true, Some(e)) = (s.running, &s.apply_error) {
-            warning_card(ui, p, "切换没有生效，正在重试", &format!("{e}。每 5 秒自动重试一次，生效后这条提示会消失。"));
+            warning_card(ui, p, "切换没有生效，正在重试", &format!("{e}。每 5 秒重试。"));
             ui.add_space(4.0);
         }
         // macOS：网络扩展没连上时只有 pf 全局断网有效（这时由下面的卡片说明，不再重复提示）
@@ -1747,11 +1736,11 @@ impl App {
             let pf = e.starts_with(crate::controller::PF_NOT_APPLIED);
             let show = if pf { s.apply_error.is_none() } else { cfg!(windows) || !no_ext };
             let title = if cfg!(windows) {
-                "部分拦截规则没能加上"
+                "部分拦截规则未加上"
             } else if pf {
-                "系统防火墙（pf）的规则没有生效"
+                "pf 规则未生效"
             } else {
-                "网络扩展的规则没有完全生效"
+                "网络扩展规则未全部生效"
             };
             if show {
                 warning_card(ui, p, title, e);
@@ -1766,14 +1755,14 @@ impl App {
         if no_ext {
             let mut go = None;
             let body = if self.applied.apps.is_empty() {
-                "还没有添加受控应用，全局断网也没有开启：出口 IP 不在白名单时不会拦截任何连接。".to_owned()
+                "没有受控应用，全局断网未开启：不会拦截任何连接。".to_owned()
             } else {
                 let v6 = if self.applied.ipv6.mode == Ipv6Mode::Block {
-                    "「始终阻断 IPv6」对受控应用也不会生效。"
+                    "「始终阻断 IPv6」对受控应用也不生效。"
                 } else {
                     ""
                 };
-                format!("网络扩展没有启用，出口 IP 不在白名单时受控应用不会被断网。{v6}可以启用网络扩展，或者开启全局断网。")
+                format!("网络扩展未启用，受控应用不会被断网。{v6}请启用网络扩展或开启全局断网。")
             };
             warning_card_with(ui, p, "按应用断网未生效", &body, |ui| {
                 if theme::text_button(ui, p.accent, "全局断网  ›").clicked() {
@@ -1901,9 +1890,9 @@ impl App {
             let pending_n = s.pending_children.len();
             let sub = match (extra_n, pending_n) {
                 (0, 0) => None,
-                (e, 0) => Some(format!("另有 {e} 个自动识别的关联程序")),
-                (0, b) => Some(format!("{b} 个浏览器待确认是否阻断")),
-                (e, b) => Some(format!("另有 {e} 个自动识别的关联程序，{b} 个浏览器待确认")),
+                (e, 0) => Some(format!("另有 {e} 个自动识别")),
+                (0, b) => Some(format!("{b} 个浏览器待确认")),
+                (e, b) => Some(format!("另有 {e} 个自动识别，{b} 个浏览器待确认")),
             };
             theme::row(ui, p, "受控应用", sub.as_deref(), |ui| {
                 if theme::text_button(ui, p.accent, &format!("{} 个  ›", self.applied.apps.len())).clicked() {
@@ -1923,7 +1912,7 @@ impl App {
                 }
                 theme::hairline(ui, p);
             }
-            theme::row(ui, p, "VPN 守护", Some("VPN 一断开就立即断网，不等下一次检测"), |ui| {
+            theme::row(ui, p, "VPN 守护", None, |ui| {
                 let (color, text) = if !self.applied.vpn.guard {
                     (p.gray, "已关闭".to_owned())
                 } else if !s.vpn_guarded.is_empty() {
@@ -1970,12 +1959,7 @@ impl App {
     }
 
     fn whitelist(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        theme::page_title(
-            ui,
-            p,
-            "出口 IP 白名单",
-            "出口 IP 命中任一条目时放行受控应用，否则阻断。支持单个 IPv4/IPv6 地址和 CIDR 网段。",
-        );
+        theme::page_title(ui, p, "出口 IP 白名单", "");
 
         theme::card(ui, p, |ui| {
             ui.add_space(2.0);
@@ -1983,7 +1967,7 @@ impl App {
                 let w = ui.available_width() - 80.0;
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.new_entry)
-                        .hint_text("例如 203.0.113.10 或 198.51.100.0/24")
+                        .hint_text("IP 或网段，如 203.0.113.10、198.51.100.0/24")
                         .desired_width(w)
                         .margin(Margin::symmetric(8, 5)),
                 );
@@ -2012,7 +1996,7 @@ impl App {
         let mut remove = None;
         theme::card(ui, p, |ui| {
             if self.draft.whitelist.is_empty() {
-                empty_state(ui, p, "白名单为空", "任何出口 IP 都会阻断受控应用。");
+                empty_state(ui, p, "白名单为空", "所有出口 IP 都会被阻断");
                 return;
             }
             let n = self.draft.whitelist.len();
@@ -2050,7 +2034,7 @@ impl App {
     }
 
     fn apps(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        theme::page_title(ui, p, "受控应用", text::APPS_SUB);
+        theme::page_title(ui, p, "受控应用", "");
         if crate::netext::supported() {
             self.netext_card(ui, p);
         }
@@ -2071,7 +2055,7 @@ impl App {
         let mut remove = None;
         theme::card(ui, p, |ui| {
             if self.draft.apps.is_empty() {
-                empty_state(ui, p, "尚未添加受控应用", "添加后，出口 IP 不在白名单内时这些程序会被断网。");
+                empty_state(ui, p, "尚未添加受控应用", "");
                 return;
             }
             let n = self.draft.apps.len();
@@ -2104,7 +2088,7 @@ impl App {
         if let Some(i) = remove {
             self.draft.apps.remove(i);
         }
-        theme::footnote(ui, p, &format!("同一个{}的所有进程都会被阻断；它启动的其他程序见下方「自动识别」。", text::PROGRAM));
+        theme::footnote(ui, p, text::APPS_FOOTNOTE);
 
         // ---- 自动识别关联程序 ----
         theme::section(ui, p, "自动识别");
@@ -2115,7 +2099,7 @@ impl App {
                 ui,
                 p,
                 "一并阻断子进程",
-                Some(text::CHILDREN_SUB),
+                Some("受控应用启动的程序一并阻断"),
                 |ui| {
                     if theme::toggle(ui, p, &mut tree).changed() {
                         c.mode = if tree { ChildMode::Tree } else { ChildMode::Off };
@@ -2128,9 +2112,9 @@ impl App {
                 p,
                 "阻断所在目录的全部程序",
                 Some(if cfg!(target_os = "macos") {
-                    "受控应用是包里的单个程序时，同一个 .app 包里的其他程序也提前阻断（选的是整个 .app 时包里的程序本来就全部阻断）"
+                    "同一 .app 包里的其他程序也阻断"
                 } else {
-                    "受控应用 exe 所在目录（含子目录）下的所有 exe，未运行的也提前阻断"
+                    "所在目录（含子目录）下的所有 exe"
                 }),
                 |ui| {
                     theme::toggle(ui, p, &mut c.include_app_dir);
@@ -2179,13 +2163,13 @@ impl App {
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if theme::gray_button(ui, p, "不阻断")
-                                .on_hover_text("以后不再自动阻断这个浏览器（加入已忽略，保存后生效）")
+                                .on_hover_text("加入已忽略（保存后生效）")
                                 .clicked()
                             {
                                 skip = Some(x.path.clone());
                             }
                             if theme::accent_button(ui, p, "一并阻断", true)
-                                .on_hover_text("阻断受控应用时，这个浏览器也一起断网")
+                                .on_hover_text("阻断受控应用时一并阻断")
                                 .clicked()
                             {
                                 confirm = Some(x.path.clone());
@@ -2197,7 +2181,7 @@ impl App {
                     }
                 }
             });
-            theme::footnote(ui, p, text::BROWSER_HINT);
+            theme::footnote(ui, p, "一并阻断后，从任何地方打开这个浏览器都会被阻断。");
             if let Some(path) = confirm {
                 self.backend.confirm_child(&path);
                 self.notify(true, format!("{} 将一并阻断", exe_name(&path.display().to_string())));
@@ -2219,7 +2203,7 @@ impl App {
         let mut ignore = None;
         theme::card(ui, p, |ui| {
             if extra.is_empty() {
-                empty_state(ui, p, "暂无", "受控应用运行并启动其他程序后，会出现在这里。");
+                empty_state(ui, p, "暂无", "");
                 return;
             }
             let n = extra.len();
@@ -2354,12 +2338,7 @@ impl App {
     }
 
     fn network(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        theme::page_title(
-            ui,
-            p,
-            "全局断网",
-            text::NETWORK_SUB,
-        );
+        theme::page_title(ui, p, "全局断网", "");
 
         theme::card(ui, p, |ui| {
             theme::row(
@@ -2375,7 +2354,7 @@ impl App {
         let enabled = self.draft.block_all.enabled;
         if enabled && self.draft.whitelist.is_empty() {
             ui.add_space(4.0);
-            warning_card(ui, p, "白名单为空", "开启后本机会一直断网，直到添加白名单条目或退出程序。");
+            warning_card(ui, p, "白名单为空", "保存后会一直断网，直到添加白名单或退出程序。");
         }
         theme::footnote(
             ui,
@@ -2386,19 +2365,15 @@ impl App {
         let b = &mut self.draft.block_all;
         theme::section(ui, p, "始终放行");
         theme::card(ui, p, |ui| {
-            let mut fixed = vec![
-                ("Egress Guard 本身", text::SELF_SUB),
-                ("本机回环", "127.0.0.1、::1 等本机内部通信"),
-                ("DHCP", "自动获取 IP 地址，否则网卡可能拿不到地址"),
-            ];
+            let mut fixed = vec![text::SELF_TITLE, "本机回环", "DHCP"];
             if cfg!(target_os = "macos") {
-                fixed.push(("IPv6 邻居发现", "同一网段内的地址解析与路由通告，否则 IPv6 无法工作"));
+                fixed.push("IPv6 邻居发现");
             }
-            for (i, (title, sub)) in fixed.iter().enumerate() {
+            for (i, title) in fixed.iter().enumerate() {
                 if i > 0 {
                     theme::hairline(ui, p);
                 }
-                theme::row(ui, p, title, Some(sub), |ui| {
+                theme::row(ui, p, title, None, |ui| {
                     theme::chip(ui, p.green, "放行");
                 });
             }
@@ -2410,7 +2385,7 @@ impl App {
                 ui,
                 p,
                 "局域网",
-                Some("10.x、172.16–31.x、192.168.x、链路本地与组播地址，例如路由器、打印机、共享文件夹"),
+                Some("10.x、172.16–31.x、192.168.x、链路本地、组播"),
                 |ui| {
                     theme::toggle(ui, p, &mut b.allow_lan);
                 },
@@ -2423,7 +2398,7 @@ impl App {
 
         theme::section(ui, p, &format!("例外程序 {} 个", self.draft.block_all.allow_apps.len()));
         if !ALLOW_APPS {
-            info_card(ui, p, "macOS 版不支持按程序放行", "pf 防火墙不能区分程序。VPN 客户端请改为把 VPN 服务器地址填到下面的「例外地址」。");
+            info_card(ui, p, "macOS 版不支持按程序放行", "pf 不能区分程序，请把 VPN 服务器地址填到下面的「例外地址」。");
             ui.add_space(4.0);
         }
         if ALLOW_APPS {
@@ -2444,7 +2419,7 @@ impl App {
         theme::card(ui, p, |ui| {
             let list = &self.draft.block_all.allow_apps;
             if list.is_empty() {
-                empty_state(ui, p, "暂无例外程序", "例如 VPN 客户端：断网期间仍需要它连上 VPN，出口才能回到白名单。");
+                empty_state(ui, p, "暂无例外程序", "如 VPN 客户端");
                 return;
             }
             let n = list.len();
@@ -2487,7 +2462,7 @@ impl App {
                 let w = ui.available_width() - 80.0;
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.new_remote)
-                        .hint_text("VPN 服务器地址，例如 198.51.100.7 或 198.51.100.0/24")
+                        .hint_text("IP 或网段，如 198.51.100.7、198.51.100.0/24")
                         .desired_width(w)
                         .margin(Margin::symmetric(8, 5)),
                 );
@@ -2536,7 +2511,7 @@ impl App {
         theme::section(ui, p, "出口 IP 检测");
         theme::card(ui, p, |ui| {
             let d = &mut self.draft.detect;
-            theme::row(ui, p, "定时检测间隔", Some("网卡、地址或路由变化时还会立即检测"), |ui| {
+            theme::row(ui, p, "定时检测间隔", Some("网络变化时立即检测"), |ui| {
                 ui.add(number_input(&mut d.interval_secs, 5..=config::MAX_INTERVAL_SECS, " 秒"));
             });
             theme::hairline(ui, p);
@@ -2570,18 +2545,17 @@ impl App {
         });
         if !self.draft.detect.proxy.trim().is_empty() {
             let mut note = String::from(
-                "填了代理后，检测到的是代理的出口，不是本机直连的出口。只有受控应用的流量全部经过这个代理时才适合这样设置；\
-                 有任何受控应用直连时，它会在代理出口在白名单内时被一起放行。",
+                "检测的是代理的出口。受控应用有直连流量时，会随代理出口一起放行。",
             );
             if self.draft.block_all.enabled {
                 note.push_str(if ALLOW_APPS {
-                    "已开启全局断网：请把代理程序加入全局断网的例外，否则断网后代理也连不出去，检测会一直失败，无法自动恢复。"
+                    "全局断网已开启：请把代理程序加入例外程序，否则断网后无法自动恢复。"
                 } else {
-                    "已开启全局断网：请把代理连接的远端服务器地址加入全局断网的例外地址，否则断网后代理也连不出去，检测会一直失败，无法自动恢复。"
+                    "全局断网已开启：请把代理服务器地址加入例外地址，否则断网后无法自动恢复。"
                 });
             }
             if self.draft.ipv6.mode == Ipv6Mode::Check {
-                note.push_str("「检测 IPv6 出口」也会通过代理检测，代理没有 IPv6 出口时会按检测失败处理。");
+                note.push_str("IPv6 出口也通过代理检测，代理没有 IPv6 时按检测失败处理。");
             }
             theme::footnote(ui, p, &note);
         }
@@ -2593,9 +2567,7 @@ impl App {
         theme::footnote(
             ui,
             p,
-            "按顺序尝试，第一个成功的结果生效，建议把又快又稳的排在前面。「全部检测」按当前（还没保存的）超时、代理和 IPv6 设置向每个服务各查询一次，\
-             显示返回的 IP 和一次完整查询的耗时。各服务返回的 IP 不一样时，说明它们走的出口不同（例如按应用或域名分流的 VPN/代理），\
-             请把与受控应用走同一出口的服务排在前面。",
+            "按顺序尝试，取第一个成功的结果。各服务返回的 IP 不同时，把与受控应用同一出口的排在前面。",
         );
         self.probe_blocked_note(ui, p);
 
@@ -2606,7 +2578,7 @@ impl App {
                 theme::toggle(ui, p, &mut b.start_blocked);
             });
             theme::hairline(ui, p);
-            theme::row(ui, p, "网络变化时先阻断", Some("防止切换网络的瞬间泄漏"), |ui| {
+            theme::row(ui, p, "网络变化时先阻断", Some("重新确认出口 IP 后再放行"), |ui| {
                 theme::toggle(ui, p, &mut b.block_on_network_change);
             });
             // macOS 的全局断网（pf 不建立状态）总会切断已有连接；这个选项只影响受控应用
@@ -2822,7 +2794,9 @@ fn empty_state(ui: &mut egui::Ui, p: &Palette, title: &str, text: &str) {
     ui.vertical_centered(|ui| {
         ui.add_space(14.0);
         ui.label(RichText::new(title).font(theme::bold(15.0)).color(p.secondary));
-        ui.label(RichText::new(text).size(12.5).color(p.tertiary));
+        if !text.is_empty() {
+            ui.label(RichText::new(text).size(12.5).color(p.tertiary));
+        }
         ui.add_space(14.0);
     });
 }
@@ -3146,7 +3120,7 @@ fn notify_new_pending(s: &Status) {
         notify::show(
             "受控应用打开了浏览器",
             &format!(
-                "{} 由 {} 启动，还没有阻断。打开 Egress Guard 的「受控应用」页确认是否一并阻断。",
+                "{} 由 {} 启动，尚未阻断。到「受控应用」页确认是否一并阻断。",
                 browsers.join("、"),
                 apps.join("、")
             ),
@@ -3286,7 +3260,7 @@ mod tests {
         let partial = Status { degraded: Some("1 个受控应用的阻断规则没能加上".into()), ..blocked };
         let t = tray_state(&partial);
         assert_eq!(t.shade, Shade::Amber);
-        assert!(t.tooltip.contains("没有全部生效") && t.tooltip.contains("阻断规则没能加上"), "{}", t.tooltip);
+        assert!(t.tooltip.contains("部分规则未生效") && t.tooltip.contains("阻断规则没能加上"), "{}", t.tooltip);
     }
 
     #[test]
