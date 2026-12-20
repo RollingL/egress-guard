@@ -145,7 +145,7 @@ impl ServiceList {
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.new_url)
                         .id_salt((id, "new"))
-                        .hint_text("添加服务，例如 https://api.ipify.org")
+                        .hint_text("服务网址，如 https://api.ipify.org")
                         .desired_width(w)
                         .font(egui::TextStyle::Monospace)
                         .margin(Margin::symmetric(8, 5)),
@@ -161,7 +161,7 @@ impl ServiceList {
             if list.is_empty() {
                 theme::hairline(ui, p);
                 ui.add_space(6.0);
-                ui.label(RichText::new("列表是空的：至少需要一个服务才能保存").size(13.0).color(p.red));
+                ui.label(RichText::new("至少需要一个服务才能保存").size(13.0).color(p.red));
                 ui.add_space(6.0);
             }
             let n = list.len();
@@ -176,13 +176,13 @@ impl ServiceList {
                 ui.set_min_height(38.0);
                 let running = list.iter().any(|u| probes.get(u) == Some(&Probe::Running));
                 let probe = theme::gray_button(ui, p, if running { "检测中…" } else { "全部检测" })
-                    .on_hover_text("按当前的超时、代理和 IPv6 设置，向每个服务各查询一次");
+                    .on_hover_text("按当前的超时、代理和 IPv6 设置各查询一次");
                 if probe.clicked() && !running && !list.is_empty() {
                     action = Some(Action::ProbeAll);
                 }
                 let tested = list.iter().any(|u| matches!(probes.get(u), Some(Probe::Done { .. })));
                 if ordered && tested && n > 1 {
-                    let sort = theme::gray_button(ui, p, "按速度排序").on_hover_text("能用的按耗时从短到长排在前面，失败的排到最后");
+                    let sort = theme::gray_button(ui, p, "按速度排序").on_hover_text("按耗时从短到长，失败的排最后");
                     if sort.clicked() {
                         action = Some(Action::Sort);
                     }
@@ -281,7 +281,7 @@ fn service_row(ui: &mut egui::Ui, p: &Palette, i: usize, n: usize, url: &str, pr
                 }
                 Some(Probe::Done { result: Ok(_), ms }) => {
                     let c = if *ms <= FAST_MS { p.green } else { p.orange };
-                    theme::chip(ui, c, &format!("{ms} ms")).on_hover_text("一次完整查询的耗时：解析域名、建立连接、TLS 握手、取回结果");
+                    theme::chip(ui, c, &format!("{ms} ms")).on_hover_text("一次完整查询的耗时（解析、连接、TLS 握手、取回结果）");
                 }
                 Some(Probe::Done { result: Err(e), ms }) => {
                     theme::chip(ui, p.red, "失败").on_hover_text(format!("{e}（{ms} ms）"));
@@ -319,7 +319,7 @@ fn arrow_button(ui: &mut egui::Ui, p: &Palette, up: bool, enabled: bool) -> egui
 pub fn friendly_error(e: &str) -> String {
     let has = |keys: &[&str]| keys.iter().any(|k| e.contains(k));
     let hint = if has(&["failed to lookup address", "No such host is known", "nodename nor servname", "Name or service not known", "No address associated", "os error 11001"]) {
-        "域名解析不出地址：服务可能已经停用，或者域名被拦截"
+        "域名解析失败（服务停用或被拦截）"
     } else if has(&["CONNECT proxy failed", "proxy server responded"]) {
         "代理没有连上这个服务"
     } else if has(&["timeout", "timed out", "os error 10060"]) {
@@ -327,7 +327,7 @@ pub fn friendly_error(e: &str) -> String {
     } else if has(&["Connection refused", "os error 10061", "os error 111"]) {
         "连接被拒绝"
     } else if has(&["Network is unreachable", "os error 10051", "os error 101", "No route to host"]) {
-        "网络不通：本机没有这个地址族（IPv4 / IPv6）的路由"
+        "网络不通（没有这个地址族的路由）"
     } else if has(&["certificate", "cert chain", "native-tls", "SSL", "TLS"]) {
         "TLS 连接失败（证书校验没通过）"
     } else if let Some(code) = e.split("http status: ").nth(1) {

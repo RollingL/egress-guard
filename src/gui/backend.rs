@@ -346,7 +346,7 @@ mod remote {
         fn set_autostart(&self, on: bool) -> Result<()> {
             let exe = std::env::current_exe()?;
             if on && exe.to_string_lossy().contains("/AppTranslocation/") {
-                anyhow::bail!("请先把 Egress Guard 拖到「应用程序」文件夹，再从那里打开，然后开启自动启动");
+                anyhow::bail!("请先把 Egress Guard 移到「应用程序」文件夹，从那里打开后再开启");
             }
             // 后台服务开机启动 + 界面登录时在菜单栏启动
             self.client.command(&Request::SetAutostart(on), T).context("无法修改后台服务的自动启动")?;
@@ -379,7 +379,7 @@ mod remote {
             };
             // 旧版本的后台服务不认识这个请求
             if !h.features.iter().any(|f| f == crate::ipc::FEATURE_PF_REPORT) {
-                anyhow::bail!("后台服务是 {} 版，还不能查看 pf 规则。到「概览」点「更新后台服务…」后再看", h.version);
+                anyhow::bail!("后台服务 {} 不支持查看 pf 规则，请在「概览」点「更新后台服务…」", h.version);
             }
             self.client.pf_report()
         }

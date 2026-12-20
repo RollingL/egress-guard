@@ -334,7 +334,7 @@ impl UpdateChecker {
                 if first {
                     notify::show(
                         &format!("Egress Guard {} 已发布", rel.version),
-                        &format!("当前是 {}。打开 Egress Guard 查看并下载新版本。", update::CURRENT),
+                        &format!("当前 {}。打开 Egress Guard 下载新版本。", update::CURRENT),
                     );
                 }
             }

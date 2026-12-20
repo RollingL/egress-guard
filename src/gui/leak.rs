@@ -300,13 +300,13 @@ fn verdict_hint(v: Verdict) -> &'static str {
     match v {
         Verdict::Whitelisted => "在出口 IP 白名单内",
         Verdict::Trusted => "在下方「可信 DNS 解析器」列表内",
-        Verdict::SameNetwork => "与当前出口 IP 属于同一个网络（同一自治系统），多半是 VPN 服务商自己的解析器",
-        Verdict::Local => "局域网地址，只在本地网络可见",
-        Verdict::Exposed => "网卡上的公网地址：网页获得摄像头/麦克风权限后可以通过 WebRTC 读到",
-        Verdict::Unknown => "不在白名单内，也不是可信解析器（解析器本身不一定说明泄露：VPN 也可能使用公共解析器）",
-        Verdict::Inconclusive => "客户端网段比白名单条目宽，只有一部分重叠：不能确定查询来自白名单出口",
-        Verdict::Leak => "直接观察到的白名单以外的地址",
-        Verdict::NoResponse => "STUN 服务器没有响应：这条路径没有验证到（只说明到这些服务器的 UDP 不通，不能证明不会暴露）",
+        Verdict::SameNetwork => "与出口 IP 同一自治系统（多为 VPN 服务商的解析器）",
+        Verdict::Local => "局域网地址",
+        Verdict::Exposed => "网卡上的公网地址（网页获得摄像头 / 麦克风权限后可读到）",
+        Verdict::Unknown => "不在白名单，也不是可信解析器",
+        Verdict::Inconclusive => "客户端网段与白名单只部分重叠，无法确定",
+        Verdict::Leak => "白名单以外的地址",
+        Verdict::NoResponse => "STUN 服务器无响应，未验证",
     }
 }
 
@@ -473,7 +473,7 @@ impl App {
     }
 
     pub(super) fn leak_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        theme::page_title(ui, p, "泄露测试", "检查域名解析（DNS）和 WebRTC 会不会绕过白名单出口，暴露你的真实网络。");
+        theme::page_title(ui, p, "泄露测试", "");
         let s = self.status.lock().unwrap().clone();
         let judge = self.judge();
         let (d, w) = self.leak_results();
@@ -488,14 +488,14 @@ impl App {
                     ui,
                     p,
                     "当前出口 IP 不在白名单内",
-                    &format!("测试结果会与白名单对比。先连上白名单内的出口（例如 VPN），再测试才有参考意义。当前出口：{ip}"),
+                    &format!("当前出口：{ip}。连上白名单内的出口后再测试。"),
                 );
                 ui.add_space(4.0);
             }
             _ => {}
         }
         if cfg!(target_os = "macos") && s.blocked && s.block_all {
-            warning_card(ui, p, "全局断网生效中", "测试流量也会被 pf 拦截，大部分结果会显示为失败或无响应。");
+            warning_card(ui, p, "全局断网生效中", "测试流量会被 pf 拦截，结果多为失败。");
             ui.add_space(4.0);
         }
 
@@ -522,7 +522,7 @@ impl App {
                             format!("{}测试于 {at}{e}", if m.auto { "自动" } else { "" })
                         }
                         _ if busy => "大约需要 10 秒".to_owned(),
-                        _ => "大约需要 10 秒；也可以在下方设置网络变化后、定时自动测试".to_owned(),
+                        _ => "大约需要 10 秒".to_owned(),
                     };
                     ui.label(RichText::new(sub).size(12.5).color(p.secondary));
                 });
@@ -600,10 +600,10 @@ impl App {
                 }
             }
             for x in &r.client_subnets {
-                let sub = format!("解析器转发给网站的客户端网段（ECS）{}", x.info.as_ref().map(|i| format!(" · {}", i.describe())).unwrap_or_default());
+                let sub = format!("客户端网段（ECS）{}", x.info.as_ref().map(|i| format!(" · {}", i.describe())).unwrap_or_default());
                 item_row(ui, p, &x.subnet.to_string(), &sub, |ui| {
                     let hint = if x.verdict.is_leak() {
-                        "这是解析器看到的「你」所在的网段，它不在白名单内：说明域名查询是从白名单以外的出口发给解析器的"
+                        "不在白名单：域名查询来自白名单以外的出口"
                     } else {
                         "与白名单或当前出口一致"
                     };
@@ -676,7 +676,7 @@ impl App {
                 let w = ui.available_width() - 80.0;
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.leak.new_trusted)
-                        .hint_text("例如 AS13335、1.1.1.1 或 172.64.0.0/13")
+                        .hint_text("AS 号、IP 或网段，如 AS13335、1.1.1.1、172.64.0.0/13")
                         .desired_width(w)
                         .margin(Margin::symmetric(8, 5)),
                 );
@@ -720,7 +720,7 @@ impl App {
         theme::footnote(
             ui,
             p,
-            "出口 IP 白名单内的解析器本来就算安全。用 Cloudflare、Google 等公共解析器时，它们向外查询的 IP 不固定，按自治系统（AS 号）信任更方便。",
+            "白名单内的解析器默认可信。公共解析器（Cloudflare、Google 等）的出口 IP 不固定，按 AS 号信任。",
         );
     }
 
@@ -735,7 +735,7 @@ impl App {
                 ui,
                 p,
                 "允许后台自动测试",
-                Some("测试会绕过代理直连下方的 DNS 检测源和 STUN 服务器：用系统 DNS 解析检测域名，并从默认路由和每个网卡地址发 UDP。只靠代理上网时，这些第三方会看到你直连的公网地址"),
+                Some("测试直连下方的 DNS 检测源和 STUN 服务器（不经代理），它们会看到本机直连的公网地址"),
                 |ui| {
                     theme::toggle(ui, p, &mut lt.auto);
                 },
@@ -743,21 +743,21 @@ impl App {
             theme::hairline(ui, p);
             let enabled = lt.auto;
             ui.add_enabled_ui(enabled, |ui| {
-                theme::row(ui, p, "网络变化后自动测试", Some("刚放行、或者出口 IP 变了时，等 10 秒网络稳定后测一次"), |ui| {
+                theme::row(ui, p, "网络变化后自动测试", Some("放行或出口 IP 变化 10 秒后测一次"), |ui| {
                     theme::toggle(ui, p, &mut lt.auto_after_change);
                 });
                 theme::hairline(ui, p);
-                theme::row(ui, p, "定时测试", Some("距上次测试满这么久就再测一次；0 表示不定时测试"), |ui| {
+                theme::row(ui, p, "定时测试", Some("0 表示不定时测试"), |ui| {
                     ui.add(number_input(&mut lt.interval_mins, 0..=crate::config::MAX_LEAK_INTERVAL_MINS, " 分钟"));
                 });
                 theme::hairline(ui, p);
-                theme::row(ui, p, "发现泄露时发系统通知", Some("同一出口、同样的结论只提醒一次；结果也会写进「连接记录」"), |ui| {
+                theme::row(ui, p, "发现泄露时发系统通知", Some("同一出口、同样的结论只提醒一次"), |ui| {
                     theme::toggle(ui, p, &mut lt.notify);
                 });
             });
             theme::hairline(ui, p);
             let next = match st.next {
-                _ if !lt.auto || (!lt.auto_after_change && lt.interval_mins == 0) => "已关闭（可以随时手动测试）".to_owned(),
+                _ if !lt.auto || (!lt.auto_after_change && lt.interval_mins == 0) => "已关闭".to_owned(),
                 _ if s.simulated => "模拟模式下不自动测试".to_owned(),
                 Some(t) => {
                     let left = t.saturating_duration_since(Instant::now());
@@ -765,7 +765,7 @@ impl App {
                     countdown_text(left.as_secs())
                 }
                 None if s.running && !s.blocked => "等待出口 IP 通过检查".to_owned(),
-                None => "出口放行后进行（阻断时测试流量也被切断）".to_owned(),
+                None => "出口放行后进行".to_owned(),
             };
             let last = st.last.as_ref().map(|(t, r)| format!("；上次 {t}：{r}")).unwrap_or_default();
             ui.add_space(6.0);
@@ -775,7 +775,7 @@ impl App {
         if let Some(d) = refresh {
             ui.ctx().request_repaint_after(d);
         }
-        theme::footnote(ui, p, "自动测试在后台进行，窗口收在托盘 / 菜单栏里也照常运行；改动在保存设置后生效。");
+        theme::footnote(ui, p, "窗口关闭后也照常运行。结果写进「连接记录」。");
     }
 
     fn services_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -794,7 +794,7 @@ impl App {
             ui.label(RichText::new("DNS 检测源").color(p.label));
             ui.add_space(-2.0);
             ui.label(
-                RichText::new("dnscheck 能看到全部解析器和 ECS；其余每个只发一次 HTTP 请求、只看到一个解析器，在 dnscheck 连不上时也能给出结果")
+                RichText::new("dnscheck 能看到全部解析器和 ECS；其余每个只看到一个解析器，用于 dnscheck 连不上时")
                     .size(12.0)
                     .color(p.secondary),
             );
@@ -833,9 +833,7 @@ impl App {
         theme::footnote(
             ui,
             p,
-            "DNS 测试解析几个随机子域名，由检测服务的权威服务器告诉本程序是哪些解析器来查询的（方法参考 addr.tools 与 MyIP）。\
-             WebRTC 测试从默认路由和每个网卡分别向 STUN 服务器发送绑定请求，与浏览器收集 ICE 候选地址的方式相同。\
-             解析器与出口 IP 的归属信息（运营商、AS 号、地区）来自 ip.sb，查不到 AS 号时用 RIPEstat 补上。",
+            "解析器与出口 IP 的归属信息（运营商、AS 号、地区）来自 ip.sb，缺 AS 号时用 RIPEstat 补上。",
         );
     }
 }
@@ -844,7 +842,7 @@ fn webrtc_results(ui: &mut egui::Ui, p: &Palette, r: &WebRtcReport) {
     theme::section(ui, p, "WebRTC 能看到的公网 IP（STUN）");
     theme::card(ui, p, |ui| {
         if r.paths.is_empty() {
-            empty_state(ui, p, "没有可测试的网络", "本机没有可用的网卡地址。");
+            empty_state(ui, p, "没有可测试的网络", "");
             return;
         }
         let n = r.paths.len();
@@ -889,7 +887,7 @@ fn webrtc_results(ui: &mut egui::Ui, p: &Palette, r: &WebRtcReport) {
     theme::footnote(
         ui,
         p,
-        "浏览器默认用随机的 .local 名称隐藏网卡地址；网页获得摄像头或麦克风权限后，就能读到这里列出的真实地址，并从每个网卡分别连 STUN 服务器。",
+        "网页获得摄像头或麦克风权限后，可以读到这里的地址。",
     );
 }
 
@@ -914,7 +912,7 @@ impl LeakView {
         LeakView::Done {
             at: at.to_owned(),
             level: None,
-            text: "已取消：测试期间网络、设置或阻断状态变了，结果作废".to_owned(),
+            text: "已取消：测试期间网络、设置或阻断状态变了".to_owned(),
             dns: None,
             rtc: None,
             cancelled: true,
