@@ -171,7 +171,7 @@ fn level_color(p: &Palette, l: Level) -> egui::Color32 {
 fn separator(ui: &mut egui::Ui, p: &Palette) {
     let rect = ui.available_rect_before_wrap();
     let y = ui.cursor().top();
-    ui.painter().line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right() + 16.0, y)], Stroke::new(0.7, p.separator));
+    ui.painter().line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], Stroke::new(0.7, p.separator));
 }
 
 /// 卡片里的一行：左边一列是名称，右边是内容（自动换行），两列同一字号、第一行对齐，上下留白一样。

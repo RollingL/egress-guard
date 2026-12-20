@@ -605,16 +605,24 @@ pub fn hairline(ui: &mut Ui, p: &Palette) {
     hairline_inset(ui, p, 0.0);
 }
 
-/// 左侧缩进的分隔线：行首有图标时从文字处开始画（与 macOS 列表一致）。
+/// 行与行之间的分隔线：左边可以缩进到文字处（行首有图标时），右边停在内容边上，
+/// 和左边一样离卡片边 16 像素。线画在上一行底和下一行顶的正中间
+/// （上一行之后已经有一段行间距 `item_spacing.y`，这里再留 [`HAIRLINE_GAP`]）。
 pub fn hairline_inset(ui: &mut Ui, p: &Palette, inset: f32) {
     let rect = ui.available_rect_before_wrap();
-    let y = ui.cursor().top() + 1.0;
-    ui.painter().line_segment(
-        [Pos2::new(rect.left() + inset, y), Pos2::new(rect.right() + 16.0, y)],
-        Stroke::new(0.7, p.separator),
-    );
-    ui.add_space(3.0);
+    let spacing = ui.spacing().item_spacing.y;
+    let painter = ui.painter();
+    let y = painter.round_to_pixel_center(ui.cursor().top() + (HAIRLINE_GAP - spacing) / 2.0);
+    painter.line_segment([Pos2::new(rect.left() + inset, y), Pos2::new(rect.right(), y)], Stroke::new(0.7, p.separator));
+    ui.add_space(HAIRLINE_GAP);
 }
+
+/// 分隔线下面到下一行的空（上面是行间距）。
+const HAIRLINE_GAP: f32 = 3.0;
+
+/// 输入框那一行下面接列表时多留的空：输入框的边框紧贴行框，列表的字离行框还有几像素，
+/// 不多留的话输入框离分隔线比下一行的字近得多。
+pub const INPUT_LIST_GAP: f32 = 5.0;
 
 /// 两头都留边的分隔线（读数格子之间）：只画在内容宽度内，不伸到卡片右边；
 /// 只占 1 像素高，上下的空由调用处给，好让两边一样宽。
@@ -626,12 +634,20 @@ pub fn rule(ui: &mut Ui, p: &Palette) {
 /// 列表行首图标的宽度 + 间距，用于缩进分隔线。
 pub const ICON_INSET: f32 = 38.0;
 
+/// 卡片里单独一段文字：上下各留 6 像素（不再叠加行间距），和只有一行的卡片一样高。
+pub fn padded_label(ui: &mut Ui, text: RichText) {
+    ui.add_space(6.0);
+    ui.label(text);
+    ui.add_space(6.0 - ui.spacing().item_spacing.y);
+}
+
 /// 一行：左侧标题（可带说明），右侧控件。
 pub fn row(ui: &mut Ui, p: &Palette, title: &str, sub: Option<&str>, right: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
         ui.set_min_height(if sub.is_some() { 44.0 } else { 36.0 });
+        // 两行字（标题 + 说明）在 44 高的行里上下居中；一行字在 36 高的行里居中
         ui.vertical(|ui| {
-            ui.add_space(if sub.is_some() { 4.0 } else { 8.0 });
+            ui.add_space(if sub.is_some() { 2.0 } else { 8.0 });
             ui.label(RichText::new(title).color(p.label));
             if let Some(s) = sub {
                 ui.add_space(-6.0);
@@ -649,7 +665,7 @@ pub fn lamp_row(ui: &mut Ui, p: &Palette, color: Color32, title: &str, sub: &str
         let (slot, _) = ui.allocate_exact_size(Vec2::new(12.0, 18.0), Sense::hover());
         let title_rect = ui
             .vertical(|ui| {
-                ui.add_space(4.0);
+                ui.add_space(2.0);
                 let t = ui.label(RichText::new(title).color(p.label)).rect;
                 ui.add_space(-6.0);
                 ui.label(RichText::new(sub).size(12.0).color(p.secondary));

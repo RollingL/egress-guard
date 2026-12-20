@@ -1410,7 +1410,6 @@ impl App {
                     }
                 }
             });
-            ui.add_space(4.0);
         });
         if let Some(name) = add {
             if !self.vpn_text.lines().any(|l| l.trim().eq_ignore_ascii_case(&name)) {
@@ -1453,7 +1452,6 @@ impl App {
                 Ipv6Mode::Off => "只按默认路由的出口 IP 判断",
             };
             ui.label(RichText::new(explain).size(12.0).color(p.secondary));
-            ui.add_space(4.0);
         });
         if self.draft.ipv6.mode == Ipv6Mode::Check {
             theme::footnote(ui, p, "用不到 IPv6 时可改为「始终阻断」，或把 IPv6 出口加入白名单。");
@@ -1508,12 +1506,13 @@ impl App {
                 };
                 ui.horizontal(|ui| {
                     ui.set_min_height(44.0);
+                    // 两行字在行里上下居中；「阻断 / 恢复」和第一行字对齐
                     ui.allocate_ui_with_layout(egui::vec2(52.0, 40.0), Layout::top_down(Align::Min), |ui| {
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         theme::chip(ui, color, e.kind.label());
                     });
                     ui.vertical(|ui| {
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.add(egui::Label::new(RichText::new(&e.reason).color(p.label)).wrap());
                         ui.add_space(-5.0);
                         let mut sub = vec![e.time.clone()];
@@ -1527,7 +1526,8 @@ impl App {
                             sub.push(e.scope.clone());
                         }
                         ui.label(RichText::new(sub.join(" · ")).size(12.0).color(p.secondary));
-                        ui.add_space(2.0);
+                        // 下面留 8（连同行间距），和上面的 6 加上字形上方的空一样宽
+                        ui.add_space(8.0 - ui.spacing().item_spacing.y);
                     });
                 });
                 if i + 1 < n {
@@ -1890,9 +1890,11 @@ impl App {
         ui.add_space(10.0);
 
         // 线路盘
+        // 闸门的淡色光晕顶到图的上沿，下面的小字离图的下沿约 1 像素：上面少留一点，下面补一点，看上去居中
         theme::card(ui, p, |ui| {
-            ui.add_space(10.0);
+            ui.add_space(4.0);
             theme::route_diagram(ui, p, route, color, [("本机", &scope), ("白名单", gate), (&ip, "出口 IP")]);
+            ui.add_space(5.0 - ui.spacing().item_spacing.y);
         });
 
         // 读数：2 行 × 3 格
@@ -2008,8 +2010,11 @@ impl App {
     fn whitelist(&mut self, ui: &mut egui::Ui, p: &Palette) {
         theme::page_title(ui, p, "出口 IP 白名单", "");
 
+        let current = self.status.lock().unwrap().egress_ip.map(|ip| ip.to_string());
+        let current = current.filter(|s| !self.draft.whitelist.contains(s));
         theme::card(ui, p, |ui| {
-            ui.add_space(2.0);
+            // 下面有「添加当前出口 IP」时，它的字离按钮底还有约 8 像素：上面也多留一点，看上去上下一样
+            ui.add_space(if current.is_some() { 6.0 } else { 2.0 });
             ui.horizontal(|ui| {
                 let w = theme::field_width_before(ui, "添加");
                 let edit = ui.add(
@@ -2027,12 +2032,8 @@ impl App {
             if let Some(e) = &self.entry_error {
                 ui.label(RichText::new(e).size(12.0).color(p.text_of(p.red)));
             }
-            let current = self.status.lock().unwrap().egress_ip;
-            if let Some(ip) = current {
-                let s = ip.to_string();
-                if !self.draft.whitelist.contains(&s)
-                    && theme::text_button(ui, p.accent, &format!("＋ 添加当前出口 IP（{s}）")).clicked()
-                {
+            if let Some(s) = current {
+                if theme::text_button(ui, p.accent, &format!("＋ 添加当前出口 IP（{s}）")).clicked() {
                     self.add_whitelist_entry(s);
                 }
             }
@@ -2111,8 +2112,9 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.set_min_height(44.0);
                     letter_icon(ui, p, &name);
+                    // 名称 + 路径两行字和左边的图标上下居中
                     ui.vertical(|ui| {
-                        ui.add_space(3.0);
+                        ui.add_space(1.0);
                         ui.label(RichText::new(&name).font(theme::bold(14.0)).color(p.label));
                         ui.add_space(-6.0);
                         ui.label(RichText::new(shorten(&app.display().to_string(), 70)).size(12.0).color(p.secondary))
@@ -2198,7 +2200,6 @@ impl App {
                         ui.set_min_height(40.0);
                         letter_icon(ui, p, &name);
                         ui.vertical(|ui| {
-                            ui.add_space(2.0);
                             ui.label(RichText::new(&name).color(p.label));
                             ui.add_space(-6.0);
                             ui.label(
@@ -2261,7 +2262,6 @@ impl App {
                     ui.set_min_height(40.0);
                     letter_icon(ui, p, &name);
                     ui.vertical(|ui| {
-                        ui.add_space(2.0);
                         ui.label(RichText::new(&name).color(p.label));
                         ui.add_space(-6.0);
                         ui.label(RichText::new(shorten(&path, 70)).size(12.0).color(p.secondary))
@@ -2416,9 +2416,7 @@ impl App {
             if cfg!(target_os = "macos") {
                 fixed.push("IPv6 邻居发现");
             }
-            ui.add_space(6.0);
-            ui.label(RichText::new(fixed.join("、")).color(p.label));
-            ui.add_space(6.0);
+            theme::padded_label(ui, RichText::new(fixed.join("、")).color(p.label));
         });
 
         theme::section(ui, p, "可选放行");
@@ -2471,7 +2469,6 @@ impl App {
                     ui.set_min_height(40.0);
                     letter_icon(ui, p, &name);
                     ui.vertical(|ui| {
-                        ui.add_space(2.0);
                         ui.label(RichText::new(&name).color(p.label));
                         ui.add_space(-6.0);
                         ui.label(RichText::new(shorten(&app.display().to_string(), 70)).size(12.0).color(p.secondary))
@@ -2515,6 +2512,9 @@ impl App {
             });
             if let Some(e) = &self.remote_error {
                 ui.label(RichText::new(e).size(12.0).color(p.text_of(p.red)));
+            }
+            if !self.draft.block_all.allow_remote.is_empty() {
+                ui.add_space(theme::INPUT_LIST_GAP);
             }
             for (i, entry) in self.draft.block_all.allow_remote.iter().enumerate() {
                 theme::hairline(ui, p);
@@ -2839,7 +2839,8 @@ fn empty_state(ui: &mut egui::Ui, p: &Palette, title: &str, text: &str) {
         if !text.is_empty() {
             ui.label(RichText::new(text).size(12.5).color(p.tertiary));
         }
-        ui.add_space(14.0);
+        // 上一个控件后面已经有一段行间距，补足到和上面一样的 14
+        ui.add_space(14.0 - ui.spacing().item_spacing.y);
     });
 }
 

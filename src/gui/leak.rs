@@ -498,7 +498,8 @@ impl App {
         // ---- 摘要 ----
         let mut start = false;
         theme::card(ui, p, |ui| {
-            ui.add_space(4.0);
+            // 大标题的字紧贴行框顶，底下一行的字离行框底约 6 像素：上面多留一点，上下看上去一样
+            ui.add_space(7.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     let title = match overall(&d, &w) {
@@ -527,7 +528,8 @@ impl App {
                     start = theme::accent_button(ui, p, label, !busy).clicked();
                 });
             });
-            ui.add_space(8.0);
+            // 下面 DNS / WebRTC 两行的字在 26 高的行里居中，离行框顶约 6 像素：线上面也补 3 像素
+            ui.add_space(3.0);
             theme::hairline(ui, p);
             for (name, v) in [("DNS", &d), ("WebRTC", &w)] {
                 let (color, text, running) = match v {
@@ -540,7 +542,6 @@ impl App {
                 };
                 summary_line(ui, p, name, color, &text, running);
             }
-            ui.add_space(2.0);
         });
         if start {
             self.start_leak_test(ui.ctx());
@@ -684,6 +685,9 @@ impl App {
             if let Some(e) = &self.leak.trusted_error {
                 ui.label(RichText::new(e).size(12.0).color(p.text_of(p.red)));
             }
+            if !self.draft.leak_test.trusted_dns.is_empty() {
+                ui.add_space(theme::INPUT_LIST_GAP);
+            }
             for (i, entry) in self.draft.leak_test.trusted_dns.iter().enumerate() {
                 theme::hairline(ui, p);
                 let kind = match Trusted::parse(entry) {
@@ -766,7 +770,6 @@ impl App {
             let last = st.last.as_ref().map(|(t, r)| format!("；上次 {t}：{r}")).unwrap_or_default();
             ui.add_space(6.0);
             ui.label(RichText::new(format!("下一次自动测试：{next}{last}")).size(12.5).color(p.secondary));
-            ui.add_space(4.0);
         });
         if let Some(d) = refresh {
             ui.ctx().request_repaint_after(d);
@@ -823,7 +826,6 @@ impl App {
                     .font(egui::TextStyle::Monospace)
                     .margin(Margin::symmetric(8, 6)),
             );
-            ui.add_space(4.0);
         });
         self.sync_stun();
         theme::footnote(

@@ -174,9 +174,7 @@ impl App {
         theme::section(ui, p, "始终放行");
         theme::card(ui, p, |ui| {
             let fixed = ["DHCP、DHCPv6", "IPv6 邻居发现", "VPN / TUN 虚拟网卡、回环"];
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(fixed.join("、")).color(p.label));
-            ui.add_space(6.0);
+            theme::padded_label(ui, egui::RichText::new(fixed.join("、")).color(p.label));
         });
 
         theme::section(ui, p, "可选放行");
@@ -221,6 +219,9 @@ impl App {
             });
             if let Some(e) = &self.lock.error {
                 ui.label(RichText::new(e).size(12.0).color(p.text_of(p.red)));
+            }
+            if !self.draft.leak_lock.allow_remote.is_empty() {
+                ui.add_space(theme::INPUT_LIST_GAP);
             }
             for (i, entry) in self.draft.leak_lock.allow_remote.iter().enumerate() {
                 theme::hairline(ui, p);

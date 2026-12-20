@@ -158,6 +158,7 @@ impl ServiceList {
             if let Some(e) = &self.error {
                 ui.label(RichText::new(e).size(12.0).color(p.text_of(p.red)));
             }
+            ui.add_space(theme::INPUT_LIST_GAP);
             if list.is_empty() {
                 theme::hairline(ui, p);
                 ui.add_space(6.0);
@@ -240,9 +241,9 @@ fn service_row(ui: &mut egui::Ui, p: &Palette, i: usize, n: usize, url: &str, pr
     ui.horizontal(|ui| {
         ui.set_min_height(h);
         if ordered {
-            // 序号与网址的第一行对齐
+            // 序号与网址的第一行底边对齐（序号字小 1 号）
             ui.allocate_ui_with_layout(Vec2::new(18.0, h), Layout::top_down(Align::Min), |ui| {
-                ui.add_space(if sub.is_empty() { 9.0 } else { 5.0 });
+                ui.add_space(if sub.is_empty() { 7.0 } else { 3.0 });
                 ui.label(RichText::new(format!("{}", i + 1)).size(12.0).color(p.tertiary));
             });
         }
