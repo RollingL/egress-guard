@@ -314,6 +314,15 @@ fn yes_no(on: bool) -> &'static str {
     }
 }
 
+/// 地址列表用英文逗号加空格隔开：界面上一行放不下时在空格处换行，不会把一个地址拆成两行。
+fn addr_list(v: &[String]) -> String {
+    if v.is_empty() {
+        "没有".to_owned()
+    } else {
+        v.join(", ")
+    }
+}
+
 fn list_or_none(v: &[String]) -> String {
     if v.is_empty() {
         "没有".to_owned()
@@ -387,7 +396,7 @@ fn check_section(r: &PfReport) -> Section {
                 items.push(item("防泄露锁的放行名单", format!("pf 里的和设置一致（{} 项）", want.len())));
             }
         } else {
-            let fmt = |v: Vec<&IpNet>| v.into_iter().map(format_net).collect::<Vec<_>>().join("、");
+            let fmt = |v: Vec<&IpNet>| v.into_iter().map(format_net).collect::<Vec<_>>().join(", ");
             let extra = fmt(have.difference(&want).collect());
             let missing = fmt(want.difference(&have).collect());
             let mut t = String::from("pf 里的和设置不一致：");
@@ -434,7 +443,7 @@ fn lock_section(lock: Option<&LockPlan>, cfg: Option<&RawConfig>) -> Section {
     let mut items = vec![
         item("锁住的网卡", format!("{}：Wi-Fi、网线、USB 网卡等物理网卡，还没插上的也预先锁住", iface_ranges(&l.ifaces))),
         item("一直放行", "DHCP、DHCPv6 和 IPv6 邻居发现（网卡拿地址要用）、进来的「目的地不可达 / 包太大」报错"),
-        item("放行地址", format!("{}（进出都放行）", list_or_none(&l.allow_remote))),
+        item("放行地址", format!("{}（进出都放行）", addr_list(&l.allow_remote))),
         item("局域网", if l.allow_lan { "放行（路由器、打印机等私有地址，以及链路本地、组播）" } else { "不放行" }),
     ];
     if !l.users.is_empty() {
@@ -469,7 +478,7 @@ fn except_items(e: &ExceptPlan, v6: bool, items: &mut Vec<Item>) {
     items.push(item(if v6 { "IPv6 一直放行" } else { "一直放行" }, always.join("、")));
     items.push(item("DNS（端口 53）", yes_no(e.allow_dns)));
     items.push(item("局域网", yes_no(e.allow_lan)));
-    items.push(item(if v6 { "例外地址（IPv6 的）" } else { "例外地址" }, list_or_none(&e.allow_remote)));
+    items.push(item(if v6 { "例外地址（IPv6 的）" } else { "例外地址" }, addr_list(&e.allow_remote)));
     if e.ignored_apps > 0 {
         items.push(item("例外程序", format!("设置了 {} 个，但 macOS 的 pf 分不清程序，它们不生效（改用例外地址）", e.ignored_apps)));
     }
@@ -618,7 +627,7 @@ pub fn export_text(i: &ExportInput) -> String {
             if b.enabled { "开" } else { "关" },
             yes_no(b.allow_dns),
             yes_no(b.allow_lan),
-            list_or_none(&b.allow_remote),
+            addr_list(&b.allow_remote),
             b.allow_apps.len()
         );
         let _ = writeln!(
@@ -626,7 +635,7 @@ pub fn export_text(i: &ExportInput) -> String {
             "防泄露锁：{}；局域网 {}；放行地址：{}；放行账户：{}；放行程序 {} 个",
             if l.enabled { "开" } else { "关" },
             yes_no(l.allow_lan),
-            list_or_none(&l.allow_remote),
+            addr_list(&l.allow_remote),
             list_or_none(&l.allow_users),
             l.allow_apps.len()
         );
@@ -674,7 +683,7 @@ pub fn export_text(i: &ExportInput) -> String {
     }
     block(&mut s, "pf 里现在的规则（带命中次数）", r.rules_verbose.as_deref().or(r.rules_now.as_deref()));
     if let Some(t) = &r.lock_table {
-        block(&mut s, "防泄露锁的放行表", Some(&list_or_none(t)));
+        block(&mut s, "防泄露锁的放行表", Some(&addr_list(t)));
     }
 
     let related: Vec<&String> = i.logs.iter().filter(|l| ["pf", "防泄露锁", "全局断网", "规则", "网卡"].iter().any(|k| l.contains(k))).collect();
@@ -795,7 +804,7 @@ mod tests {
         assert_eq!((block.state.as_str(), block.level), ("正在断网", Level::Active));
         let t = text(block);
         assert!(t.contains("本工具自己的出口 IP 检测") && t.contains("DNS（端口 53）：放行") && t.contains("局域网：不放行"), "{t}");
-        assert!(t.contains("1.0.0.1、2001:db8::/32"), "{t}");
+        assert!(t.contains("1.0.0.1, 2001:db8::/32"), "{t}");
         assert!(t.contains("例外程序：设置了 1 个"), "{t}");
         assert!(t.contains("和防泄露锁一起"), "{t}");
     }

@@ -92,7 +92,11 @@ impl PfUi {
         let slot = Arc::new(Mutex::new(None));
         let (out, ctx) = (slot.clone(), ctx.clone());
         let spawned = std::thread::Builder::new().name("pf-report".into()).spawn(move || {
-            let r = backend.pf_report().map(|r| (r, pfreport::os_version())).map_err(|e| format!("{e:#}"));
+            // 读的时候出了意外（panic）也要交回一个结果，否则页面会一直显示「正在读取」
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                backend.pf_report().map(|r| (r, pfreport::os_version())).map_err(|e| format!("{e:#}"))
+            }))
+            .unwrap_or_else(|_| Err("读取时程序出错了，请看日志".to_owned()));
             *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
             ctx.request_repaint();
         });
