@@ -233,7 +233,7 @@ impl LeakScheduler {
                     None => {
                         *notified.lock().unwrap() = None;
                         match o.warn_text() {
-                            Some(w) => format!("没有直接泄露，需要留意：{w}"),
+                            Some(w) => format!("需要留意：{w}"),
                             None => "未发现泄露".to_owned(),
                         }
                     }

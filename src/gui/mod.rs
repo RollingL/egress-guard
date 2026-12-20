@@ -68,6 +68,7 @@ mod text {
     pub const AUTOSTART_SUB: &str = "以管理员权限在托盘运行，不弹出 UAC";
     pub const SELF_TITLE: &str = "Egress Guard 本身";
     pub const VPN_HINT: &str = "内核态 VPN（如 WireGuard）按程序放行无效，需填 VPN 服务器的 IP。";
+    pub const VPN_NICS_HINT: &str = "每行一个网卡名或描述；留空时自动识别 WireGuard、TAP、Wintun、OpenVPN 等";
 }
 
 #[cfg(target_os = "macos")]
@@ -86,6 +87,7 @@ mod text {
     pub const AUTOSTART_SUB: &str = "开机即由后台服务保护，登录后显示菜单栏图标";
     pub const SELF_TITLE: &str = "出口 IP 检测（nobody 账户）";
     pub const VPN_HINT: &str = "填 VPN 服务器的 IP，断网时 VPN 才能重连。";
+    pub const VPN_NICS_HINT: &str = "每行一个网卡名；留空时自动识别 utun、wg、ppp、ipsec 等";
 }
 
 /// 后台的安装/卸载任务（会弹出系统密码对话框，放在线程里运行）。
@@ -1329,7 +1331,7 @@ impl App {
             ui.label(RichText::new("守护的网卡").color(p.label));
             ui.add_space(-2.0);
             ui.label(
-                RichText::new("每行一个网卡名（Windows 也可填描述）；留空时自动识别 utun、wg、ppp、TAP、WireGuard 等")
+                RichText::new(text::VPN_NICS_HINT)
                     .size(12.0)
                     .color(p.secondary),
             );
@@ -2576,7 +2578,7 @@ impl App {
                 theme::toggle(ui, p, &mut b.start_blocked);
             });
             theme::hairline(ui, p);
-            theme::row(ui, p, "网络变化时先阻断", Some("防止切换网络的瞬间泄漏"), |ui| {
+            theme::row(ui, p, "网络变化时先阻断", Some("重新确认出口 IP 后再放行"), |ui| {
                 theme::toggle(ui, p, &mut b.block_on_network_change);
             });
             // macOS 的全局断网（pf 不建立状态）总会切断已有连接；这个选项只影响受控应用

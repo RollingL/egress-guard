@@ -153,35 +153,35 @@ pub fn dns_summary(r: &dns::DnsReport) -> (Level, String) {
     let failed = r.sources.iter().filter(|x| !x.ok).count();
     let mut notes = Vec::new();
     if failed > 0 && failed == r.sources.len() {
-        notes.push("所有检测源都失败，结论不完整".to_owned());
+        notes.push("所有检测源都失败".to_owned());
     } else if failed > 0 {
-        notes.push(format!("{failed} 个检测源失败，覆盖不完整"));
+        notes.push(format!("{failed} 个检测源失败"));
     }
     if same_net > 0 {
-        notes.push(format!("{same_net} 个解析器只是按自治系统推断与出口同网络"));
+        notes.push(format!("{same_net} 个按自治系统判为与出口同网络"));
     }
     // 没查到 AS 号时，按 AS 号的可信条目和同网络判断都不生效，「未知」可能只是因为这个
     if unknown > 0 && !r.lookup.ok {
-        notes.push("部分 IP 的归属（AS 号）没查到，按 AS 号信任的解析器也可能显示为未知".to_owned());
+        notes.push("部分 AS 号未查到，按 AS 号信任的解析器可能显示为未知".to_owned());
     }
     if ecs_partial > 0 && (ecs_leak > 0 || unknown > 0) {
         notes.push(format!("另有 {ecs_partial} 个客户端网段与白名单只部分重叠"));
     }
     let coverage = if notes.is_empty() { String::new() } else { format!("（{}）", notes.join("；")) };
     if ecs_leak > 0 {
-        (Level::Leak, format!("解析器披露了 {ecs_leak} 个与白名单完全不重叠的客户端网段（ECS）：域名查询经由白名单以外的网络发出{coverage}"))
+        (Level::Leak, format!("{ecs_leak} 个客户端网段（ECS）与白名单完全不重叠：域名查询经白名单以外的网络发出{coverage}"))
     } else if unknown > 0 {
         (
             Level::Warn,
-            format!("发现 {unknown} 个未知的递归解析器（不在白名单、不可信、与出口不同网络）：可能绕过了白名单出口，也可能是 VPN 使用的公共解析器，确认后可以加入可信列表{coverage}"),
+            format!("{unknown} 个未知的递归解析器：不在白名单、不可信、与出口不同网络{coverage}"),
         )
     } else if ecs_partial > 0 {
         (
             Level::Inconclusive,
-            format!("证据不足：解析器透露的 {ecs_partial} 个客户端网段（ECS）比白名单条目宽，只有一部分重叠，不能确定查询来自白名单出口{coverage}"),
+            format!("证据不足：{ecs_partial} 个客户端网段（ECS）比白名单条目宽，只部分重叠{coverage}"),
         )
     } else if r.resolvers.is_empty() {
-        (Level::Inconclusive, format!("证据不足：没有观察到任何解析器，无法判断{coverage}"))
+        (Level::Inconclusive, format!("证据不足：没有观察到解析器{coverage}"))
     } else {
         (Level::Ok, format!("未发现泄露：{} 个解析器都经白名单出口或可信{coverage}", r.resolvers.len()))
     }
@@ -211,18 +211,18 @@ pub fn webrtc_summary(r: &webrtc::WebRtcReport) -> (Level, String) {
         let ips = leaked.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("、");
         (Level::Leak, format!("WebRTC 会暴露白名单以外的公网 IP：{ips}"))
     } else if exposed > 0 {
-        (Level::Warn, format!("网卡上有 {exposed} 个白名单以外的公网地址，网页获得摄像头/麦克风权限后可以读到"))
+        (Level::Warn, format!("网卡上有 {exposed} 个白名单以外的公网地址（网页获得摄像头 / 麦克风权限后可读到）"))
     } else if r.paths.is_empty() {
-        (Level::Inconclusive, "证据不足：没有可以测试的路径，无法判断".into())
+        (Level::Inconclusive, "证据不足：没有可测试的路径".into())
     } else if !r.any_response() {
-        (Level::Inconclusive, "证据不足：STUN 服务器都没有响应，只说明到这几个服务器的 UDP 不通，不能证明 WebRTC 不会暴露公网 IP".into())
+        (Level::Inconclusive, "证据不足：STUN 服务器都没有响应".into())
     } else if silent + local == r.paths.len() {
         (
             Level::Inconclusive,
-            "证据不足：STUN 服务器看到的都是局域网地址（服务器在本地网络或 VPN 里面），看不出公网上的服务器会看到哪个 IP".into(),
+            "证据不足：STUN 服务器只看到局域网地址（服务器在本地网络或 VPN 内）".into(),
         )
     } else if !gaps.is_empty() {
-        (Level::Ok, format!("未发现泄露：有响应的路径看到的公网 IP 都在白名单内（另有 {}，未覆盖）", gaps.join("、")))
+        (Level::Ok, format!("未发现泄露：有响应的路径看到的公网 IP 都在白名单内（{}）", gaps.join("、")))
     } else {
         (Level::Ok, "未发现泄露：WebRTC 能看到的公网 IP 都在白名单内".into())
     }
@@ -552,7 +552,7 @@ impl Lookup {
     pub fn status(&self) -> dns::SourceStatus {
         let detail = if self.failed > 0 {
             format!(
-                "{} 个 IP 中有 {} 个没查到归属（AS 号），按 AS 号信任和同网络判断对它们不生效。{}",
+                "{} 个 IP 中有 {} 个没查到 AS 号，按 AS 号信任和同网络判断对它们不生效。{}",
                 self.total,
                 self.failed,
                 self.error.as_deref().unwrap_or_default()
@@ -561,7 +561,7 @@ impl Lookup {
             "没有需要查询的公网地址".to_owned()
         } else if self.fallback > 0 {
             let why = self.primary_error.as_deref().map(|e| format!("（{PRIMARY}：{e}）")).unwrap_or_default();
-            format!("{} 个 IP 都查到了，其中 {} 个用的是备用服务 {FALLBACK}{why}", self.total, self.fallback)
+            format!("查到 {} 个 IP，其中 {} 个来自备用服务 {FALLBACK}{why}", self.total, self.fallback)
         } else {
             format!("{PRIMARY} 查到 {} 个 IP", self.total)
         };
