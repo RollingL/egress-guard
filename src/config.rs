@@ -2,6 +2,7 @@
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use ipnet::{IpNet, Ipv4Net};
@@ -305,6 +306,14 @@ impl Default for DetectConfig {
     }
 }
 
+impl DetectConfig {
+    /// 单次查询的超时：引擎检测和设置页的「全部检测」都用它，同一个设置测出来的结果一致。
+    /// 超出范围的值（还没保存的设置可能是）按 1 秒到 [`MAX_TIMEOUT_SECS`] 处理，与保存时一样。
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_secs.clamp(1, MAX_TIMEOUT_SECS))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BehaviorConfig {
@@ -435,11 +444,14 @@ impl Config {
         };
         // 空文件（0 字节、只有空白或注释）也是合法的 TOML，会按默认设置读出来：没有受控应用、全局断网关闭，
         // 之后还会用默认设置覆盖最近有效的副本。本工具保存的配置不会是空的，多半是别的程序保存到一半被中断：
-        // 副本可用时用它恢复，两个文件都不动；没有可用的副本时才按默认设置读
+        // 副本可用时用它恢复，两个文件都不动。副本在、但读不了（权限、I/O，可能只是暂时的）或内容有误时
+        // 也不能按默认设置读（那样会覆盖副本，之后再也找不回来）：当作没有可用配置交给调用方，什么文件都不写。
+        // 只有确实没有副本时才按默认设置读
         if is_empty_document(&text) {
             let error = format!("配置文件 {} 是空的（可能保存到一半被中断）", path.display());
-            if let recovered @ Loaded::LastGood { .. } = Self::from_last_good(path, error, None) {
-                return recovered;
+            let no_copy = matches!(std::fs::symlink_metadata(last_good_path(path)), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+            if !no_copy {
+                return Self::from_last_good(path, error, None);
             }
         }
         match Self::parse_lenient(&text) {
@@ -473,6 +485,9 @@ impl Config {
             }
             Err(e) => {
                 log::debug!("没有可用的最近有效配置（{}）: {e:#}", good.display());
+                // 副本在、但用不了：把原因也告诉用户（副本不存在是常见情况，不多说）
+                let missing = e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                let error = if missing { error } else { format!("{error}；最近有效配置的副本 {} 也用不了：{e:#}", good.display()) };
                 Loaded::Failed { error, broken }
             }
         }
@@ -1562,12 +1577,48 @@ apps = ['C:\Program Files\App\app.exe']
         let Loaded::Ok(c) = Config::load_startup(&path) else { panic!() };
         assert!(c.apps.is_empty());
         assert_ne!(std::fs::read(last_good_path(&path)).unwrap(), good);
-        // 副本坏了、没有副本：空文件按默认设置读
+        // 副本坏了：不按默认设置读（会覆盖副本），报告没有可用配置，两个文件都不动
         std::fs::write(&path, "").unwrap();
         std::fs::write(last_good_path(&path), "apps = [").unwrap();
-        assert!(matches!(Config::load_startup(&path), Loaded::Ok(c) if c.apps.is_empty()));
+        match Config::load_startup(&path) {
+            Loaded::Failed { error, broken: None } => assert!(error.contains("是空的") && error.contains("副本"), "{error}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(last_good_path(&path)).unwrap(), "apps = [");
+        // 副本读不了（这里用同名目录模拟 I/O 错误）：同样不按默认设置读，也不碰它
         std::fs::remove_file(last_good_path(&path)).unwrap();
+        std::fs::create_dir(last_good_path(&path)).unwrap();
+        assert!(matches!(Config::load_startup(&path), Loaded::Failed { broken: None, .. }));
+        assert!(last_good_path(&path).is_dir());
+        std::fs::remove_dir(last_good_path(&path)).unwrap();
+        // 确实没有副本：空文件按默认设置读
         assert!(matches!(Config::load_startup(&path), Loaded::Ok(c) if !c.block_all.enabled));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 主文件是空的、有效的副本暂时读不了（没有读权限）：不能用默认设置把副本覆盖掉；
+    /// 恢复读权限后下一次启动照常用副本恢复。root 不受文件权限限制，只在普通账户下测。
+    #[cfg(unix)]
+    #[test]
+    fn empty_main_config_keeps_unreadable_last_good() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = temp_dir("empty-main-unreadable");
+        let path = dir.join("config.toml");
+        Config::parse("apps=['/Applications/Foo.app']\n[block_all]\nenabled=true").unwrap().save(&path).unwrap();
+        let good = std::fs::read(last_good_path(&path)).unwrap();
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(last_good_path(&path), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let loaded = Config::load_startup(&path);
+        std::fs::set_permissions(last_good_path(&path), std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(loaded, Loaded::Failed { broken: None, .. }), "{loaded:?}");
+        assert_eq!(std::fs::read(last_good_path(&path)).unwrap(), good, "副本不能被默认设置覆盖");
+        match Config::load_startup(&path) {
+            Loaded::LastGood { cfg, .. } => assert_eq!((cfg.apps.len(), cfg.block_all.enabled), (1, true)),
+            other => panic!("{other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -23,7 +23,7 @@ mod tray;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -208,9 +208,19 @@ const OVERVIEW_EVENTS_EVERY: Duration = Duration::from_secs(10);
 
 /// 列表里的程序文件还在不在（「文件不存在」标记）。在后台线程里检查，结果用一会儿：
 /// 页面每帧都要显示这一列，程序放在网络共享上、共享连不上时，一次检查可能卡上几十秒，界面也会跟着卡住。
+/// 检查线程最多 [`FileCheck::WORKERS`] 个，从同一个队列里取路径：列表很长、共享又连不上时也不会一下子开出几十个线程。
 #[derive(Default)]
 struct FileCheck {
-    known: Arc<Mutex<std::collections::HashMap<PathBuf, FileEntry>>>,
+    shared: Arc<Mutex<FileState>>,
+}
+
+#[derive(Default)]
+struct FileState {
+    known: std::collections::HashMap<PathBuf, FileEntry>,
+    /// 等着检查的路径（先进先出）。
+    queue: std::collections::VecDeque<PathBuf>,
+    /// 正在运行的检查线程数。
+    workers: usize,
 }
 
 #[derive(Default)]
@@ -219,33 +229,81 @@ struct FileEntry {
     exists: Option<bool>,
     /// 上次开始检查的时刻。
     checked: Option<Instant>,
-    /// 正在后台检查（卡住时不再重复开始）。
+    /// 在排队或正在检查（卡住时不再重复排队）。
     pending: bool,
 }
 
 impl FileCheck {
     /// 显示着的时候多久重新检查一次。
     const EVERY: Duration = Duration::from_secs(5);
+    /// 最多同时几个检查线程。
+    const WORKERS: usize = 4;
 
     /// 文件不存在。还没有结果时当作存在；结果有变化时刷新界面。
     fn missing(&self, path: &std::path::Path, ctx: &egui::Context) -> bool {
-        let mut known = self.known.lock().unwrap();
-        let e = known.entry(path.to_path_buf()).or_default();
-        if !e.pending && e.checked.is_none_or(|t| t.elapsed() >= Self::EVERY) {
-            e.pending = true;
-            e.checked = Some(Instant::now());
-            let (known, path, ctx) = (self.known.clone(), path.to_path_buf(), ctx.clone());
-            std::thread::spawn(move || {
-                let exists = path.exists();
-                if let Some(e) = known.lock().unwrap().get_mut(&path) {
-                    e.pending = false;
-                    if e.exists.replace(exists) != Some(exists) {
-                        ctx.request_repaint();
+        self.missing_with(path, ctx, |p| p.exists())
+    }
+
+    /// 同 [`FileCheck::missing`]，用 `exists` 检查（测试里换成慢的、或者会卡住的）。
+    fn missing_with(&self, path: &std::path::Path, ctx: &egui::Context, exists: fn(&std::path::Path) -> bool) -> bool {
+        let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let e = s.known.entry(path.to_path_buf()).or_default();
+        let missing = e.exists == Some(false);
+        if e.pending || e.checked.is_some_and(|t| t.elapsed() < Self::EVERY) {
+            return missing;
+        }
+        e.pending = true;
+        e.checked = Some(Instant::now());
+        s.queue.push_back(path.to_path_buf());
+        if s.workers >= Self::WORKERS {
+            return missing;
+        }
+        s.workers += 1;
+        drop(s);
+        let (shared, ctx2) = (self.shared.clone(), ctx.clone());
+        let spawned = std::thread::Builder::new().name("file-check".into()).spawn(move || Self::work(&shared, &ctx2, exists));
+        if spawned.is_err() {
+            // 开不出线程（资源耗尽）：别的检查线程也没有时，排着的路径没人取，撤掉它们的排队标记，过一会儿再试
+            let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            s.workers -= 1;
+            if s.workers == 0 {
+                let FileState { known, queue, .. } = &mut *s;
+                for p in queue.drain(..) {
+                    if let Some(e) = known.get_mut(&p) {
+                        e.pending = false;
                     }
                 }
-            });
+            }
         }
-        e.exists == Some(false)
+        missing
+    }
+
+    /// 检查线程：从队列里取路径检查，队列空了就结束。
+    fn work(shared: &Mutex<FileState>, ctx: &egui::Context, exists: fn(&std::path::Path) -> bool) {
+        loop {
+            let path = {
+                let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                match s.queue.pop_front() {
+                    Some(p) => p,
+                    None => {
+                        s.workers -= 1;
+                        return;
+                    }
+                }
+            };
+            let now = exists(&path);
+            let changed = {
+                let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                s.known.get_mut(&path).is_some_and(|e| {
+                    e.pending = false;
+                    e.exists.replace(now) != Some(now)
+                })
+            };
+            // 放开锁之后再请求刷新
+            if changed {
+                ctx.request_repaint();
+            }
+        }
     }
 }
 
@@ -974,11 +1032,7 @@ impl App {
 
     /// 设置页检测查询服务用的设置：正在编辑的超时和代理。
     fn probe_settings(&self, family: crate::egress::Family) -> services::ProbeSettings {
-        services::ProbeSettings {
-            family,
-            timeout: Duration::from_secs(self.draft.detect.timeout_secs.clamp(1, 60)),
-            proxy: self.draft.detect.proxy.clone(),
-        }
+        services::ProbeSettings::from_config(&self.draft.detect, family)
     }
 
     /// macOS 的全局断网（pf）只放行后台服务自己的检测，界面发出的检测请求在断网期间也会被切断。
@@ -3111,6 +3165,46 @@ fn shorten(s: &str, n: usize) -> String {
 mod tests {
     use super::*;
 
+    /// 「文件不存在」标记：一次提交很多路径、每个都要检查一会儿，检查线程也不超过上限；
+    /// 排着队或正在检查的路径不重复提交；结果出来后显示出来，5 秒之内不再查。
+    #[test]
+    fn file_checks_use_bounded_workers() {
+        use std::sync::atomic::AtomicUsize;
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        static PEAK: AtomicUsize = AtomicUsize::new(0);
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn slow(p: &std::path::Path) -> bool {
+            let n = RUNNING.fetch_add(1, Ordering::SeqCst) + 1;
+            PEAK.fetch_max(n, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            !p.to_string_lossy().contains("gone")
+        }
+        let ctx = egui::Context::default();
+        let fc = FileCheck::default();
+        let paths: Vec<PathBuf> =
+            (0..32).map(|i| PathBuf::from(format!("/x/{}{i}", if i % 2 == 0 { "gone" } else { "here" }))).collect();
+        for p in &paths {
+            assert!(!fc.missing_with(p, &ctx, slow), "还没有结果时当作存在");
+            assert!(!fc.missing_with(p, &ctx, slow));
+        }
+        let t = Instant::now();
+        while CALLS.load(Ordering::SeqCst) < paths.len() || fc.shared.lock().unwrap().workers > 0 {
+            assert!(t.elapsed() < Duration::from_secs(10), "检查没有做完");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(CALLS.load(Ordering::SeqCst), paths.len(), "排着队的路径重复提交了");
+        let peak = PEAK.load(Ordering::SeqCst);
+        assert!((1..=FileCheck::WORKERS).contains(&peak), "同时 {peak} 个检查线程");
+        for (i, p) in paths.iter().enumerate() {
+            assert_eq!(fc.missing_with(p, &ctx, slow), i % 2 == 0, "{}", p.display());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(CALLS.load(Ordering::SeqCst), paths.len(), "5 秒之内又查了");
+        assert!(fc.shared.lock().unwrap().queue.is_empty());
+    }
+
     #[test]
     fn exe_names() {
         assert_eq!(super::exe_name(r"C:\Program Files\App\app.EXE"), "app");
@@ -3206,14 +3300,14 @@ mod tests {
         assert!(!files.missing(&absent, &ctx));
         assert!(!files.missing(&present, &ctx));
         let deadline = Instant::now() + Duration::from_secs(10);
-        while files.known.lock().unwrap().values().any(|e| e.pending) {
+        while files.shared.lock().unwrap().known.values().any(|e| e.pending) {
             assert!(Instant::now() < deadline, "后台检查没有结果");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(files.missing(&absent, &ctx));
         assert!(!files.missing(&present, &ctx));
         // 刚检查过：不再开始新的检查
-        assert!(files.known.lock().unwrap().values().all(|e| !e.pending));
+        assert!(files.shared.lock().unwrap().known.values().all(|e| !e.pending));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

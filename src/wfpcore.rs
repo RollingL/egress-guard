@@ -1308,6 +1308,13 @@ impl<A: Api> Firewall for Wfp<A> {
         self.missing_files().next().is_some()
     }
 
+    /// 现查一次，结果也记进 `has_pending` 用的缓存（出现了的话，紧接着的重试不会再用 5 秒内的旧结果）。
+    fn files_appeared(&self) -> bool {
+        let v = self.missing_files().any(|p| self.api.may_exist(p));
+        self.appeared.set(Some((Instant::now(), v)));
+        v
+    }
+
     fn set_rules(&mut self, rules: Rules) -> Result<()> {
         self.rules = rules;
         self.appeared.set(None);
@@ -1349,13 +1356,31 @@ impl<A: Api> Firewall for Wfp<A> {
 
     fn degraded(&self) -> Option<String> {
         let mut parts = Vec::new();
-        // 阻断期间有受控应用的阻断规则没能加上（程序文件在，是添加失败）：这些程序暂时没有被断网，每 5 秒重试。
-        // 全局断网的阻断生效时它们照样断网，不算缺口；文件不存在的程序运行不了，也不算
-        if self.blocked && !self.pending.is_empty() && self.global.is_none() {
-            parts.push(format!(
-                "{} 个受控应用的阻断规则没能加上，它们暂时没有被断网（每 5 秒自动重试）",
-                self.pending.len()
-            ));
+        // 阻断期间有受控应用的阻断规则没能加上（程序文件在，是添加失败；文件不存在的程序运行不了，不算）：
+        // 每 5 秒重试。没开全局断网时它们暂时没有被断网；开着时全局断网的兜底阻断照样拦着它们，
+        // 但它放行的例外（本机内部连接、DNS、局域网、例外地址）它们也能用了——受控应用本来不享受这些例外
+        if self.blocked && !self.pending.is_empty() {
+            let n = self.pending.len();
+            parts.push(match &self.global {
+                None => format!("{n} 个受控应用的阻断规则没能加上，它们暂时没有被断网（每 5 秒自动重试）"),
+                Some(g) => {
+                    let mut ex = vec!["本机内部连接"];
+                    if g.policy.allow_dns {
+                        ex.push("DNS");
+                    }
+                    if g.policy.allow_lan {
+                        ex.push("局域网");
+                    }
+                    if !g.policy.allow_remote.is_empty() {
+                        ex.push("例外地址");
+                    }
+                    format!(
+                        "{n} 个受控应用的阻断规则没能加上（每 5 秒自动重试）：全局断网仍在拦截它们，\
+                         但全局断网放行的{}它们暂时也能用",
+                        ex.join("、")
+                    )
+                }
+            });
         }
         if !self.retained.is_empty() {
             parts.push(format!(
@@ -1641,11 +1666,34 @@ mod tests {
         assert!(w.degraded().is_none(), "{:?}", w.degraded());
         w.unblock().unwrap();
 
-        // 全局断网的阻断生效：单个程序的规则加不上也照样断网
+        // 全局断网的阻断生效：兜底阻断照样拦着，但受控应用本来不享受的例外它们也能用了，照样提示
         fail_when(&api, |l, f| !l.v6 && matches!(f, Filter::App { permit: false, .. }));
         w.set_rules(rules(&["C:\\b.exe"], true)).unwrap();
         w.block().unwrap();
-        assert!(w.degraded().is_none(), "{:?}", w.degraded());
+        let d = w.degraded().unwrap_or_default();
+        assert!(d.contains("1 个受控应用的阻断规则没能加上") && d.contains("全局断网仍在拦截"), "{d}");
+        assert!(d.contains("本机内部连接") && !d.contains("DNS"), "没有设 DNS 例外：{d}");
+        assert!(api.0.borrow().active().iter().any(|e| e.starts_with("connect-v4:block all")), "兜底阻断已生效");
+        w.unblock().unwrap();
+
+        // 开着 DNS、局域网、例外地址：都列出来。两个程序只有一个失败：只算它；重试成功后提示消失
+        let mut r = rules(&["C:\\a.exe", "C:\\b.exe"], true);
+        r.block_all = Some(BlockAllPolicy {
+            allow_dns: true,
+            allow_lan: true,
+            allow_remote: vec!["198.51.100.0/24".parse().unwrap()],
+            ..Default::default()
+        });
+        fail_when(&api, |l, f| !l.v6 && matches!(f, Filter::App { permit: false, path, .. } if path.to_string_lossy().ends_with("a.exe")));
+        w.set_rules(r.clone()).unwrap();
+        w.block().unwrap();
+        let d = w.degraded().unwrap_or_default();
+        assert!(d.contains("1 个受控应用") && d.contains("本机内部连接、DNS、局域网、例外地址"), "{d}");
+        assert!(api.0.borrow().active().iter().any(|e| e.starts_with("connect-v4:block app") && e.contains("b.exe")));
+        heal(&api);
+        w.set_rules(r).unwrap();
+        assert!(!w.has_pending() && w.degraded().is_none(), "{:?}", w.degraded());
+        assert!(api.0.borrow().active().iter().any(|e| e.starts_with("connect-v4:block app") && e.contains("a.exe")));
     }
 
     /// 全局断网、受控应用为空：常驻的全局 IPv6 兜底没加上时，放行只撤 IPv4，保留原全局阻断的 IPv6 层。
@@ -1832,6 +1880,26 @@ mod tests {
         assert!(w.has_pending(), "放行之后马上重新查：IPv6 兜底还没加上 a");
         w.set_rules(r).unwrap();
         assert!(!w.has_pending());
+    }
+
+    /// 引擎到点现查（files_appeared）：不受 has_pending 的 5 秒缓存影响；查到出现了，结果记进缓存，
+    /// 紧接着的重试（has_pending）随之进行。
+    #[test]
+    fn files_appeared_checks_now() {
+        let (api, mut w) = wfp();
+        let a = PathBuf::from("C:\\a.exe");
+        api.0.borrow_mut().missing.insert(a.clone());
+        w.set_rules(rules(&["C:\\a.exe"], false)).unwrap();
+        w.block().unwrap();
+        assert!(w.waiting_for_files() && !w.has_pending());
+        assert!(!w.files_appeared());
+        api.0.borrow_mut().missing.remove(&a);
+        assert!(!w.has_pending(), "5 秒之内沿用缓存");
+        assert!(w.files_appeared(), "现查");
+        assert!(w.has_pending(), "现查的结果记进缓存");
+        w.set_rules(rules(&["C:\\a.exe"], false)).unwrap();
+        assert!(!w.waiting_for_files() && !w.has_pending());
+        assert!(api.0.borrow().active().iter().any(|f| f.ends_with("block app C:\\a.exe")));
     }
 
     /// 保留了 IPv6 阻断之后再阻断失败、又改回放行：保留的过滤器仍归 retained，最终能撤掉，不残留。

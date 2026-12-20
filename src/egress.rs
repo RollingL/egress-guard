@@ -300,7 +300,7 @@ impl EgressDetector {
             return Err(anyhow!("{e}"));
         }
         if self.family == Family::V6 {
-            return self.detect_parallel();
+            return self.detect_parallel(stale);
         }
         let mut errors = Vec::new();
         for url in &self.services {
@@ -322,24 +322,38 @@ impl EgressDetector {
     }
 
     /// 同时请求所有服务，第一个成功的结果立即返回（其余请求在后台自行超时结束）；全部失败时返回所有错误。
-    fn detect_parallel(&self) -> Result<IpAddr> {
+    /// 检测已经过期时一个请求也不发；等待期间过期了也立即返回（见 [`Stale`]），不等请求超时。
+    fn detect_parallel(&self, stale: Stale) -> Result<IpAddr> {
+        use std::sync::mpsc::RecvTimeoutError;
+        if stale() {
+            return Err(anyhow!("{STALE}"));
+        }
         let (tx, rx) = std::sync::mpsc::channel();
+        let mut errors = Vec::new();
         for url in &self.services {
-            let (tx, agent, url) = (tx.clone(), self.agent.clone(), url.clone());
-            std::thread::spawn(move || {
-                let r = query(&agent, &url);
-                let _ = tx.send((url, r));
+            let (tx, agent, u) = (tx.clone(), self.agent.clone(), url.clone());
+            let spawned = std::thread::Builder::new().name("detect-v6".into()).spawn(move || {
+                let r = query(&agent, &u);
+                let _ = tx.send((u, r));
             });
+            // 开不出线程（资源耗尽）：这个服务算失败，其他的照常
+            if let Err(e) = spawned {
+                errors.push(format!("{url}: 无法创建查询线程: {e}"));
+            }
         }
         drop(tx);
-        let mut errors = Vec::new();
-        for (url, r) in rx.iter() {
-            match r.and_then(|ip| self.check_family(ip)) {
-                Ok(ip) => {
-                    log::debug!("{url} 返回出口 IP {ip}");
-                    return Ok(ip);
-                }
-                Err(e) => errors.push(format!("{url}: {e}")),
+        loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok((url, r)) => match r.and_then(|ip| self.check_family(ip)) {
+                    Ok(ip) => {
+                        log::debug!("{url} 返回出口 IP {ip}");
+                        return Ok(ip);
+                    }
+                    Err(e) => errors.push(format!("{url}: {e}")),
+                },
+                Err(RecvTimeoutError::Timeout) if stale() => return Err(anyhow!("{STALE}")),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
         Err(anyhow!("所有出口 IP 服务均失败: {}", errors.join("; ")))
@@ -556,7 +570,7 @@ pub struct Detectors {
 
 impl Detectors {
     pub fn new(cfg: &Config) -> Self {
-        let timeout = Duration::from_secs(cfg.detect.timeout_secs);
+        let timeout = cfg.detect.timeout();
         let mode = cfg.ipv6.mode;
         // 检测 IPv6 出口 / 始终阻断 IPv6：IPv4 单独验证
         let main_family = Family::for_main(mode);
@@ -913,6 +927,66 @@ mod tests {
         hits.store(0, Ordering::SeqCst);
         assert!(d.detect_direct().is_err());
         assert_eq!(hits.load(Ordering::SeqCst), 4);
+    }
+
+    /// 只走 IPv6 时同时请求各服务：检测已经过期时一个请求也不发，等待期间过期了也立即返回，不等请求超时。
+    /// 经本机 127.0.0.1 上的假代理请求（代理回答），不需要本机有 IPv6。
+    #[test]
+    fn stale_v6_detection_stops_early() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", l.local_addr().unwrap());
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                h.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(c.try_clone().unwrap());
+                    // 读完一个请求头，返回第一行
+                    let read_head = |r: &mut BufReader<std::net::TcpStream>| {
+                        let mut first = String::new();
+                        let _ = r.read_line(&mut first);
+                        let mut line = String::new();
+                        while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                            line.clear();
+                        }
+                        first
+                    };
+                    let mut c = c;
+                    let mut first = read_head(&mut r);
+                    if first.starts_with("CONNECT") {
+                        let _ = write!(c, "HTTP/1.1 200 Connection established\r\n\r\n");
+                        first = read_head(&mut r);
+                    }
+                    if first.contains("/slow") {
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
+                    let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n2001:db8::9\n");
+                });
+            }
+        });
+        let d = |path: &str| {
+            let svc = vec![format!("http://192.0.2.1/{path}")];
+            EgressDetector::with_proxy(svc, Duration::from_secs(10), Family::V6, Some(&proxy))
+        };
+        // 已经过期：一个请求也不发
+        let e = d("fast").detect_direct_until(&|| true).unwrap_err();
+        assert!(e.to_string().contains("过期"), "{e:#}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        // 等回复期间过期：不等 3 秒后的回复
+        let t = Instant::now();
+        let e = d("slow").detect_direct_until(&|| t.elapsed() > Duration::from_millis(300)).unwrap_err();
+        assert!(e.to_string().contains("过期"), "{e:#}");
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // 没过期：照常返回
+        assert_eq!(d("fast").detect_direct_until(&|| false).unwrap(), ip("2001:db8::9"));
     }
 
     /// 环境变量里的代理不能影响出口检测：用本地假代理（返回代理出口）和假探测服务（返回直连出口）验证。

@@ -70,9 +70,14 @@ pub trait Firewall {
     fn has_pending(&self) -> bool {
         false
     }
-    /// 有暂不存在的程序在等它出现（它们不算 `has_pending`，见 Windows 的实现）：引擎至少每 5 秒醒来一次
-    /// 调用 `has_pending`，程序出现后及时补上规则，而不是等到下一个网络事件或下一次检测。
+    /// 有暂不存在的程序在等它出现（它们不算 `has_pending`，见 Windows 的实现）：引擎每 5 秒调用一次
+    /// [`Firewall::files_appeared`] 现查，程序出现后及时补上规则，而不是等到下一个网络事件或下一次检测。
     fn waiting_for_files(&self) -> bool {
+        false
+    }
+    /// 现在查一次（不用缓存的结果）：等着出现的程序有没有出现。出现了，`has_pending` 随之为 true，
+    /// 引擎接着重试同步就会给它们加上规则。
+    fn files_appeared(&self) -> bool {
         false
     }
     /// 能否按应用阻断。不能时（macOS pf）只有全局断网生效。
@@ -440,6 +445,11 @@ impl Controller {
     /// 有暂不存在的程序在等它出现（见 [`Firewall::waiting_for_files`]）。
     pub fn waiting_for_files(&self) -> bool {
         self.fw.waiting_for_files()
+    }
+
+    /// 等着出现的程序现在出现了没有（见 [`Firewall::files_appeared`]）。
+    pub fn files_appeared(&self) -> bool {
+        self.fw.files_appeared()
     }
 
     /// 是否有没能生效的切换、或未完成的规则同步需要重试。

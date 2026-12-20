@@ -221,6 +221,33 @@ pub fn spawn_with_state(
     reporter: Reporter,
     state: StateFn,
 ) -> EngineHandle {
+    let backend = if dry_run { Backend::DryRun } else { Backend::Open };
+    spawn_backend(cfg, backend, Box::new(feed_version), strict, learned_file, reporter, state)
+}
+
+/// 读推送给 macOS 网络扩展的规则的版本（平时是 [`feed_version`]；测试里换成自己的规则中转）。
+type FeedFn = Box<dyn Fn() -> u64 + Send>;
+
+/// 引擎用哪个拦截后端。
+enum Backend {
+    /// 打开真正的拦截后端（打不开时进入模拟模式，见 `strict`）。
+    Open,
+    /// 只模拟，不修改网络。
+    DryRun,
+    /// 测试：在引擎线程里用这个函数建后端（引擎循环的测试不在 macOS 上跑，见测试里的说明）。
+    #[cfg(all(test, not(target_os = "macos")))]
+    Custom(Box<dyn FnOnce() -> Box<dyn Firewall> + Send>),
+}
+
+fn spawn_backend(
+    cfg: Config,
+    backend: Backend,
+    feed: FeedFn,
+    strict: bool,
+    learned_file: Option<PathBuf>,
+    reporter: Reporter,
+    state: StateFn,
+) -> EngineHandle {
     let (tx, rx) = mpsc::channel();
     let loop_tx = tx.clone();
     let join = std::thread::Builder::new()
@@ -231,7 +258,7 @@ pub fn spawn_with_state(
             // （见 PfFirewall、FeedFirewall、Windows WinApi 的 Drop）；报告引擎已停止，而不是让界面一直显示最后的状态。
             // 后台服务随之以错误退出，由 launchd 重启
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run(cfg, dry_run, strict, learned_file, loop_tx, rx, reporter, state)
+                run(cfg, backend, feed, strict, learned_file, loop_tx, rx, reporter, state)
             }))
             .unwrap_or_else(|p| {
                 let msg = panic_message(p.as_ref());
@@ -259,7 +286,8 @@ fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
 #[allow(clippy::too_many_arguments)]
 fn run(
     cfg: Config,
-    dry_run: bool,
+    backend: Backend,
+    feed_version: FeedFn,
     strict: bool,
     learned_file: Option<PathBuf>,
     tx: Sender<Event>,
@@ -268,6 +296,10 @@ fn run(
     state: StateFn,
 ) -> Result<()> {
     let mut status = Status { running: true, per_app: true, ..Default::default() };
+    let dry_run = matches!(backend, Backend::DryRun);
+    // 推送给 macOS 网络扩展的规则的版本：在启动时第一次提交规则（启动先阻断）之前记下，
+    // 第一份规则也会安排确认宽限期过后的状态刷新（见 ack_recheck）
+    let mut feed_seen = feed_version();
 
     // 网卡变化监听，需在整个循环期间保持存活；注册失败时稍后重试（见下面的 recover）
     let net = NetNotifier::new(tx.clone());
@@ -288,11 +320,14 @@ fn run(
     let mut guarded: Vec<vpn::Link> = Vec::new();
     let mut vpn_links: Vec<vpn::Link> = vpn::links(&adapters, &cfg.vpn);
 
-    let fw: Box<dyn Firewall> = if dry_run {
-        status.simulated = true;
-        Box::new(DryRunFirewall::default())
-    } else {
-        match open_backend(&cfg, tx.clone()) {
+    let fw: Box<dyn Firewall> = match backend {
+        Backend::DryRun => {
+            status.simulated = true;
+            Box::new(DryRunFirewall::default())
+        }
+        #[cfg(all(test, not(target_os = "macos")))]
+        Backend::Custom(make) => make(),
+        Backend::Open => match open_backend(&cfg, tx.clone()) {
             Ok(fw) => fw,
             Err(e) if strict => {
                 status.running = false;
@@ -372,7 +407,8 @@ fn run(
     // 定时自检拦截规则；规则推送给网络扩展后等确认的宽限时间过了再看一次状态
     let mut next_health: Option<Instant> = Some(later(HEALTH_INTERVAL));
     let mut ack_recheck: Option<Instant> = None;
-    let mut feed_seen = feed_version();
+    // 有暂不存在的程序在等它出现（Windows）：下一次查它出现了没有的时刻。记在循环外，其他事件不会把它往后推
+    let mut next_file_check: Option<Instant> = None;
 
     let start_check = |in_flight: &mut Vec<u64>, detector: &Arc<Detectors>, generation: u64| {
         // 这一代已经在测；或者已经有两个在跑（一个过期的、一个上一代的）：等它们返回再说
@@ -434,10 +470,13 @@ fn run(
         } else {
             next_retry = None;
         }
-        // 有暂不存在的程序在等它出现（Windows）：至少每 5 秒醒来一次，上面的 needs_retry 会去查它出现了没有
-        let file_poll = ctrl.waiting_for_files().then(|| later(RETRY_INTERVAL));
+        if ctrl.waiting_for_files() {
+            next_file_check.get_or_insert_with(|| later(RETRY_INTERVAL));
+        } else {
+            next_file_check = None;
+        }
         let deadline =
-            [next_check, debounce_until, next_retry, backend_retry.at, watch_retry.at, next_health, ack_recheck, file_poll]
+            [next_check, debounce_until, next_retry, backend_retry.at, watch_retry.at, next_health, ack_recheck, next_file_check]
                 .into_iter()
                 .flatten()
                 .min();
@@ -664,9 +703,13 @@ fn run(
                     watch_retry.failed();
                 }
             }
-            // 为等程序出现而醒来，正好查到它出现了：现在就补上规则，不再等一个重试间隔
-            if file_poll.is_some_and(|d| d <= now) && ctrl.needs_retry() {
-                next_retry = Some(now);
+            // 到了查等着出现的程序的时候（现查，不用缓存的结果）：出现了就现在补上规则，不等重试间隔。
+            // 下一次的时刻在循环开头重新安排（还有程序在等时）
+            if next_file_check.is_some_and(|d| d <= now) {
+                next_file_check = None;
+                if ctrl.files_appeared() {
+                    next_retry = Some(now);
+                }
             }
             if next_retry.is_some_and(|d| d <= now) {
                 next_retry = None;
@@ -972,6 +1015,192 @@ mod tests {
     #[test]
     fn ack_recheck_is_after_grace() {
         assert!(ACK_RECHECK > crate::filterfeed::ACK_GRACE);
+    }
+
+    // 下面几个测试真的运行引擎循环。与 tests/ 里的引擎测试一样不在 macOS 上跑（以 root 运行时检测走降权子进程，
+    // 测试程序不认识那个子命令）；它们测的是与平台无关的引擎逻辑。
+
+    /// 本机的假检测服务：每个请求都回复 `ip`。
+    #[cfg(not(target_os = "macos"))]
+    fn ip_server(ip: &'static str) -> u16 {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut b = [0u8; 2048];
+                let _ = s.read(&mut b);
+                let body = format!("{ip}\n");
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        port
+    }
+
+    /// 一个受控应用、只用本机假检测服务的配置。
+    #[cfg(not(target_os = "macos"))]
+    fn local_config(port: u16, whitelist: &str) -> Config {
+        let mut raw = crate::config::RawConfig { whitelist: vec![whitelist.into()], ..Default::default() };
+        raw.apps = vec![if cfg!(windows) { r"C:\a\curl.exe" } else { "/usr/bin/curl" }.into()];
+        raw.detect.services = vec![format!("http://127.0.0.1:{port}/")];
+        Config::from_raw(raw).unwrap()
+    }
+
+    /// 网络状态一直不变：系统发来的网络通知都当作没有实际变化。
+    #[cfg(not(target_os = "macos"))]
+    fn fixed_state() -> StateFn {
+        let ip: IpAddr = "192.168.1.5".parse().unwrap();
+        let snap = Snapshot::from_parts(
+            vec![("eth0".into(), "eth0".into(), vec![ip])],
+            None,
+            std::collections::BTreeMap::new(),
+            Some(ip),
+            None,
+        );
+        Arc::new(move |_| Some(snap.clone()))
+    }
+
+    /// 模仿 Windows 后端对暂不存在的程序的处理：程序不在时加不上规则，也不算 has_pending，只报告在等它出现；
+    /// has_pending 最多每 5 秒查一次文件（其间沿用上一次的结果），files_appeared 现查。
+    #[cfg(not(target_os = "macos"))]
+    struct WaitingFw {
+        exists: Arc<AtomicBool>,
+        installed: Arc<AtomicBool>,
+        /// 引擎调用 files_appeared 的次数。
+        checks: Arc<AtomicU64>,
+        blocked: bool,
+        cached: std::cell::Cell<Option<(Instant, bool)>>,
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    impl WaitingFw {
+        fn look(&self) -> bool {
+            let v = self.exists.load(Ordering::SeqCst);
+            self.cached.set(Some((Instant::now(), v)));
+            v
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    impl Firewall for WaitingFw {
+        fn block(&mut self) -> Result<()> {
+            self.blocked = true;
+            Ok(())
+        }
+        fn unblock(&mut self) -> Result<()> {
+            self.blocked = false;
+            Ok(())
+        }
+        fn is_blocked(&self) -> bool {
+            self.blocked
+        }
+        fn set_rules(&mut self, _: crate::controller::Rules) -> Result<()> {
+            self.cached.set(None);
+            if self.exists.load(Ordering::SeqCst) {
+                self.installed.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+        fn has_pending(&self) -> bool {
+            if self.installed.load(Ordering::SeqCst) {
+                return false;
+            }
+            match self.cached.get() {
+                Some((at, v)) if at.elapsed() < RETRY_INTERVAL => v,
+                _ => self.look(),
+            }
+        }
+        fn waiting_for_files(&self) -> bool {
+            !self.installed.load(Ordering::SeqCst)
+        }
+        fn files_appeared(&self) -> bool {
+            self.checks.fetch_add(1, Ordering::SeqCst);
+            self.look()
+        }
+    }
+
+    /// 等着出现的程序出现了：最多一个检查间隔（5 秒）就补上规则。事件不断（网卡通知、刷新）时也一样，
+    /// 不会被一直往后推，也不会再多等一个重试间隔。
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn appeared_file_is_blocked_within_one_check_despite_events() {
+        let exists = Arc::new(AtomicBool::new(false));
+        let installed = Arc::new(AtomicBool::new(false));
+        let checks = Arc::new(AtomicU64::new(0));
+        let (e, i, c) = (exists.clone(), installed.clone(), checks.clone());
+        let make = move || -> Box<dyn Firewall> {
+            Box::new(WaitingFw { exists: e, installed: i, checks: c, blocked: false, cached: Default::default() })
+        };
+        let port = ip_server("203.0.113.9");
+        let reporter: Reporter = Arc::new(|_| {});
+        let eng = spawn_backend(
+            local_config(port, "203.0.113.0/24"),
+            Backend::Custom(Box::new(make)),
+            Box::new(|| 0),
+            false,
+            None,
+            reporter,
+            fixed_state(),
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!installed.load(Ordering::SeqCst));
+
+        // 程序出现了；其间事件不断（每 0.2 秒一个）
+        let t0 = Instant::now();
+        exists.store(true, Ordering::SeqCst);
+        while !installed.load(Ordering::SeqCst) {
+            assert!(t0.elapsed() < Duration::from_secs(6), "程序出现 6 秒了还没有补上规则");
+            eng.send(Event::Refresh);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        // 按检查间隔现查，不是每个事件都去查文件
+        let n = checks.load(Ordering::SeqCst);
+        assert!((1..=2).contains(&n), "查了 {n} 次");
+        // 补上之后不再等
+        std::thread::sleep(Duration::from_millis(5500));
+        assert_eq!(checks.load(Ordering::SeqCst), n);
+        let _ = eng.shutdown();
+    }
+
+    /// 启动时第一次提交的规则（启动先阻断）网络扩展一直没有确认：确认的宽限时间一过界面上就有提示，
+    /// 不用等下一个事件或下一次自检（15 秒后）。
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn unacked_first_rules_are_reported_after_grace() {
+        use crate::filterfeed::{FeedFirewall, FilterHello, FilterHub, CAP_ACK, CAP_BLOCK_IPV6};
+        let hub: &'static FilterHub = Box::leak(Box::default());
+        // 支持确认的扩展连着，但一直不确认
+        let caps = vec![CAP_BLOCK_IPV6.into(), CAP_ACK.into()];
+        let _ext = hub.register(FilterHello { version: "0.9.20".into(), protocol: 1, caps });
+        // 出口不在白名单：一直阻断，启动之后规则不再变
+        let port = ip_server("203.0.113.9");
+        let last: Arc<Mutex<Option<Status>>> = Arc::default();
+        let l = last.clone();
+        let reporter: Reporter = Arc::new(move |s| *l.lock().unwrap() = Some(s.clone()));
+        let make = move || -> Box<dyn Firewall> { Box::new(FeedFirewall::new(Box::new(DryRunFirewall::default()), hub)) };
+        let t = Instant::now();
+        let eng = spawn_backend(
+            local_config(port, "198.51.100.0/24"),
+            Backend::Custom(Box::new(make)),
+            Box::new(move || hub.version()),
+            false,
+            None,
+            reporter,
+            fixed_state(),
+        );
+        loop {
+            let s = last.lock().unwrap().clone();
+            if s.as_ref().and_then(|s| s.degraded.as_deref()).is_some_and(|d| d.contains("还没有确认")) {
+                let s = s.unwrap();
+                assert!(s.blocked && s.verified_generation.is_some(), "{s:?}");
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(6), "宽限时间过了还没有提示：{s:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(t.elapsed() > crate::filterfeed::ACK_GRACE);
+        assert_eq!(hub.version(), 1, "启动之后规则没有再变");
+        let _ = eng.shutdown();
     }
 
     #[test]
