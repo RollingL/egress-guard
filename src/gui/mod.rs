@@ -925,6 +925,56 @@ fn describe(s: &Status, p: &Palette) -> (&'static str, String, Color32) {
     }
 }
 
+/// 读数面板里每行上面多留的空（加在卡片边距或分隔线上）。名称的字形紧贴行框顶，
+/// 读数的字形离行框底还有约 7 像素（小灯占 18 像素高 + 字的下沿），所以行上面比下面
+/// 多留 5 像素，看上去卡片上下、分隔线上下的空才一样宽（各约 17 像素）。
+const READOUT_ABOVE_ROW: f32 = 5.0;
+/// 分隔线上面的空（读数行下面）。
+const READOUT_ABOVE_RULE: f32 = 10.0;
+/// 有一格带小字说明（IPv6 地址、网络扩展版本）时，那一行下面再补的空：
+/// 小字紧贴行框底，不像读数那样离行框底还有约 7 像素（小灯占的高度）。
+const READOUT_SUB_EXTRA: f32 = 5.0;
+
+/// 概览「读数」面板的一格：名称、读数（前面一盏小灯）、下面一行小字。
+struct Readout {
+    key: &'static str,
+    value: String,
+    lamp: Option<Color32>,
+    sub: Option<String>,
+    /// 读数用等宽字体（时间）。
+    mono: bool,
+    /// 点读数跳到的页面。
+    go: Option<Page>,
+}
+
+impl Readout {
+    fn new(key: &'static str, value: String, lamp: Option<Color32>) -> Readout {
+        Readout { key, value, lamp, sub: None, mono: false, go: None }
+    }
+
+    /// 画在一栏里；返回读数是否被点了（有跳转页时）。
+    fn show(&self, ui: &mut egui::Ui, p: &Palette) -> bool {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(RichText::new(self.key).size(12.0).color(p.secondary));
+        let resp = ui
+            .horizontal(|ui| {
+                if let Some(c) = self.lamp {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 18.0), egui::Sense::hover());
+                    theme::lamp(ui.painter(), r.center(), 3.5, c, true);
+                }
+                let text = RichText::new(&self.value).color(p.label);
+                let text = if self.mono { text.monospace() } else { text };
+                let sense = if self.go.is_some() { egui::Sense::click() } else { egui::Sense::hover() };
+                ui.add(egui::Label::new(text).truncate().sense(sense))
+            })
+            .inner;
+        if let Some(sub) = &self.sub {
+            ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(p.secondary)).truncate());
+        }
+        self.go.is_some() && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    }
+}
+
 impl App {
     fn dirty(&self) -> bool {
         self.draft != self.applied
@@ -1197,7 +1247,7 @@ impl App {
                 if theme::text_button(ui, p.accent, "安装…").clicked() {
                     action = Some(true);
                 }
-            } else if theme::text_button(ui, p.red, "卸载…").on_hover_text("停止后台服务并移除全部 pf 规则").clicked() {
+            } else if theme::text_button(ui, p.text_of(p.red), "卸载…").on_hover_text("停止后台服务并移除全部 pf 规则").clicked() {
                 action = Some(false);
             }
             theme::chip(ui, color, &label);
@@ -1279,7 +1329,7 @@ impl App {
                 } else {
                     check_now = theme::gray_button(ui, p, "立即检查").clicked();
                 }
-                ui.label(RichText::new(text).size(12.5).color(color))
+                ui.label(RichText::new(text).size(12.5).color(p.text_of(color)))
                     .on_hover_text(st.error.clone().unwrap_or_default());
             });
             if let Some(r) = st.newer() {
@@ -1363,7 +1413,6 @@ impl App {
                     }
                 }
             });
-            ui.add_space(4.0);
         });
         if let Some(name) = add {
             if !self.vpn_text.lines().any(|l| l.trim().eq_ignore_ascii_case(&name)) {
@@ -1406,7 +1455,6 @@ impl App {
                 Ipv6Mode::Off => "只按默认路由的出口 IP 判断",
             };
             ui.label(RichText::new(explain).size(12.0).color(p.secondary));
-            ui.add_space(4.0);
         });
         if self.draft.ipv6.mode == Ipv6Mode::Check {
             theme::footnote(ui, p, "用不到 IPv6 时可改为「始终阻断」，或把 IPv6 出口加入白名单。");
@@ -1461,12 +1509,13 @@ impl App {
                 };
                 ui.horizontal(|ui| {
                     ui.set_min_height(44.0);
+                    // 两行字在行里上下居中；「阻断 / 恢复」和第一行字对齐
                     ui.allocate_ui_with_layout(egui::vec2(52.0, 40.0), Layout::top_down(Align::Min), |ui| {
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         theme::chip(ui, color, e.kind.label());
                     });
                     ui.vertical(|ui| {
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.add(egui::Label::new(RichText::new(&e.reason).color(p.label)).wrap());
                         ui.add_space(-5.0);
                         let mut sub = vec![e.time.clone()];
@@ -1480,7 +1529,8 @@ impl App {
                             sub.push(e.scope.clone());
                         }
                         ui.label(RichText::new(sub.join(" · ")).size(12.0).color(p.secondary));
-                        ui.add_space(2.0);
+                        // 下面留 8（连同行间距），和上面的 6 加上字形上方的空一样宽
+                        ui.add_space(8.0 - ui.spacing().item_spacing.y);
                     });
                 });
                 if i + 1 < n {
@@ -1544,7 +1594,7 @@ impl App {
                 theme::row(ui, p, "网络扩展", Some("系统设置 → 通用 → 登录项与扩展"), |ui| {
                     if st.busy() {
                         ui.add(egui::Spinner::new().size(14.0));
-                    } else if theme::text_button(ui, p.red, "停用…").on_hover_text("关闭内容过滤并卸载网络扩展").clicked() {
+                    } else if theme::text_button(ui, p.text_of(p.red), "停用…").on_hover_text("关闭内容过滤并卸载网络扩展").clicked() {
                         deactivate = true;
                     }
                 });
@@ -1637,31 +1687,28 @@ impl App {
         let s = self.status.lock().unwrap().clone();
         ui.add_space(if UNIFIED_TITLEBAR { TITLEBAR_H + 4.0 } else { 6.0 });
         ui.horizontal(|ui| {
-            theme::app_icon(ui, 34.0, p.green, Glyph::Shield);
-            ui.vertical(|ui| {
-                ui.add_space(1.0);
-                ui.label(RichText::new("Egress Guard").font(theme::bold(15.0)).color(p.label));
-                ui.add_space(-7.0);
-                ui.label(RichText::new("出口 IP 网络控制").size(11.5).color(p.secondary));
-            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("Egress Guard").font(theme::bold(16.0)).color(p.label));
         });
-        ui.add_space(16.0);
+        ui.add_space(14.0);
 
         let wl = self.draft.whitelist.len().to_string();
         let apps = self.draft.apps.len().to_string();
         let scope = if self.draft.block_all.enabled { "开" } else { "关" };
         let lock = if self.draft.leak_lock.enabled { "开" } else { "关" };
+        let (_, _, overall) = describe(&s, p);
+        let nav = |gap, glyph, text, badge| theme::NavItem { gap, lamp: None, glyph, text, badge };
         let all = [
-            (Page::Overview, theme::NavItem { glyph: Glyph::Shield, icon_bg: p.green, text: "概览", badge: None }),
-            (Page::Whitelist, theme::NavItem { glyph: Glyph::Check, icon_bg: p.accent, text: "出口 IP 白名单", badge: Some(&wl) }),
-            (Page::Apps, theme::NavItem { glyph: Glyph::Grid, icon_bg: p.orange, text: "受控应用", badge: Some(&apps) }),
-            (Page::Network, theme::NavItem { glyph: Glyph::Globe, icon_bg: p.red, text: "全局断网", badge: Some(scope) }),
-            (Page::LeakLock, theme::NavItem { glyph: Glyph::Lock, icon_bg: p.indigo, text: "防泄露锁", badge: Some(lock) }),
-            (Page::PfRules, theme::NavItem { glyph: Glyph::Bar, icon_bg: p.red, text: "pf 规则", badge: None }),
-            (Page::Leak, theme::NavItem { glyph: Glyph::Drop, icon_bg: p.teal, text: "泄露测试", badge: None }),
-            (Page::Events, theme::NavItem { glyph: Glyph::Clock, icon_bg: p.purple, text: "连接记录", badge: None }),
-            (Page::Settings, theme::NavItem { glyph: Glyph::Gear, icon_bg: p.gray, text: "设置", badge: None }),
-            (Page::Log, theme::NavItem { glyph: Glyph::Lines, icon_bg: p.indigo, text: "日志", badge: None }),
+            (Page::Overview, theme::NavItem { lamp: Some(overall), ..nav(false, Glyph::Shield, "概览", None) }),
+            (Page::Whitelist, nav(true, Glyph::Check, "出口 IP 白名单", Some(wl.as_str()))),
+            (Page::Apps, nav(false, Glyph::Grid, "受控应用", Some(apps.as_str()))),
+            (Page::Network, nav(false, Glyph::Globe, "全局断网", Some(scope))),
+            (Page::LeakLock, nav(false, Glyph::Lock, "防泄露锁", Some(lock))),
+            (Page::Leak, nav(true, Glyph::Drop, "泄露测试", None)),
+            (Page::Events, nav(false, Glyph::Clock, "连接记录", None)),
+            (Page::PfRules, nav(false, Glyph::Table, "pf 规则", None)),
+            (Page::Log, nav(false, Glyph::Lines, "日志", None)),
+            (Page::Settings, nav(true, Glyph::Gear, "设置", None)),
         ];
         // 这个平台的拦截后端还没有实现防泄露锁时不显示这一页；pf 规则页只有 macOS 有（Windows 用 WFP）
         let (pages, items): (Vec<Page>, Vec<theme::NavItem>) = all
@@ -1673,38 +1720,29 @@ impl App {
             self.page = pages[i];
         }
 
-        // 底部：状态摘要 + 隐藏/退出（顶部留白把它们推到底部）
-        let bottom_h = if s.simulated { 84.0 } else { 66.0 };
+        // 底部：出口 IP
+        let bottom_h = if s.simulated { 62.0 } else { 44.0 };
         ui.add_space((ui.available_height() - bottom_h).max(8.0));
-        let (title, _, color) = describe(&s, p);
-        egui::Frame::new()
-            .fill(p.card.gamma_multiply(if p.dark { 0.6 } else { 0.8 }))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.5, color);
-                    ui.label(RichText::new(title).font(theme::bold(13.0)).color(p.label));
-                    if s.checking {
-                        ui.add(egui::Spinner::new().size(12.0));
-                    }
-                });
-                let ip = s.egress_ip.map(|i| i.to_string()).unwrap_or_else(|| "出口 IP 未知".into());
-                ui.label(RichText::new(ip).size(12.0).color(p.secondary));
+        theme::hairline(ui, p);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(RichText::new("出口 IP").size(11.5).color(p.tertiary));
+                let ip = s.egress_ip.map(|i| i.to_string()).unwrap_or_else(|| "未知".into());
+                ui.label(RichText::new(ip).font(egui::FontId::monospace(13.0)).color(p.label));
                 if s.simulated {
-                    ui.label(RichText::new("模拟模式 · 规则未生效").size(12.0).color(p.orange));
+                    ui.label(RichText::new("模拟模式，规则未生效").size(11.5).color(p.text_of(p.orange)));
                 }
             });
+        });
     }
 
     // ---------------- 页面 ----------------
 
     fn overview(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.status.lock().unwrap().clone();
-        theme::page_title(ui, p, "概览", "");
 
         if let Some(e) = self.backend.config_error() {
             // 0.9.3 起后台服务给出完整说明；更早的服务只给错误本身
@@ -1796,160 +1834,177 @@ impl App {
             (None, false) => "检测中",
         };
         let ip = s.egress_ip.map(|i| i.to_string()).unwrap_or_else(|| "未知".into());
-        theme::card(ui, p, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(headline(&s, title)).font(theme::bold(22.0)).color(p.label));
-                    ui.add_space(-4.0);
-                    ui.label(RichText::new(desc).color(p.secondary));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    if s.checking {
-                        ui.add_space(8.0);
-                        ui.add(egui::Spinner::new().size(18.0));
-                    } else if theme::gray_button(ui, p, "立即检测").clicked() {
-                        self.backend.check_now();
-                    }
-                });
+        let mut secs = self.applied.detect.interval_secs;
+        let fast = self.applied.vpn.check_interval_secs;
+        if !s.vpn_guarded.is_empty() && fast > 0 {
+            secs = secs.min(fast);
+        }
+        // IPv6 出口：结论，检测到的地址写在下面
+        let v6_addr = s.egress_v6.map(|ip| ip.to_string());
+        let (v6, v6c, v6_sub) = match (self.applied.ipv6.mode, s.egress_v6, s.v6_whitelisted) {
+            (Ipv6Mode::Block, _, _) => ("始终阻断", Some(p.secondary), None),
+            (Ipv6Mode::Off, _, _) => ("不单独检测", None, None),
+            (Ipv6Mode::Check, Some(_), Some(true)) => ("白名单内", Some(p.green), v6_addr),
+            (Ipv6Mode::Check, Some(_), Some(false)) => ("不在白名单", Some(p.red), v6_addr),
+            (Ipv6Mode::Check, _, _) if s.egress_ip.is_some_and(|i| i.is_ipv6()) => ("与出口 IP 相同", None, None),
+            (Ipv6Mode::Check, _, _) if s.egress_ip.is_some() => ("没有（不能直连 IPv6）", None, None),
+            (Ipv6Mode::Check, _, _) => ("未检测", None, None),
+        };
+        let last = s.last_check.clone().unwrap_or_else(|| "尚未完成".into());
+        let (engine, enginec, engine_sub) = if engine_failed(&s) {
+            ("已停止", Some(p.orange), None)
+        } else if s.running && s.backend_error.is_some() {
+            ("模拟模式", Some(p.orange), None)
+        } else if s.running {
+            (text::ENGINE_RUNNING, Some(p.green), s.filter_ext.as_ref().map(|v| format!("网络扩展 {v}")))
+        } else {
+            ("未运行", None, None)
+        };
+        let (vpn, vpnc) = if !self.applied.vpn.guard {
+            ("已关闭".to_owned(), None)
+        } else if !s.vpn_guarded.is_empty() {
+            (format!("守护 {}", s.vpn_guarded.join("、")), Some(p.green))
+        } else if !s.vpn_connected.is_empty() {
+            (format!("等待放行 {}", s.vpn_connected.join("、")), Some(p.orange))
+        } else {
+            ("没有连接 VPN".to_owned(), None)
+        };
+        let (leak, leakc) = self.leak_overview_text(p);
+
+        // 状态：一盏大灯 + 一句话
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 40.0), egui::Sense::hover());
+            theme::lamp(ui.painter(), egui::pos2(r.left() + 12.0, r.center().y), 9.0, color, true);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(RichText::new(headline(&s, title)).font(theme::bold(28.0)).color(p.label));
+                ui.label(RichText::new(desc).color(p.secondary));
             });
-            ui.add_space(14.0);
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if s.checking {
+                    ui.add_space(8.0);
+                    ui.add(egui::Spinner::new().size(18.0));
+                } else if theme::gray_button(ui, p, "立即检测").clicked() {
+                    self.backend.check_now();
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        // 线路盘
+        // 闸门的淡色光晕顶到图的上沿，下面的小字离图的下沿约 1 像素：上面少留一点，下面补一点，看上去居中
+        theme::card(ui, p, |ui| {
+            ui.add_space(4.0);
             theme::route_diagram(ui, p, route, color, [("本机", &scope), ("白名单", gate), (&ip, "出口 IP")]);
+            ui.add_space(5.0 - ui.spacing().item_spacing.y);
         });
 
-        theme::section(ui, p, "检测");
-        theme::card(ui, p, |ui| {
-            theme::row(ui, p, "检测方式", None, |ui| {
-                let mut secs = self.applied.detect.interval_secs;
-                let fast = self.applied.vpn.check_interval_secs;
-                if !s.vpn_guarded.is_empty() && fast > 0 {
-                    secs = secs.min(fast);
-                }
-                ui.label(RichText::new(format!("每 {secs} 秒，网络变化时立即")).color(p.secondary));
-            });
-            theme::hairline(ui, p);
-            theme::row(ui, p, "IPv6 出口", None, |ui| {
-                match (self.applied.ipv6.mode, s.egress_v6, s.v6_whitelisted) {
-                    (Ipv6Mode::Block, _, _) => theme::chip(ui, p.indigo, "始终阻断"),
-                    (Ipv6Mode::Off, _, _) => theme::chip(ui, p.gray, "不单独检测"),
-                    (Ipv6Mode::Check, Some(ip), Some(ok)) => {
-                        let r = theme::chip(ui, if ok { p.green } else { p.red }, if ok { "白名单内" } else { "不在白名单" });
-                        ui.label(RichText::new(ip.to_string()).monospace().color(p.secondary));
-                        r
-                    }
-                    (Ipv6Mode::Check, _, _) if s.egress_ip.is_some_and(|i| i.is_ipv6()) => {
-                        theme::chip(ui, p.gray, "与出口 IP 相同")
-                    }
-                    (Ipv6Mode::Check, _, _) if s.egress_ip.is_some() => theme::chip(ui, p.gray, "没有（不能直连 IPv6）"),
-                    (Ipv6Mode::Check, _, _) => theme::chip(ui, p.gray, "未检测"),
-                };
-            });
-            theme::hairline(ui, p);
-            theme::row(ui, p, "上次检测", None, |ui| {
-                ui.label(RichText::new(s.last_check.clone().unwrap_or_else(|| "尚未完成".into())).color(p.secondary));
-            });
-            if let Some(err) = &s.detect_error {
-                theme::hairline(ui, p);
-                theme::row(ui, p, "检测失败", Some(&shorten(err, 90)), |ui| {
-                    theme::chip(ui, p.orange, &format!("连续 {} 次", s.failures));
-                });
-            }
-        });
-
-        theme::section(ui, p, "保护");
+        // 读数：2 行 × 3 格
         let mut goto = None;
+        let (leak, leakc) = (leak, Some(leakc).filter(|c| *c != p.tertiary));
+        let cells: [[Readout; 3]; 2] = [
+            [
+                Readout::new("检测", format!("每 {secs} 秒，网络变化时"), None),
+                Readout { mono: true, ..Readout::new("上次检测", last, None) },
+                Readout { sub: v6_sub, go: Some(Page::Settings), ..Readout::new("IPv6 出口", v6.to_owned(), v6c) },
+            ],
+            [
+                Readout { sub: engine_sub, ..Readout::new("拦截引擎", engine.to_owned(), enginec) },
+                Readout { go: Some(Page::Settings), ..Readout::new("VPN 守护", vpn, vpnc) },
+                Readout { go: Some(Page::Leak), ..Readout::new("DNS / WebRTC", leak, leakc) },
+            ],
+        ];
+        // 间距都写明（行间不加默认间距）：卡片上下、分隔线上下看上去一样宽
         theme::card(ui, p, |ui| {
-            theme::row(ui, p, "拦截引擎", None, |ui| {
-                // 没在运行时的错误是连不上后台服务、或者引擎线程异常退出，不是模拟模式
-                if engine_failed(&s) {
-                    theme::chip(ui, p.orange, "已停止");
-                } else if s.running && s.backend_error.is_some() {
-                    theme::chip(ui, p.orange, "模拟模式");
-                } else if s.running {
-                    if let Some(v) = &s.filter_ext {
-                        theme::chip(ui, p.green, &format!("网络扩展 {v}"));
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (ri, row) in cells.iter().enumerate() {
+                if ri > 0 {
+                    ui.add_space(READOUT_ABOVE_RULE);
+                    theme::rule(ui, p);
+                    ui.add_space(READOUT_ABOVE_RULE);
+                }
+                ui.add_space(READOUT_ABOVE_ROW);
+                ui.columns(3, |cols| {
+                    for (col, cell) in cols.iter_mut().zip(row.iter()) {
+                        if cell.show(col, p) {
+                            goto = cell.go;
+                        }
                     }
-                    theme::chip(ui, p.green, text::ENGINE_RUNNING);
-                } else {
-                    theme::chip(ui, p.gray, "未运行");
+                });
+                if row.iter().any(|c| c.sub.is_some()) {
+                    ui.add_space(READOUT_SUB_EXTRA);
                 }
-            });
-            theme::hairline(ui, p);
-            let scope = match (self.applied.block_all.enabled, s.per_app || !s.running) {
-                (true, _) => "全部网络",
-                (false, true) => "仅受控应用",
-                (false, false) => "未开启",
-            };
-            theme::row(ui, p, "断网范围", None, |ui| {
-                if theme::text_button(ui, p.accent, &format!("{scope}  ›")).clicked() {
-                    goto = Some(Page::Network);
-                }
-            });
-            theme::hairline(ui, p);
-            let extra_n = s.extra_apps.len();
-            let pending_n = s.pending_children.len();
-            let sub = match (extra_n, pending_n) {
-                (0, 0) => None,
-                (e, 0) => Some(format!("另有 {e} 个自动识别")),
-                (0, b) => Some(format!("{b} 个浏览器待确认")),
-                (e, b) => Some(format!("另有 {e} 个自动识别，{b} 个浏览器待确认")),
-            };
-            theme::row(ui, p, "受控应用", sub.as_deref(), |ui| {
-                if theme::text_button(ui, p.accent, &format!("{} 个  ›", self.applied.apps.len())).clicked() {
-                    goto = Some(Page::Apps);
-                }
-            });
-            theme::hairline(ui, p);
-            theme::row(ui, p, "白名单条目", None, |ui| {
-                if theme::text_button(ui, p.accent, &format!("{} 条  ›", self.applied.whitelist.len())).clicked() {
-                    goto = Some(Page::Whitelist);
-                }
-            });
-            theme::hairline(ui, p);
-            if crate::leaklock::SUPPORTED {
-                if self.leak_lock_overview_row(ui, p, &s) {
-                    goto = Some(Page::LeakLock);
-                }
-                theme::hairline(ui, p);
             }
-            theme::row(ui, p, "VPN 守护", None, |ui| {
-                let (color, text) = if !self.applied.vpn.guard {
-                    (p.gray, "已关闭".to_owned())
-                } else if !s.vpn_guarded.is_empty() {
-                    (p.green, format!("守护中 · {}", s.vpn_guarded.join("、")))
-                } else if !s.vpn_connected.is_empty() {
-                    (p.gray, format!("等待放行 · {}", s.vpn_connected.join("、")))
-                } else {
-                    (p.gray, "没有连接 VPN".to_owned())
-                };
-                if theme::text_button(ui, color, &format!("{}  ›", shorten(&text, 40))).clicked() {
-                    goto = Some(Page::Settings);
+        });
+
+        // 需要处理、或者值得知道的事：只在有的时候出现
+        let mut notes: Vec<(Color32, &str, String, Page)> = Vec::new();
+        if let Some(err) = &s.detect_error {
+            notes.push((p.orange, "检测失败", format!("连续 {} 次：{}", s.failures, shorten(err, 80)), Page::Settings));
+        }
+        let (lock_text, lock_attention) = lock::summary(self.applied.leak_lock.enabled, &s);
+        if crate::leaklock::SUPPORTED && lock_attention {
+            notes.push((p.orange, "防泄露锁", lock_text, Page::LeakLock));
+        }
+        let (extra_n, pending_n) = (s.extra_apps.len(), s.pending_children.len());
+        let apps_note = match (extra_n, pending_n) {
+            (0, 0) => None,
+            (e, 0) => Some(format!("另有 {e} 个自动识别")),
+            (0, b) => Some(format!("{b} 个浏览器待确认")),
+            (e, b) => Some(format!("另有 {e} 个自动识别，{b} 个浏览器待确认")),
+        };
+        if let Some(sub) = apps_note {
+            notes.push((if pending_n > 0 { p.orange } else { p.gray }, "受控应用", sub, Page::Apps));
+        }
+        if !notes.is_empty() {
+            theme::card(ui, p, |ui| {
+                for (i, (color, title, sub, page)) in notes.iter().enumerate() {
+                    if i > 0 {
+                        theme::hairline(ui, p);
+                    }
+                    theme::lamp_row(ui, p, *color, title, sub, |ui| {
+                        if theme::text_button(ui, p.accent, "查看  ›").clicked() {
+                            goto = Some(*page);
+                        }
+                    });
                 }
             });
-            theme::hairline(ui, p);
-            if self.leak_overview_row(ui, p) {
-                goto = Some(Page::Leak);
-            }
-            theme::hairline(ui, p);
-            // 新的阻断、恢复记录总是伴随着状态变化（状态一变界面就会刷新）：状态变了马上重新读取，
-            // 其余时候每 10 秒读一次。macOS 上每次都要经过后台服务取回整个记录（最多上千条）
-            let key = (s.generation, s.blocked);
-            if self.last_event_key.is_none_or(|(k, _)| k != key) {
-                self.last_event_key = Some((key, Instant::now()));
-                self.last_event.invalidate();
-            }
-            // 状态刚变过的几秒里每 2 秒读一次：macOS 上取记录最多每 2 秒经过后台服务一次，变化后第一次读到的可能还是旧的
-            let recent = self.last_event_key.is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(5));
-            let every = if recent { Duration::from_secs(2) } else { OVERVIEW_EVENTS_EVERY };
-            let backend = self.backend.clone();
-            let last = self.last_event.get_every(ui.ctx(), every, || {
-                backend.events().into_iter().rev().find(|e| e.kind != Kind::Leak)
-            });
-            let sub = Option::as_ref(&last).map(|e| format!("{} {} · {}", e.time, e.kind.label(), shorten(&e.reason, 40)));
-            theme::row(ui, p, "连接记录", sub.as_deref(), |ui| {
-                if theme::text_button(ui, p.accent, "查看  ›").clicked() {
-                    goto = Some(Page::Events);
+        }
+
+        // 最近一条记录
+        let key = (s.generation, s.blocked);
+        if self.last_event_key.is_none_or(|(k, _)| k != key) {
+            self.last_event_key = Some((key, Instant::now()));
+            self.last_event.invalidate();
+        }
+        let recent = self.last_event_key.is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(5));
+        let every = if recent { Duration::from_secs(2) } else { OVERVIEW_EVENTS_EVERY };
+        let backend = self.backend.clone();
+        let last_ev = self.last_event.get_every(ui.ctx(), every, || {
+            backend.events().into_iter().rev().find(|e| e.kind != Kind::Leak)
+        });
+        theme::section(ui, p, "最近记录");
+        theme::card(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(34.0);
+                match Option::as_ref(&last_ev) {
+                    Some(e) => {
+                        let t = e.time.rsplit(' ').next().unwrap_or(&e.time).to_owned();
+                        ui.label(RichText::new(t).font(egui::FontId::monospace(13.0)).color(p.secondary));
+                        let c = if e.kind.label().contains("阻断") { p.red } else { p.green };
+                        theme::chip(ui, c, e.kind.label());
+                        ui.label(RichText::new(shorten(&e.reason, 34)).color(p.label));
+                    }
+                    None => {
+                        ui.label(RichText::new("暂无").color(p.secondary));
+                    }
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::text_button(ui, p.accent, "全部  ›").clicked() {
+                        goto = Some(Page::Events);
+                    }
+                });
             });
         });
         if let Some(pg) = goto {
@@ -1961,10 +2016,13 @@ impl App {
     fn whitelist(&mut self, ui: &mut egui::Ui, p: &Palette) {
         theme::page_title(ui, p, "出口 IP 白名单", "");
 
+        let current = self.status.lock().unwrap().egress_ip.map(|ip| ip.to_string());
+        let current = current.filter(|s| !self.draft.whitelist.contains(s));
         theme::card(ui, p, |ui| {
-            ui.add_space(2.0);
+            // 下面有「添加当前出口 IP」时，它的字离按钮底还有约 8 像素：上面也多留一点，看上去上下一样
+            ui.add_space(if current.is_some() { 6.0 } else { 2.0 });
             ui.horizontal(|ui| {
-                let w = ui.available_width() - 80.0;
+                let w = theme::field_width_before(ui, "添加");
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.new_entry)
                         .hint_text("IP 或网段，如 203.0.113.10、198.51.100.0/24")
@@ -1978,14 +2036,10 @@ impl App {
                 }
             });
             if let Some(e) = &self.entry_error {
-                ui.label(RichText::new(e).size(12.0).color(p.red));
+                ui.label(RichText::new(e).size(12.0).color(p.text_of(p.red)));
             }
-            let current = self.status.lock().unwrap().egress_ip;
-            if let Some(ip) = current {
-                let s = ip.to_string();
-                if !self.draft.whitelist.contains(&s)
-                    && theme::text_button(ui, p.accent, &format!("＋ 添加当前出口 IP（{s}）")).clicked()
-                {
+            if let Some(s) = current {
+                if theme::text_button(ui, p.accent, &format!("＋ 添加当前出口 IP（{s}）")).clicked() {
                     self.add_whitelist_entry(s);
                 }
             }
@@ -2064,8 +2118,9 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.set_min_height(44.0);
                     letter_icon(ui, p, &name);
+                    // 名称 + 路径两行字和左边的图标上下居中
                     ui.vertical(|ui| {
-                        ui.add_space(3.0);
+                        ui.add_space(1.0);
                         ui.label(RichText::new(&name).font(theme::bold(14.0)).color(p.label));
                         ui.add_space(-6.0);
                         ui.label(RichText::new(shorten(&app.display().to_string(), 70)).size(12.0).color(p.secondary))
@@ -2151,7 +2206,6 @@ impl App {
                         ui.set_min_height(40.0);
                         letter_icon(ui, p, &name);
                         ui.vertical(|ui| {
-                            ui.add_space(2.0);
                             ui.label(RichText::new(&name).color(p.label));
                             ui.add_space(-6.0);
                             ui.label(
@@ -2214,7 +2268,6 @@ impl App {
                     ui.set_min_height(40.0);
                     letter_icon(ui, p, &name);
                     ui.vertical(|ui| {
-                        ui.add_space(2.0);
                         ui.label(RichText::new(&name).color(p.label));
                         ui.add_space(-6.0);
                         ui.label(RichText::new(shorten(&path, 70)).size(12.0).color(p.secondary))
@@ -2369,14 +2422,7 @@ impl App {
             if cfg!(target_os = "macos") {
                 fixed.push("IPv6 邻居发现");
             }
-            for (i, title) in fixed.iter().enumerate() {
-                if i > 0 {
-                    theme::hairline(ui, p);
-                }
-                theme::row(ui, p, title, None, |ui| {
-                    theme::chip(ui, p.green, "放行");
-                });
-            }
+            theme::padded_label(ui, RichText::new(fixed.join("、")).color(p.label));
         });
 
         theme::section(ui, p, "可选放行");
@@ -2429,7 +2475,6 @@ impl App {
                     ui.set_min_height(40.0);
                     letter_icon(ui, p, &name);
                     ui.vertical(|ui| {
-                        ui.add_space(2.0);
                         ui.label(RichText::new(&name).color(p.label));
                         ui.add_space(-6.0);
                         ui.label(RichText::new(shorten(&app.display().to_string(), 70)).size(12.0).color(p.secondary))
@@ -2459,7 +2504,7 @@ impl App {
         theme::card(ui, p, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                let w = ui.available_width() - 80.0;
+                let w = theme::field_width_before(ui, "添加");
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.new_remote)
                         .hint_text("IP 或网段，如 198.51.100.7、198.51.100.0/24")
@@ -2472,7 +2517,10 @@ impl App {
                 }
             });
             if let Some(e) = &self.remote_error {
-                ui.label(RichText::new(e).size(12.0).color(p.red));
+                ui.label(RichText::new(e).size(12.0).color(p.text_of(p.red)));
+            }
+            if !self.draft.block_all.allow_remote.is_empty() {
+                ui.add_space(theme::INPUT_LIST_GAP);
             }
             for (i, entry) in self.draft.block_all.allow_remote.iter().enumerate() {
                 theme::hairline(ui, p);
@@ -2636,9 +2684,9 @@ impl App {
                 let backend = self.backend.clone();
                 for line in self.logs_cache.get(ui.ctx(), || backend.logs()).iter() {
                     let c = if line.contains(" ERROR ") {
-                        p.red
+                        p.text_of(p.red)
                     } else if line.contains(" WARN ") {
-                        p.orange
+                        p.text_of(p.orange)
                     } else {
                         p.label
                     };
@@ -2670,13 +2718,13 @@ impl App {
                 ui.horizontal(|ui| {
                     match (&recent, dirty) {
                         (Some((false, msg, _)), _) => {
-                            ui.label(RichText::new(shorten(msg, 80)).color(p.red)).on_hover_text(msg);
+                            ui.label(RichText::new(shorten(msg, 80)).color(p.text_of(p.red))).on_hover_text(msg);
                         }
                         (_, true) => {
                             ui.label(RichText::new("有未保存的修改").color(p.label));
                         }
                         (Some((true, msg, _)), false) => {
-                            ui.label(RichText::new(msg).color(p.green));
+                            ui.label(RichText::new(msg).color(p.text_of(p.green)));
                         }
                         _ => {}
                     }
@@ -2728,7 +2776,7 @@ fn warning_card(ui: &mut egui::Ui, p: &Palette, title: &str, text: &str) {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                 ui.painter().circle_filled(r.center(), 8.0, p.orange);
                 ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "!", theme::bold(12.0), Color32::WHITE);
-                ui.label(RichText::new(title).font(theme::bold(14.0)).color(p.orange));
+                ui.label(RichText::new(title).font(theme::bold(14.0)).color(p.label));
             });
             ui.label(RichText::new(text).size(12.5).color(p.label));
         });
@@ -2746,7 +2794,7 @@ fn warning_card_with(ui: &mut egui::Ui, p: &Palette, title: &str, text: &str, ac
                 let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                 ui.painter().circle_filled(r.center(), 8.0, p.orange);
                 ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "!", theme::bold(12.0), Color32::WHITE);
-                ui.label(RichText::new(title).font(theme::bold(14.0)).color(p.orange));
+                ui.label(RichText::new(title).font(theme::bold(14.0)).color(p.label));
                 ui.with_layout(Layout::right_to_left(Align::Center), action);
             });
             ui.label(RichText::new(text).size(12.5).color(p.label));
@@ -2765,7 +2813,7 @@ fn info_card(ui: &mut egui::Ui, p: &Palette, title: &str, text: &str) {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                 ui.painter().circle_filled(r.center(), 8.0, p.accent);
                 ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "i", theme::bold(12.0), Color32::WHITE);
-                ui.label(RichText::new(title).font(theme::bold(14.0)).color(p.accent));
+                ui.label(RichText::new(title).font(theme::bold(14.0)).color(p.label));
             });
             ui.label(RichText::new(text).size(12.5).color(p.label));
         });
@@ -2783,7 +2831,7 @@ fn info_card_with(ui: &mut egui::Ui, p: &Palette, title: &str, text: &str, actio
                 let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                 ui.painter().circle_filled(r.center(), 8.0, p.accent);
                 ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "↑", theme::bold(12.0), Color32::WHITE);
-                ui.label(RichText::new(title).font(theme::bold(14.0)).color(p.accent));
+                ui.label(RichText::new(title).font(theme::bold(14.0)).color(p.label));
                 ui.with_layout(Layout::right_to_left(Align::Center), action);
             });
             ui.label(RichText::new(text).size(12.5).color(p.label));
@@ -2797,7 +2845,8 @@ fn empty_state(ui: &mut egui::Ui, p: &Palette, title: &str, text: &str) {
         if !text.is_empty() {
             ui.label(RichText::new(text).size(12.5).color(p.tertiary));
         }
-        ui.add_space(14.0);
+        // 上一个控件后面已经有一段行间距，补足到和上面一样的 14
+        ui.add_space(14.0 - ui.spacing().item_spacing.y);
     });
 }
 
@@ -2957,7 +3006,7 @@ impl eframe::App for App {
         egui::Panel::left("sidebar")
             .exact_size(220.0)
             .resizable(false)
-            .show_separator_line(false)
+            .show_separator_line(true)
             .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin::symmetric(12, 14)))
             .show(ui, |ui| self.sidebar(ui, &p));
 
@@ -3001,7 +3050,7 @@ impl eframe::App for App {
                     ui.ctx().request_repaint();
                 }
                 area.show(ui, |ui| {
-                    ui.set_max_width(ui.available_width().min(760.0));
+                    ui.set_max_width((ui.available_width() - 14.0).min(760.0));
                     match self.page {
                         Page::Overview => self.overview(ui, &p),
                         Page::Whitelist => self.whitelist(ui, &p),

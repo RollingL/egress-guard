@@ -452,12 +452,12 @@ impl App {
         (d, w)
     }
 
-    /// 概览页「保护」卡片里的一行。
-    pub(super) fn leak_overview_row(&mut self, ui: &mut egui::Ui, p: &Palette) -> bool {
+    /// 概览「读数」里 DNS / WebRTC 一格：最近一次测试的结论和颜色（灰色表示不亮灯）。
+    pub(super) fn leak_overview_text(&mut self, p: &Palette) -> (String, egui::Color32) {
         let (d, w) = self.leak_results();
         let (text, color) = match overall(&d, &w) {
             Overall::Running => ("测试中…", p.secondary),
-            Overall::Idle => ("未测试", p.accent),
+            Overall::Idle => ("未测试", p.tertiary),
             Overall::Cancelled => ("已取消", p.gray),
             Overall::Leak => ("发现泄露", p.red),
             Overall::Warn => ("需要留意", p.orange),
@@ -465,11 +465,7 @@ impl App {
             Overall::Failed(t) => (t, p.orange),
             Overall::Ok => ("未发现泄露", p.green),
         };
-        let mut go = false;
-        theme::row(ui, p, "DNS / WebRTC 泄露", None, |ui| {
-            go = theme::text_button(ui, color, &format!("{text}  ›")).clicked();
-        });
-        go
+        (text.to_owned(), color)
     }
 
     pub(super) fn leak_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -502,7 +498,8 @@ impl App {
         // ---- 摘要 ----
         let mut start = false;
         theme::card(ui, p, |ui| {
-            ui.add_space(4.0);
+            // 大标题的字紧贴行框顶，底下一行的字离行框底约 6 像素：上面多留一点，上下看上去一样
+            ui.add_space(7.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     let title = match overall(&d, &w) {
@@ -531,7 +528,8 @@ impl App {
                     start = theme::accent_button(ui, p, label, !busy).clicked();
                 });
             });
-            ui.add_space(8.0);
+            // 下面 DNS / WebRTC 两行的字在 26 高的行里居中，离行框顶约 6 像素：线上面也补 3 像素
+            ui.add_space(3.0);
             theme::hairline(ui, p);
             for (name, v) in [("DNS", &d), ("WebRTC", &w)] {
                 let (color, text, running) = match v {
@@ -544,7 +542,6 @@ impl App {
                 };
                 summary_line(ui, p, name, color, &text, running);
             }
-            ui.add_space(2.0);
         });
         if start {
             self.start_leak_test(ui.ctx());
@@ -673,7 +670,7 @@ impl App {
         theme::card(ui, p, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                let w = ui.available_width() - 80.0;
+                let w = theme::field_width_before(ui, "添加");
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.leak.new_trusted)
                         .hint_text("AS 号、IP 或网段，如 AS13335、1.1.1.1、172.64.0.0/13")
@@ -686,7 +683,10 @@ impl App {
                 }
             });
             if let Some(e) = &self.leak.trusted_error {
-                ui.label(RichText::new(e).size(12.0).color(p.red));
+                ui.label(RichText::new(e).size(12.0).color(p.text_of(p.red)));
+            }
+            if !self.draft.leak_test.trusted_dns.is_empty() {
+                ui.add_space(theme::INPUT_LIST_GAP);
             }
             for (i, entry) in self.draft.leak_test.trusted_dns.iter().enumerate() {
                 theme::hairline(ui, p);
@@ -770,7 +770,6 @@ impl App {
             let last = st.last.as_ref().map(|(t, r)| format!("；上次 {t}：{r}")).unwrap_or_default();
             ui.add_space(6.0);
             ui.label(RichText::new(format!("下一次自动测试：{next}{last}")).size(12.5).color(p.secondary));
-            ui.add_space(4.0);
         });
         if let Some(d) = refresh {
             ui.ctx().request_repaint_after(d);
@@ -827,7 +826,6 @@ impl App {
                     .font(egui::TextStyle::Monospace)
                     .margin(Margin::symmetric(8, 6)),
             );
-            ui.add_space(4.0);
         });
         self.sync_stun();
         theme::footnote(

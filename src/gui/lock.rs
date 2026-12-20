@@ -111,24 +111,6 @@ impl App {
     }
 
     /// 概览页「保护」里的一行。点了返回 true（跳到这一页）。
-    pub(super) fn leak_lock_overview_row(&mut self, ui: &mut egui::Ui, p: &Palette, s: &Status) -> bool {
-        let mut go = false;
-        let (text, attention) = summary(self.applied.leak_lock.enabled, s);
-        let color = if attention {
-            p.orange
-        } else if self.applied.leak_lock.enabled {
-            p.green
-        } else {
-            p.accent
-        };
-        theme::row(ui, p, "防泄露锁", None, |ui| {
-            if theme::text_button(ui, color, &format!("{text}  ›")).clicked() {
-                go = true;
-            }
-        });
-        go
-    }
-
     pub(super) fn leak_lock_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.status.lock().unwrap().clone();
         theme::page_title(ui, p, "防泄露锁", "");
@@ -192,14 +174,7 @@ impl App {
         theme::section(ui, p, "始终放行");
         theme::card(ui, p, |ui| {
             let fixed = ["DHCP、DHCPv6", "IPv6 邻居发现", "VPN / TUN 虚拟网卡、回环"];
-            for (i, title) in fixed.iter().enumerate() {
-                if i > 0 {
-                    theme::hairline(ui, p);
-                }
-                theme::row(ui, p, title, None, |ui| {
-                    theme::chip(ui, p.green, "放行");
-                });
-            }
+            theme::padded_label(ui, egui::RichText::new(fixed.join("、")).color(p.label));
         });
 
         theme::section(ui, p, "可选放行");
@@ -230,7 +205,7 @@ impl App {
         theme::card(ui, p, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                let w = ui.available_width() - 80.0;
+                let w = theme::field_width_before(ui, "添加");
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.lock.new_remote)
                         .hint_text("IP 或网段，如 198.51.100.7、198.51.100.0/24")
@@ -243,7 +218,10 @@ impl App {
                 }
             });
             if let Some(e) = &self.lock.error {
-                ui.label(RichText::new(e).size(12.0).color(p.red));
+                ui.label(RichText::new(e).size(12.0).color(p.text_of(p.red)));
+            }
+            if !self.draft.leak_lock.allow_remote.is_empty() {
+                ui.add_space(theme::INPUT_LIST_GAP);
             }
             for (i, entry) in self.draft.leak_lock.allow_remote.iter().enumerate() {
                 theme::hairline(ui, p);

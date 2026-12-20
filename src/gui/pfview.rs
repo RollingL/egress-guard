@@ -171,13 +171,13 @@ fn level_color(p: &Palette, l: Level) -> egui::Color32 {
 fn separator(ui: &mut egui::Ui, p: &Palette) {
     let rect = ui.available_rect_before_wrap();
     let y = ui.cursor().top();
-    ui.painter().line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right() + 16.0, y)], Stroke::new(0.7, p.separator));
+    ui.painter().line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], Stroke::new(0.7, p.separator));
 }
 
 /// 卡片里的一行：左边一列是名称，右边是内容（自动换行），两列同一字号、第一行对齐，上下留白一样。
 /// 有问题的一行用红色，名称前一个红色的「!」。
 fn item_row(ui: &mut egui::Ui, p: &Palette, it: &Item) {
-    let (name_color, text_color) = if it.warn { (p.red, p.red) } else { (p.secondary, p.label) };
+    let (name_color, text_color) = if it.warn { (p.text_of(p.red), p.text_of(p.red)) } else { (p.secondary, p.label) };
     ui.add_space(ROW_PAD);
     ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(egui::vec2(LABEL_W, 0.0), Layout::left_to_right(Align::Min), |ui| {
@@ -280,7 +280,7 @@ impl App {
         });
         if let Some((ok, text, at)) = &self.pf.note {
             if !*ok || at.elapsed() < NOTE_SHOWN {
-                ui.label(RichText::new(text).size(12.5).color(if *ok { p.green } else { p.red }));
+                ui.label(RichText::new(text).size(12.5).color(p.text_of(if *ok { p.green } else { p.red })));
                 if *ok {
                     ui.ctx().request_repaint_after(NOTE_SHOWN.saturating_sub(at.elapsed()) + Duration::from_millis(20));
                 }
