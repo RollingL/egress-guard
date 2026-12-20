@@ -931,6 +931,9 @@ fn describe(s: &Status, p: &Palette) -> (&'static str, String, Color32) {
 const READOUT_ABOVE_ROW: f32 = 5.0;
 /// 分隔线上面的空（读数行下面）。
 const READOUT_ABOVE_RULE: f32 = 10.0;
+/// 有一格带小字说明（IPv6 地址、网络扩展版本）时，那一行下面再补的空：
+/// 小字紧贴行框底，不像读数那样离行框底还有约 7 像素（小灯占的高度）。
+const READOUT_SUB_EXTRA: f32 = 5.0;
 
 /// 概览「读数」面板的一格：名称、读数（前面一盏小灯）、下面一行小字。
 struct Readout {
@@ -1929,6 +1932,9 @@ impl App {
                         }
                     }
                 });
+                if row.iter().any(|c| c.sub.is_some()) {
+                    ui.add_space(READOUT_SUB_EXTRA);
+                }
             }
         });
 
