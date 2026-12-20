@@ -1105,35 +1105,24 @@ pub fn route_diagram(ui: &mut Ui, p: &Palette, route: Route, color: Color32, lab
 pub struct NavItem<'a> {
     /// 这一项之前空出一段（分组）。
     pub gap: bool,
-    /// 状态灯（颜色，是否亮）；没有灯的项画单色图标。
-    pub lamp: Option<(Color32, bool)>,
-    /// 这一项是「本机 → 互联网」线路上的一层保护。
-    pub on_route: bool,
-    /// 这一层正在拦截：线从这里往后变成虚线。
-    pub stop: bool,
+    /// 状态灯的颜色：只有「概览」有，表示整体状态；其它项画单色图标。
+    pub lamp: Option<Color32>,
     pub glyph: Glyph,
     pub text: &'a str,
     pub badge: Option<&'a str>,
 }
 
 /// 侧边栏导航列表。选中项的底板会从旧位置滑到新位置。
-/// 线路上的各层画在一条「本机 → 互联网」的竖线上：`all_clear`（全部放行）时线是绿色。
+/// 只有「概览」前有一盏灯（整体状态），其它项都是单色图标：白名单、受控应用、全局断网、
+/// 防泄露锁不是流量依次经过的关卡，各画一盏灯、连一条线都容易看错。
 /// 返回被点击的序号。
-pub fn nav_list(ui: &mut Ui, p: &Palette, items: &[NavItem], selected: usize, all_clear: bool) -> Option<usize> {
+pub fn nav_list(ui: &mut Ui, p: &Palette, items: &[NavItem], selected: usize) -> Option<usize> {
     let w = ui.available_width();
     let mut rects = Vec::with_capacity(items.len());
     let mut clicked = None;
-    let mut line_top = None;
-    let mut line_bottom = None;
     for (i, item) in items.iter().enumerate() {
         if item.gap {
             ui.add_space(14.0);
-        }
-        let on_line = item.on_route;
-        if on_line && line_top.is_none() {
-            // 线的起点：「本机」
-            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
-            line_top = Some(r);
         }
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1141,13 +1130,7 @@ pub fn nav_list(ui: &mut Ui, p: &Palette, items: &[NavItem], selected: usize, al
             clicked = Some(i);
         }
         rects.push((rect, resp));
-        let next_on_line = items.get(i + 1).is_some_and(|n| n.on_route && !n.gap);
-        if on_line && !next_on_line {
-            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
-            line_bottom = Some(r);
-        } else {
-            ui.add_space(-4.0);
-        }
+        ui.add_space(-4.0);
     }
     let ctx = ui.ctx().clone();
     let target = rects[selected.min(rects.len() - 1)].0;
@@ -1169,44 +1152,14 @@ pub fn nav_list(ui: &mut Ui, p: &Palette, items: &[NavItem], selected: usize, al
     painter.rect_filled(hl, CornerRadius::same(6), p.card);
     painter.rect_stroke(hl, CornerRadius::same(6), Stroke::new(1.0, p.separator), egui::StrokeKind::Inside);
 
-    // 「本机 → 互联网」的线：拦截的那一层之前是实线，之后是虚线
     let lx = rects[0].0.left() + 18.0;
-    if let (Some(top), Some(bottom)) = (line_top, line_bottom) {
-        painter.text(Pos2::new(lx - 6.0, top.center().y), Align2::LEFT_CENTER, "本机", FontId::proportional(11.5), p.tertiary);
-        painter.text(Pos2::new(lx - 6.0, bottom.center().y), Align2::LEFT_CENTER, "互联网", FontId::proportional(11.5), p.tertiary);
-        let start = Pos2::new(lx, top.bottom() - 2.0);
-        let end = Pos2::new(lx, bottom.top() + 2.0);
-        let stop_y = items
-            .iter()
-            .zip(&rects)
-            .find(|(it, _)| it.stop)
-            .map(|(_, (r, _))| r.center().y);
-        let solid = if stop_y.is_none() && all_clear { p.green } else { p.secondary };
-        match stop_y {
-            Some(sy) => {
-                painter.line_segment([start, Pos2::new(lx, sy)], Stroke::new(2.0, solid));
-                painter.extend(Shape::dashed_line(&[Pos2::new(lx, sy), end], Stroke::new(1.5, p.tertiary), 4.0, 4.0));
-            }
-            None => {
-                painter.line_segment([start, end], Stroke::new(2.0, solid));
-            }
-        }
-    }
-
     for (item, (rect, _)) in items.iter().zip(&rects) {
         let cover = (1.0 - (hl.top() - rect.top()).abs() / rect.height()).clamp(0.0, 1.0);
         let text_x = rect.left() + 34.0;
+        let c = Pos2::new(lx, rect.center().y);
         match item.lamp {
-            Some((col, lit)) => {
-                let c = Pos2::new(lx, rect.center().y);
-                // 灯后面垫一块底色，盖住线
-                painter.circle_filled(c, 7.5, lerp_color(p.sidebar, p.card, cover));
-                lamp(painter, c, if item.on_route { 5.0 } else { 6.0 }, col, lit);
-            }
-            None => {
-                let icon = Rect::from_center_size(Pos2::new(lx, rect.center().y), Vec2::splat(18.0));
-                paint_glyph(painter, icon, item.glyph, p.secondary);
-            }
+            Some(col) => lamp(painter, c, 6.0, col, true),
+            None => paint_glyph(painter, Rect::from_center_size(c, Vec2::splat(18.0)), item.glyph, p.secondary),
         }
         let font = if cover > 0.5 { bold(14.0) } else { FontId::proportional(14.0) };
         painter.text(Pos2::new(text_x, rect.center().y), Align2::LEFT_CENTER, item.text, font, p.label);

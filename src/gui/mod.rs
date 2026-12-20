@@ -965,55 +965,6 @@ impl Readout {
     }
 }
 
-/// 侧边栏「本机 → 互联网」线路上一层的灯（颜色，是否亮）和这一层是否正在拦截。
-type Layer = ((Color32, bool), bool);
-
-/// 线路上各层的状态，见 [`route_lamps`]。
-struct RouteLamps {
-    whitelist: Layer,
-    apps: Layer,
-    block_all: Layer,
-    leak_lock: Layer,
-}
-
-/// 线路上各层的灯：绿色放行、红色这一层在拦截、琥珀色需要处理、灰色检测中、空心圈没开。
-/// 拦截的那一层之后线画成虚线；没有要拦的（没有受控应用、全局断网也关着）时线不断开。
-fn route_lamps(s: &Status, cfg: &RawConfig, p: &Palette) -> RouteLamps {
-    let off = ((p.tertiary, false), false);
-    let lit = |c: Color32, stop: bool| ((c, true), stop);
-    let has_apps = !cfg.apps.is_empty();
-    let something_to_stop = has_apps || cfg.block_all.enabled;
-    let stopping = s.running && s.blocked && something_to_stop && !inert(s);
-    let whitelist = if !s.running {
-        off
-    } else {
-        let stop = stopping && s.whitelisted != Some(true);
-        match s.whitelisted {
-            Some(true) => lit(p.green, false),
-            Some(false) => lit(p.red, stop),
-            None if s.detect_error.is_some() => lit(p.orange, stop),
-            None => lit(p.gray, stop),
-        }
-    };
-    // 引擎没在运行时，开着的各层都没有生效
-    let layer = |enabled: bool| match (enabled, s.running) {
-        (false, _) => off,
-        (true, false) => lit(p.orange, false),
-        (true, true) if stopping => lit(p.red, false),
-        (true, true) if s.blocked => lit(p.orange, false),
-        (true, true) => lit(p.green, false),
-    };
-    let apps = layer(has_apps);
-    let block_all = layer(cfg.block_all.enabled);
-    let (_, attention) = lock::summary(cfg.leak_lock.enabled, s);
-    let leak_lock = match (cfg.leak_lock.enabled, attention) {
-        (false, _) => off,
-        (true, true) => lit(p.orange, false),
-        (true, false) => lit(p.green, false),
-    };
-    RouteLamps { whitelist, apps, block_all, leak_lock }
-}
-
 impl App {
     fn dirty(&self) -> bool {
         self.draft != self.applied
@@ -1736,28 +1687,18 @@ impl App {
         let scope = if self.draft.block_all.enabled { "开" } else { "关" };
         let lock = if self.draft.leak_lock.enabled { "开" } else { "关" };
         let (_, _, overall) = describe(&s, p);
-        let lamps = route_lamps(&s, &self.applied, p);
-        let nav = |gap, lamp, glyph, text, badge| theme::NavItem { gap, lamp, on_route: false, stop: false, glyph, text, badge };
-        let layer = |(lamp, stop): ((Color32, bool), bool), glyph, text, badge| theme::NavItem {
-            gap: false,
-            lamp: Some(lamp),
-            on_route: true,
-            stop,
-            glyph,
-            text,
-            badge,
-        };
+        let nav = |gap, glyph, text, badge| theme::NavItem { gap, lamp: None, glyph, text, badge };
         let all = [
-            (Page::Overview, nav(false, Some((overall, true)), Glyph::Shield, "概览", None)),
-            (Page::Whitelist, theme::NavItem { gap: true, ..layer(lamps.whitelist, Glyph::Check, "出口 IP 白名单", Some(wl.as_str())) }),
-            (Page::Apps, layer(lamps.apps, Glyph::Grid, "受控应用", Some(apps.as_str()))),
-            (Page::Network, layer(lamps.block_all, Glyph::Globe, "全局断网", Some(scope))),
-            (Page::LeakLock, layer(lamps.leak_lock, Glyph::Lock, "防泄露锁", Some(lock))),
-            (Page::Leak, nav(true, None, Glyph::Drop, "泄露测试", None)),
-            (Page::Events, nav(false, None, Glyph::Clock, "连接记录", None)),
-            (Page::PfRules, nav(false, None, Glyph::Table, "pf 规则", None)),
-            (Page::Log, nav(false, None, Glyph::Lines, "日志", None)),
-            (Page::Settings, nav(true, None, Glyph::Gear, "设置", None)),
+            (Page::Overview, theme::NavItem { lamp: Some(overall), ..nav(false, Glyph::Shield, "概览", None) }),
+            (Page::Whitelist, nav(true, Glyph::Check, "出口 IP 白名单", Some(wl.as_str()))),
+            (Page::Apps, nav(false, Glyph::Grid, "受控应用", Some(apps.as_str()))),
+            (Page::Network, nav(false, Glyph::Globe, "全局断网", Some(scope))),
+            (Page::LeakLock, nav(false, Glyph::Lock, "防泄露锁", Some(lock))),
+            (Page::Leak, nav(true, Glyph::Drop, "泄露测试", None)),
+            (Page::Events, nav(false, Glyph::Clock, "连接记录", None)),
+            (Page::PfRules, nav(false, Glyph::Table, "pf 规则", None)),
+            (Page::Log, nav(false, Glyph::Lines, "日志", None)),
+            (Page::Settings, nav(true, Glyph::Gear, "设置", None)),
         ];
         // 这个平台的拦截后端还没有实现防泄露锁时不显示这一页；pf 规则页只有 macOS 有（Windows 用 WFP）
         let (pages, items): (Vec<Page>, Vec<theme::NavItem>) = all
@@ -1765,7 +1706,7 @@ impl App {
             .filter(|(pg, _)| (*pg != Page::LeakLock || crate::leaklock::SUPPORTED) && (*pg != Page::PfRules || pfview::SHOWN))
             .unzip();
         let selected = pages.iter().position(|x| *x == self.page).unwrap_or(0);
-        if let Some(i) = theme::nav_list(ui, p, &items, selected, overall == p.green) {
+        if let Some(i) = theme::nav_list(ui, p, &items, selected) {
             self.page = pages[i];
         }
 
@@ -3240,56 +3181,6 @@ fn shorten(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 侧边栏线路上的灯：拦截的那一层之后线断开；没有要拦的时不断开；检测失败琥珀色、检测中灰色。
-    #[test]
-    fn route_lamps_tell_which_layer_stops() {
-        let p = Palette::LIGHT;
-        let off = ((p.tertiary, false), false);
-        let mut cfg = RawConfig { apps: vec!["/usr/bin/firefox".into()], ..Default::default() };
-        let blocked = Status { running: true, per_app: true, blocked: true, whitelisted: Some(false), ..Default::default() };
-        let l = route_lamps(&blocked, &cfg, &p);
-        assert_eq!(l.whitelist, ((p.red, true), true));
-        assert_eq!(l.apps, ((p.red, true), false));
-        assert_eq!(l.block_all, off);
-        assert_eq!(l.leak_lock, off);
-
-        // 放行：开着的层都是绿灯，线不断
-        let open = Status { running: true, per_app: true, whitelisted: Some(true), ..Default::default() };
-        cfg.block_all.enabled = true;
-        let l = route_lamps(&open, &cfg, &p);
-        assert_eq!(l.whitelist, ((p.green, true), false));
-        assert_eq!(l.apps, ((p.green, true), false));
-        assert_eq!(l.block_all, ((p.green, true), false));
-
-        // 没有受控应用、全局断网也关着：不在白名单也拦不到东西，线不断开
-        let mut empty = RawConfig::default();
-        let l = route_lamps(&blocked, &empty, &p);
-        assert_eq!(l.whitelist, ((p.red, true), false));
-        assert_eq!(l.apps, off);
-        // 只开全局断网：照样断开
-        empty.block_all.enabled = true;
-        let l = route_lamps(&blocked, &empty, &p);
-        assert!(l.whitelist.1);
-        assert_eq!(l.block_all, ((p.red, true), false));
-
-        // 测不到出口 IP：琥珀色（不是表示「没开」的空心圈）；还在第一次检测：灰色
-        let failed = Status { whitelisted: None, detect_error: Some("超时".into()), ..blocked.clone() };
-        assert_eq!(route_lamps(&failed, &cfg, &p).whitelist, ((p.orange, true), true));
-        let checking = Status { whitelisted: None, checking: true, ..blocked.clone() };
-        assert_eq!(route_lamps(&checking, &cfg, &p).whitelist, ((p.gray, true), true));
-
-        // 引擎没在运行：开着的层都没生效（琥珀色），白名单不亮
-        let stopped = Status::default();
-        let l = route_lamps(&stopped, &cfg, &p);
-        assert_eq!(l.whitelist, off);
-        assert_eq!(l.apps, ((p.orange, true), false));
-        assert_eq!(l.block_all, ((p.orange, true), false));
-
-        // 防泄露锁：开了但没生效是琥珀色
-        cfg.leak_lock.enabled = true;
-        assert_eq!(route_lamps(&open, &cfg, &p).leak_lock, ((p.orange, true), false));
-    }
 
     /// 「文件不存在」标记：一次提交很多路径、每个都要检查一会儿，检查线程也不超过上限；
     /// 排着队或正在检查的路径不重复提交；结果出来后显示出来，5 秒之内不再查。
