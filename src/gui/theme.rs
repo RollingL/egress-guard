@@ -616,12 +616,11 @@ pub fn hairline_inset(ui: &mut Ui, p: &Palette, inset: f32) {
     ui.add_space(3.0);
 }
 
-/// 两头都留边的分隔线（读数格子之间）：只画在内容宽度内，不伸到卡片右边。
+/// 两头都留边的分隔线（读数格子之间）：只画在内容宽度内，不伸到卡片右边；
+/// 只占 1 像素高，上下的空由调用处给，好让两边一样宽。
 pub fn rule(ui: &mut Ui, p: &Palette) {
-    let rect = ui.available_rect_before_wrap();
-    let y = ui.cursor().top() + 1.0;
-    ui.painter().line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(0.7, p.separator));
-    ui.add_space(3.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(0.7, p.separator));
 }
 
 /// 列表行首图标的宽度 + 间距，用于缩进分隔线。

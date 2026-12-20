@@ -925,6 +925,13 @@ fn describe(s: &Status, p: &Palette) -> (&'static str, String, Color32) {
     }
 }
 
+/// 读数面板里每行上面多留的空（加在卡片边距或分隔线上）。名称的字形紧贴行框顶，
+/// 读数的字形离行框底还有约 7 像素（小灯占 18 像素高 + 字的下沿），所以行上面比下面
+/// 多留 5 像素，看上去卡片上下、分隔线上下的空才一样宽（各约 17 像素）。
+const READOUT_ABOVE_ROW: f32 = 5.0;
+/// 分隔线上面的空（读数行下面）。
+const READOUT_ABOVE_RULE: f32 = 10.0;
+
 /// 概览「读数」面板的一格：名称、读数（前面一盏小灯）、下面一行小字。
 struct Readout {
     key: &'static str,
@@ -1903,12 +1910,16 @@ impl App {
                 Readout { go: Some(Page::Leak), ..Readout::new("DNS / WebRTC", leak, leakc) },
             ],
         ];
+        // 间距都写明（行间不加默认间距）：卡片上下、分隔线上下看上去一样宽
         theme::card(ui, p, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for (ri, row) in cells.iter().enumerate() {
                 if ri > 0 {
+                    ui.add_space(READOUT_ABOVE_RULE);
                     theme::rule(ui, p);
+                    ui.add_space(READOUT_ABOVE_RULE);
                 }
-                ui.add_space(4.0);
+                ui.add_space(READOUT_ABOVE_ROW);
                 ui.columns(3, |cols| {
                     for (col, cell) in cols.iter_mut().zip(row.iter()) {
                         if cell.show(col, p) {
@@ -1916,7 +1927,6 @@ impl App {
                         }
                     }
                 });
-                ui.add_space(4.0);
             }
         });
 
