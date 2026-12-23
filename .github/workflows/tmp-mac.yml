@@ -1,0 +1,56 @@
+name: 临时：Mac 上的两个疑点
+
+# 只在这个分支上运行，随后删除
+on:
+  push:
+    branches: [claude/project-thread-pmx23u]
+
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, macos-15-intel, macos-latest]
+    name: 探针 ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - name: ipleak：会话名带字母和全是数字
+        run: |
+          sw_vers; uname -a
+          scutil --dns | grep nameserver | sort -u
+          name() { python3 -c "import random,string,sys; print(''.join(random.choice(getattr(string, sys.argv[1])) for _ in range(40)))" "$1"; }
+          for kind in ascii_lowercase digits; do
+            for i in 1 2 3 4 5; do
+              (echo "$kind $(curl -sS -m 10 "https://$(name $kind)-1.ipleak.net/dnsdetection/" | tr -d ' \n')") &
+            done
+            wait
+          done
+      - name: 被拦的连接多久失败
+        run: |
+          NIC=$(route -n get default | awk '/interface:/{print $2}')
+          ifconfig "$NIC" | head -3
+          sudo pfctl -E 2>&1 | tail -1
+          try() {
+            echo "$1" | sudo pfctl -q -a com.apple/egtest -f - 2>/dev/null
+            local before after out
+            before=$(sudo pfctl -s info 2>/dev/null | awk '/proto-cksum/{print $2}')
+            for i in 1 2; do
+              out="$out $(curl -4 -s -o /dev/null -m 6 -w '%{exitcode}/%{time_total}秒' https://1.0.0.1)"
+            done
+            after=$(sudo pfctl -s info 2>/dev/null | awk '/proto-cksum/{print $2}')
+            echo "$1 ：$out ；proto-cksum ${before} → ${after}"
+          }
+          all() {
+            try "block return out quick on $NIC inet from any to 1.0.0.1"
+            try "block return-rst out quick on $NIC inet proto tcp from any to 1.0.0.1"
+            try "block return-icmp out quick on $NIC inet proto tcp from any to 1.0.0.1"
+            try "block return-icmp out quick on $NIC inet proto tcp from any to 1.0.0.1 flags S/SA"
+          }
+          echo "== 原样"; all
+          sudo pfctl -s info 2>/dev/null | tail -22
+          echo "== 关掉网卡的发送校验和卸载"
+          sudo ifconfig "$NIC" -txcsum; ifconfig "$NIC" | head -2; all
+          sudo ifconfig "$NIC" txcsum
+          echo "== 不加规则"; sudo pfctl -a com.apple/egtest -F all 2>/dev/null
+          curl -4 -s -o /dev/null -m 6 -w '%{exitcode}/%{time_total}秒\n' https://1.0.0.1
