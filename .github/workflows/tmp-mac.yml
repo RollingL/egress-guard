@@ -22,52 +22,54 @@ jobs:
           NIC=$(route -n get default | awk '/interface:/{print $2}')
           ifconfig "$NIC" | head -2
           sudo pfctl -E 2>&1 | tail -1
-          cksum() { sudo pfctl -s info 2>/dev/null | awk '/proto-cksum/{print $2}'; }
-          load() { sudo pfctl -a com.apple/egtest -f - 2>&1 | grep -v 'ALTQ\|flushing\|present in the main\|^$\|See /etc'; }
-          try() {
-            printf '%s\n' "$1" | load
-            local before after out=""
-            before=$(cksum)
-            for _ in 1 2; do
-              out="$out $(curl -4 -s -o /dev/null -m 5 -w '%{exitcode}/%{time_total}秒' https://1.0.0.1)"
-            done
-            after=$(cksum)
-            echo "$1"
-            echo "    curl：$out；校验和不对的计数 ${before} → ${after}"
-          }
-          all() {
-            try "block return out quick on $NIC inet from any to 1.0.0.1"
-            try "block return-rst out quick on $NIC inet proto tcp from any to 1.0.0.1"
-            try "block return-icmp out quick on $NIC inet proto tcp from any to 1.0.0.1"
-            try "block return-icmp out quick on $NIC inet proto tcp from any to 1.0.0.1 flags S/SA"
-          }
-          echo "== 原样"; all
-          echo "== 不加规则"; sudo pfctl -a com.apple/egtest -F all 2>/dev/null
-          curl -4 -s -o /dev/null -m 6 -w '%{exitcode}/%{time_total}秒\n' https://1.0.0.1
-          # 已经连上的连接：装上规则后再发数据，多久发现断了
-          cat > held.py <<'PY'
+          # 给网卡加一个临时的 IPv6 地址和默认路由（下一跳不存在），好让 IPv6 连接交给这块网卡
+          sudo ifconfig "$NIC" inet6 2001:db8:99::2 prefixlen 64 alias
+          sudo route -n add -inet6 default 2001:db8:99::1
+          sleep 3
+          cat > try.py <<'PY'
           import socket, subprocess, sys, time
-          nic, rule = sys.argv[1:3]
-          s = socket.create_connection(("1.0.0.1", 443), 5)
-          subprocess.run(["sudo", "pfctl", "-a", "com.apple/egtest", "-f", "-"], input=rule + "\n", text=True, capture_output=True)
-          subprocess.run(["sudo", "pfctl", "-k", "0.0.0.0/0", "-k", "1.0.0.1"], capture_output=True)
-          s.settimeout(8)
-          t = time.time()
-          try:
-              for _ in range(8):
-                  s.send(b"x")
-                  time.sleep(1)
-              r = "8 秒内没有断"
-          except OSError as e:
-              r = repr(e)
-          print("   ", rule, "：", r, f"{time.time() - t:.1f} 秒")
+          nic = sys.argv[1]
+          def pf(rules):
+              r = subprocess.run(["sudo", "pfctl", "-a", "com.apple/egtest", "-f", "-"], input="".join(x + "\n" for x in rules), text=True, capture_output=True)
+              if r.returncode: print("装规则失败", r.stderr)
+          def cksum():
+              out = subprocess.run(["sudo", "pfctl", "-s", "info"], text=True, capture_output=True).stdout
+              return next(int(l.split()[1]) for l in out.splitlines() if "proto-cksum" in l)
+          def connect(addr):
+              t = time.time()
+              try:
+                  socket.create_connection(addr, 5).close(); r = "连上了"
+              except OSError as e: r = repr(e)
+              return f"{r} {time.time() - t:.2f} 秒"
+          def held(rules):
+              pf([])
+              s = socket.create_connection(("1.0.0.1", 443), 5)
+              pf(rules)
+              subprocess.run(["sudo", "pfctl", "-k", "0.0.0.0/0", "-k", "1.0.0.1"], capture_output=True)
+              t = time.time()
+              try:
+                  while time.time() - t < 8:
+                      s.send(b"x"); time.sleep(0.5)
+                  r = "一直没有断"
+              except OSError as e: r = repr(e)
+              return f"{r} {time.time() - t:.1f} 秒"
+          v4, v6 = ("1.0.0.1", 443), ("2001:4860:4860::8888", 443)
+          rst4 = f"block return out quick on {nic} inet from any to 1.0.0.1"
+          icmp4 = f"block return-icmp out quick on {nic} proto tcp from any to 1.0.0.1 flags S/SA"
+          rst6 = f"block return out quick on {nic} inet6 from any to 2001:4860::/32"
+          icmp6 = f"block return-icmp out quick on {nic} proto tcp from any to 2001:4860::/32 flags S/SA"
+          print("不加规则：", connect(v4), "；IPv6", connect(v6))
+          for name, addr, rules in (("现在的规则 IPv4", v4, [rst4]), ("加一条 ICMP IPv4", v4, [icmp4, rst4]),
+                                    ("现在的规则 IPv6", v6, [rst6]), ("加一条 ICMP IPv6", v6, [icmp6, rst6])):
+              pf(rules); a = cksum()
+              print(name, "：", connect(addr), "；", connect(addr), "；校验和不对", cksum() - a, "次")
+          pf([f"block return-icmp out quick on {nic} proto tcp all flags S/SA"])
+          print(subprocess.run(["sudo", "pfctl", "-a", "com.apple/egtest", "-s", "rules"], text=True, capture_output=True).stdout.strip())
+          pf([])
+          print("已经连上的连接，现在的规则：", held([rst4]))
+          print("已经连上的连接，加一条 ICMP：", held([icmp4, rst4]))
+          print("已经连上的连接，全部回 ICMP：", held([icmp4.replace(" flags S/SA", "")]))
+          pf([])
           PY
-          echo "== 已经连上的连接"
-          python3 held.py "$NIC" "block return out quick on $NIC inet from any to 1.0.0.1"
-          python3 held.py "$NIC" "block return-icmp out quick on $NIC inet proto tcp from any to 1.0.0.1"
-          echo "== 关掉网卡的发送校验和卸载"
-          sudo ifconfig "$NIC" -txcsum; ifconfig "$NIC" | head -2; sleep 3; all
-          python3 held.py "$NIC" "block return out quick on $NIC inet from any to 1.0.0.1"
-          sudo ifconfig "$NIC" txcsum
-          sudo pfctl -a com.apple/egtest -F all 2>/dev/null
+          python3 try.py "$NIC"
           exit 0
