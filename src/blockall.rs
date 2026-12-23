@@ -47,7 +47,7 @@ pub fn lan_nets() -> Vec<IpNet> {
 pub fn allowed_nets(lan: bool, remote: &[IpNet]) -> Vec<IpNet> {
     let mut v = if lan { lan_nets() } else { Vec::new() };
     for n in remote.iter().map(|n| n.trunc()) {
-        if !v.contains(&n) {
+        if !v.contains(&n) || std::env::var_os("EG_DUP").is_some() {
             v.push(n);
         }
     }
