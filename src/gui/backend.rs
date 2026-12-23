@@ -29,8 +29,7 @@ pub trait Backend: Send + Sync {
     fn clear_learned(&self);
     /// 确认一并阻断识别到的浏览器。
     fn confirm_child(&self, path: &std::path::Path);
-    /// 校验、保存并应用配置。
-    /// 保存并应用配置，返回配置版本（0 表示不知道，例如旧版本的后台服务）。
+    /// 校验、保存并应用配置，返回配置版本（0 表示不知道，例如旧版本的后台服务）。
     /// 引擎应用后 [`crate::engine::Status::config_version`] 会追上这个版本。
     fn apply(&self, cfg: &Config) -> Result<u64>;
     fn logs(&self) -> Vec<String>;
@@ -345,7 +344,7 @@ mod remote {
 
         fn set_autostart(&self, on: bool) -> Result<()> {
             let exe = std::env::current_exe()?;
-            if on && exe.to_string_lossy().contains("/AppTranslocation/") {
+            if on && service::translocated(&exe) {
                 anyhow::bail!("请先把 Egress Guard 移到「应用程序」文件夹，从那里打开后再开启");
             }
             // 后台服务开机启动 + 界面登录时在菜单栏启动

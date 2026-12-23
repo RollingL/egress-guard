@@ -84,9 +84,9 @@ fn main() {
     logbuf::init("info", false, Some(&dir.join("egress-guard.log")));
     log::info!("egress-guard-gui {} 启动", env!("CARGO_PKG_VERSION"));
     {
-        // 旧版本注册的开机自启任务按新规则更新（不拖慢启动）
+        // 开机自启任务：旧版本注册的按新规则更新；程序换了位置的改为启动当前这一份（不拖慢启动）
         let config_path = config_path.clone();
-        std::thread::spawn(move || egress_guard::win::autostart::upgrade_legacy(&config_path));
+        std::thread::spawn(move || egress_guard::win::autostart::refresh(&config_path));
     }
 
     if let Err(e) = gui::run(gui::Options { config_path, start_minimized, start_page, run_leak_test, scroll }) {
@@ -143,8 +143,9 @@ fn main() {
     let log_dir = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Library/Logs"));
     logbuf::init("info", true, log_dir.map(|d| d.join("egress-guard-gui.log")).as_deref());
     log::info!("egress-guard-gui {} 启动", env!("CARGO_PKG_VERSION"));
-    // 旧版本的登录项改为通过不随版本变化的小脚本启动（更新后不再弹「可在后台运行」的通知）
-    egress_guard::mac::service::upgrade_login_item();
+    // 登录项：旧版本的改为通过不随版本变化的小脚本启动（更新后不再弹「可在后台运行」的通知）；
+    // .app 换了位置的改为启动当前这一份
+    egress_guard::mac::service::refresh_login_item();
 
     // 配置由后台服务保存；这里的路径只在连不上服务时作为占位
     let config_path = paths::config_path();

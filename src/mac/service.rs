@@ -103,6 +103,12 @@ pub fn gui_launcher_script(exe: &Path) -> String {
     format!("#!/bin/sh\nexec {} --minimized\n", shell_quote(&exe.to_string_lossy()))
 }
 
+/// 小脚本启动的程序（见 [`gui_launcher_script`]）；不是本程序写的内容时为 None。
+fn launcher_exe(script: &str) -> Option<PathBuf> {
+    let quoted = script.strip_prefix("#!/bin/sh\nexec '")?.strip_suffix("' --minimized\n")?;
+    Some(quoted.replace("'\\''", "'").into())
+}
+
 /// 从本程序写的 LaunchAgent plist 里取出 ProgramArguments 的第一项。
 fn plist_program(plist: &str) -> Option<String> {
     let rest = plist.split("<key>ProgramArguments</key>").nth(1)?;
@@ -144,16 +150,43 @@ fn remove_login_item(plist: &Path, launcher: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 旧版本的登录项直接指向 .app 里的程序：改为指向小脚本（脚本启动的仍是原来那个程序）。
-/// 返回是否改动了。改动后的下一次登录，macOS 还会最后提醒一次。
-fn upgrade_login_item_at(plist: &Path, launcher: &Path) -> Result<bool> {
-    let Ok(text) = std::fs::read_to_string(plist) else { return Ok(false) };
-    let Some(program) = plist_program(&text) else { return Ok(false) };
-    if Path::new(&program) == launcher {
-        return Ok(false);
+/// 核对已有的登录项，需要时更新（`current`：正在运行的界面程序）。返回做了什么，没有改动时为 None。
+/// - 旧版本的登录项直接指向 .app 里的程序：改为指向小脚本，脚本启动的仍是原来那个程序；
+/// - 登录项启动的程序已经不在了（.app 换了位置），或者小脚本被删了：改为启动 `current`。
+///   另一份 .app 还在时不改：用户可能特意留着两份，登录时启动的仍是原来那份。
+///
+/// 改动后的下一次登录，macOS 会再提醒一次「可在后台运行」。
+fn refresh_login_item_at(plist: &Path, launcher: &Path, current: &Path) -> Result<Option<&'static str>> {
+    let Ok(text) = std::fs::read_to_string(plist) else { return Ok(None) };
+    let Some(program) = plist_program(&text) else { return Ok(None) };
+    let direct = Path::new(&program) != launcher;
+    let exe = if direct {
+        PathBuf::from(program)
+    } else {
+        match std::fs::read_to_string(launcher) {
+            Ok(script) => match launcher_exe(&script) {
+                Some(exe) => exe,
+                None => return Ok(None),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PathBuf::new(),
+            Err(e) => return Err(e).with_context(|| format!("无法读取 {}", launcher.display())),
+        }
+    };
+    // 正在运行的这份在系统的临时位置（没移动过的下载文件）时不能写进登录项，它下次就不在那里了
+    if crate::file_gone(&exe) && !translocated(current) {
+        write_login_item(plist, launcher, current)?;
+        return Ok(Some("原来的程序已经不在，改为启动当前这个程序"));
     }
-    write_login_item(plist, launcher, Path::new(&program))?;
-    Ok(true)
+    if direct {
+        write_login_item(plist, launcher, &exe)?;
+        return Ok(Some("改为通过小脚本启动"));
+    }
+    Ok(None)
+}
+
+/// 程序是不是在 macOS 给没移动过的下载文件用的临时位置运行（App Translocation）。
+pub fn translocated(exe: &Path) -> bool {
+    exe.to_string_lossy().contains("/AppTranslocation/")
 }
 
 pub fn is_installed() -> bool {
@@ -425,12 +458,13 @@ pub fn set_login_item(on: bool, exe: &Path) -> Result<()> {
     }
 }
 
-/// 界面启动时调用：把旧版本的登录项改为指向小脚本，见 [`gui_launcher_script`]。
-pub fn upgrade_login_item() {
+/// 界面启动时调用：核对登录项，见 [`refresh_login_item_at`]。
+pub fn refresh_login_item() {
     let (Some(plist), Some(launcher)) = (paths::gui_agent_plist(), paths::gui_launcher()) else { return };
-    match upgrade_login_item_at(&plist, &launcher) {
-        Ok(true) => log::info!("登录项已改为通过 {} 启动", launcher.display()),
-        Ok(false) => {}
+    let r = std::env::current_exe().context("无法确定程序路径").and_then(|exe| refresh_login_item_at(&plist, &launcher, &exe));
+    match r {
+        Ok(Some(what)) => log::info!("已更新登录项：{what}"),
+        Ok(None) => {}
         Err(e) => log::warn!("无法更新登录项: {e:#}"),
     }
 }
@@ -489,6 +523,8 @@ mod tests {
     fn launcher_script_quotes_path() {
         let s = gui_launcher_script(Path::new("/Applications/Tom's Egress Guard.app/Contents/MacOS/egress-guard-gui"));
         assert_eq!(s, "#!/bin/sh\nexec '/Applications/Tom'\\''s Egress Guard.app/Contents/MacOS/egress-guard-gui' --minimized\n");
+        assert_eq!(launcher_exe(&s).unwrap(), Path::new("/Applications/Tom's Egress Guard.app/Contents/MacOS/egress-guard-gui"));
+        assert_eq!(launcher_exe("#!/bin/sh\necho 用户自己改过\n"), None);
     }
 
     /// 0.9.12 及以前写的登录项。
@@ -507,27 +543,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let plist = dir.join("LaunchAgents/com.egressguard.gui.plist");
         let launcher = dir.join("Application Support/EgressGuard/Egress Guard");
-        let exe = "/Applications/A&B \"Egress\" Guard.app/Contents/MacOS/egress-guard-gui";
+        // 登录项启动的程序（文件名里带要转义的字符）和正在运行的程序
+        let exe = dir.join("A&B \"Egress\" Guard.app/egress-guard-gui");
+        let current = dir.join("Applications/Tom's Guard.app/egress-guard-gui");
+        for p in [&exe, &current] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        }
+        let old_exe = exe.to_str().unwrap();
+        let started = || launcher_exe(&std::fs::read_to_string(&launcher).unwrap()).unwrap();
 
         // 没有登录项：什么也不做
-        assert!(!upgrade_login_item_at(&plist, &launcher).unwrap());
+        assert_eq!(refresh_login_item_at(&plist, &launcher, &current).unwrap(), None);
         assert!(!launcher.exists());
 
         // 旧版本的登录项：改为通过脚本启动原来的程序
         std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
-        std::fs::write(&plist, old_plist(exe)).unwrap();
-        assert!(upgrade_login_item_at(&plist, &launcher).unwrap());
+        std::fs::write(&plist, old_plist(old_exe)).unwrap();
+        assert!(refresh_login_item_at(&plist, &launcher, &current).unwrap().is_some());
         assert_eq!(std::fs::read_to_string(&plist).unwrap(), gui_agent_plist(&launcher));
-        assert_eq!(std::fs::read_to_string(&launcher).unwrap(), gui_launcher_script(Path::new(exe)));
+        assert_eq!(std::fs::read_to_string(&launcher).unwrap(), gui_launcher_script(&exe));
         assert_eq!(std::fs::metadata(&launcher).unwrap().permissions().mode() & 0o777, 0o755);
 
-        // 已经是新的：不再改动，文件保持原样（修改时间不变）
+        // 已经是新的，原来的程序也还在：不再改动，文件保持原样（修改时间不变）
         let before = (std::fs::metadata(&plist).unwrap().modified().unwrap(), std::fs::metadata(&launcher).unwrap().modified().unwrap());
         std::thread::sleep(std::time::Duration::from_millis(20));
-        assert!(!upgrade_login_item_at(&plist, &launcher).unwrap());
-        write_login_item(&plist, &launcher, Path::new(exe)).unwrap();
+        assert_eq!(refresh_login_item_at(&plist, &launcher, &current).unwrap(), None);
+        write_login_item(&plist, &launcher, &exe).unwrap();
         let after = (std::fs::metadata(&plist).unwrap().modified().unwrap(), std::fs::metadata(&launcher).unwrap().modified().unwrap());
         assert_eq!(before, after);
+
+        // 原来的程序不在了：改为启动正在运行的这份，只改脚本；这份在系统的临时位置时不改
+        std::fs::remove_file(&exe).unwrap();
+        let temp = Path::new("/private/var/folders/x/AppTranslocation/1/d/Egress Guard.app/Contents/MacOS/egress-guard-gui");
+        assert_eq!(refresh_login_item_at(&plist, &launcher, temp).unwrap(), None);
+        assert_eq!(started(), exe);
+        assert!(refresh_login_item_at(&plist, &launcher, &current).unwrap().is_some());
+        assert_eq!(started(), current);
+        assert_eq!(std::fs::read_to_string(&plist).unwrap(), gui_agent_plist(&launcher));
+        assert_eq!(refresh_login_item_at(&plist, &launcher, &current).unwrap(), None);
+        // 旧版本的登录项，程序也不在了：一次改好
+        std::fs::write(&plist, old_plist(old_exe)).unwrap();
+        std::fs::remove_file(&launcher).unwrap();
+        assert!(refresh_login_item_at(&plist, &launcher, &current).unwrap().is_some());
+        assert_eq!((started(), std::fs::read_to_string(&plist).unwrap()), (current.clone(), gui_agent_plist(&launcher)));
+        // 小脚本被删了：补上
+        std::fs::remove_file(&launcher).unwrap();
+        assert!(refresh_login_item_at(&plist, &launcher, &current).unwrap().is_some());
+        assert_eq!(started(), current);
 
         // .app 换了位置：只改脚本
         write_login_item(&plist, &launcher, Path::new("/Applications/Egress Guard.app/Contents/MacOS/egress-guard-gui")).unwrap();
