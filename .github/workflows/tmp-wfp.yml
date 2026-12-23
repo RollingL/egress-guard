@@ -9,6 +9,32 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  probe:
+    name: 探针
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - shell: pwsh
+        run: |
+          $if = (Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).ifIndex
+          netsh interface ipv6 add address $if 2001:db8:99::2/64 store=active
+          Start-Sleep 3
+          $t = [Diagnostics.Stopwatch]::StartNew()
+          pktmon filter remove
+          pktmon filter add ndp -t ICMPv6
+          pktmon start --capture --comp nics --file-name a.etl
+          "启动用了 $($t.ElapsedMilliseconds) ms"
+          ping -6 -n 1 -w 500 2001:db8:99::20
+          $t.Restart()
+          pktmon stop
+          "停止用了 $($t.ElapsedMilliseconds) ms"; $t.Restart()
+          pktmon etl2txt a.etl --out a.txt
+          "转换用了 $($t.ElapsedMilliseconds) ms"
+          (Get-Item a.etl, a.txt).Length
+          Get-Content a.txt | Select-String -Context 1,0 'ICMP6' | Out-String -Width 400
+          $b = [IO.File]::ReadAllBytes("$pwd\a.etl")
+          $hex = [Convert]::ToHexString($b)
+          "原始文件里的邻居请求：$(([regex]::Matches($hex, '8700....0000000020010DB8009900000000000000000020')).Count) 个"
   windows:
     strategy:
       fail-fast: false
@@ -45,12 +71,12 @@ jobs:
           for i in 1 2 3 4 5 6; do
             echo "== 第 $i 遍"
             cargo test --test win_wfp -- --nocapture 2>&1 | tr -d '\r' > out.txt || true
-            grep -E '^(失败|test result|没有抓到)|panicked|没有通过' out.txt || true
-            sed -n '/没有抓到/,/^\(通过\|失败\)/p' out.txt | head -40
+            grep -aE '^(失败|test result)|panicked|没有通过' out.txt || true
+            sed -n '/没有抓到/,/^\(通过\|失败\)/p' out.txt
             if [[ "$OLD" == true ]]; then
-              grep -q '1 项没有通过：全局断网时放行 IPv6 邻居发现' out.txt || bad=$((bad + 1))
+              grep -aq '1 项没有通过：全局断网时放行 IPv6 邻居发现' out.txt || bad=$((bad + 1))
             else
-              grep -q 'test result: ok' out.txt || bad=$((bad + 1))
+              grep -aq 'test result: ok' out.txt || bad=$((bad + 1))
             fi
           done
           echo "6 遍里和预期不一样的有 $bad 遍"
