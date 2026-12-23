@@ -118,9 +118,9 @@ fn solicits(who: &str, f: impl FnOnce()) -> bool {
     pktmon(&["etl2txt", &etl, "--out", &txt]);
     // 转出来的文字是 UTF-16
     let raw = std::fs::read(&txt).expect("读 pktmon 的输出");
-    let text = String::from_utf16_lossy(&raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>());
+    let text = String::from_utf16_lossy(&raw.as_chunks().0.iter().map(|b| u16::from_le_bytes(*b)).collect::<Vec<_>>());
     let seen: Vec<&str> = text.lines().filter(|l| l.contains("ICMP6")).collect();
-    let found = seen.iter().any(|l| l.contains(&format!("who has {who}")));
+    let found = seen.iter().any(|l| l.contains(&format!("who has {who},")));
     if !found {
         println!("没有抓到询问 {who} 的邻居请求，抓到的 ICMPv6：{seen:#?}");
     }
