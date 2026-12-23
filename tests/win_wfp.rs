@@ -213,6 +213,8 @@ fn real_rules_cut_and_allow() {
         fw.set_rules(Rules { apps: vec![CURL.into()], block_ipv6: true, ..Default::default() }).unwrap();
         c.check(curl_time() < Duration::from_secs(2), "受控应用的 IPv6 立即被拒绝");
         c.check(tcp(b6) == Tcp::Other && reachable(|| curl(&url_b)), "其他程序的 IPv6、受控应用的 IPv4 不受影响");
+        // 关掉「放行局域网」：它的网段里有组播，会把邻居请求一起放行，看不出专门放行邻居发现的规则在不在
+        policy.allow_lan = false;
         let mut rules = Rules { block_all: Some(policy), block_ipv6: true, ..Default::default() };
         fw.set_rules(rules.clone()).unwrap();
         c.check(tcp(b6) == Tcp::Denied, "开着全局断网时，本机的 IPv6 都被拒绝");
