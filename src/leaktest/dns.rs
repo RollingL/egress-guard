@@ -200,7 +200,7 @@ pub fn run(
             .iter()
             .map(|src| {
                 let agent = agent.clone();
-                (*src, s.spawn(move || if cancel() { Err(anyhow!("测试已取消")) } else { retrying(HTTP_ATTEMPTS, HTTP_RETRY_WITHIN, cancel, || src.run(&agent)) }))
+                (*src, s.spawn(move || if cancel() { Err(anyhow!("测试已取消")) } else { src.run(&agent, cancel) }))
             })
             .collect();
         let d = d.map(|j| j.join().unwrap_or_else(|_| Err(anyhow!("检测线程异常退出"))));
@@ -284,7 +284,7 @@ pub fn run(
     Ok(DnsReport { resolvers, client_subnets, egress, egress_info, queries: total, sources: statuses, lookup: lookup_status }.judged(judge))
 }
 
-/// 「一次 HTTP 请求」式的检测源每个最多试几次。每次 [`HttpSource::url`] 都换一个新的随机子域名。
+/// 「一次 HTTP 请求」式的检测源每个最多试几次。每次都换一个新的子域名（见 [`HttpSource::url`]）。
 ///
 /// 这些检测源本来就不稳：browserleaks 的权威 DNS 对一大半随机名字回答「不存在」，fastly 经常对不上号
 /// （回答 not found）；经过 TUN 模式的代理时，同时发出的连接里偶尔有一条被代理掐断
@@ -366,15 +366,17 @@ impl HttpSource {
         Self::ALL.into_iter().find(|x| x.name() == s)
     }
 
-    /// 本次请求的网址（含随机子域名）。
-    pub fn url(self) -> String {
+    /// 第 `n` 次（从 1 开始）请求的网址，每次都是新的子域名。`session` 是 40 个字符的随机会话名，
+    /// 只有 ipleak 用：几次重试共用一个会话，只换后面的序号（ipleak.net 的网页也是这样一次次问的）。
+    /// 解析器的查询过一会儿才记进会话，刚解析完就去问，回答可能还是空的；下一次就能看到前一次的了。
+    fn url(self, session: &str, n: u32) -> String {
         match self {
             // ip-api 的免费接口只有 HTTP；标签需要 32 个字符
             HttpSource::IpApi => format!("http://{}.edns.ip-api.com/json", random_label(32)),
             HttpSource::Every1Dns => format!("https://{}.map.help.every1dns.net/", random_label(32)),
             HttpSource::Fastly => format!("https://{}.u.fastly-analytics.com/debug_resolver", random_label(30)),
             HttpSource::Surfshark => format!("https://{}.ipv4.surfsharkdns.com/", random_label(13)),
-            HttpSource::IpLeak => format!("https://{}-1.ipleak.net/dnsdetection/", random_label(40)),
+            HttpSource::IpLeak => format!("https://{session}-{n}.ipleak.net/dnsdetection/"),
             HttpSource::BrowserLeaks => format!("https://{}.dns4.browserleaks.net/", random_label(12)),
         }
     }
@@ -410,9 +412,19 @@ impl HttpSource {
         out
     }
 
-    fn run(self, agent: &ureq::Agent) -> Result<Vec<IpAddr>> {
+    /// 查询，失败时自动再试（见 [`HTTP_ATTEMPTS`]）。
+    fn run(self, agent: &ureq::Agent, cancel: &(dyn Fn() -> bool + Sync)) -> Result<Vec<IpAddr>> {
+        let session = random_label(40);
+        let mut n = 0;
+        retrying(HTTP_ATTEMPTS, HTTP_RETRY_WITHIN, cancel, || {
+            n += 1;
+            self.fetch(agent, &self.url(&session, n))
+        })
+    }
+
+    fn fetch(self, agent: &ureq::Agent, url: &str) -> Result<Vec<IpAddr>> {
         let body = agent
-            .get(&self.url())
+            .get(url)
             .header("Accept", "application/json")
             .call()
             .map_err(|e| anyhow!("{e}"))?
@@ -956,9 +968,12 @@ mod tests {
         assert!(HttpSource::IpApi.parse(&j("[]")).is_empty());
         for s in HttpSource::ALL {
             assert_eq!(HttpSource::from_name(s.name()), Some(s));
-            let url = s.url();
+            let (url, next) = (s.url("abc", 1), s.url("abc", 2));
             assert!(url.starts_with("http") && url.is_ascii(), "{url}");
+            assert_ne!(url, next, "每次都是新的子域名");
         }
+        // 重试时沿用同一个会话
+        assert_eq!(HttpSource::IpLeak.url("abc", 2), "https://abc-2.ipleak.net/dnsdetection/");
         let l = random_label(40);
         assert_eq!(l.len(), 40);
         assert!(l.as_bytes()[0].is_ascii_lowercase());
