@@ -116,10 +116,13 @@ fn solicits(who: &str, f: impl FnOnce()) -> bool {
     pktmon(&["stop"]);
     pktmon(&["filter", "remove"]);
     pktmon(&["etl2txt", &etl, "--out", &txt]);
-    let text = String::from_utf8_lossy(&std::fs::read(&txt).expect("读 pktmon 的输出")).into_owned();
-    let found = text.contains(&format!("who has {who}"));
+    // 转出来的文字是 UTF-16
+    let raw = std::fs::read(&txt).expect("读 pktmon 的输出");
+    let text = String::from_utf16_lossy(&raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>());
+    let seen: Vec<&str> = text.lines().filter(|l| l.contains("ICMP6")).collect();
+    let found = seen.iter().any(|l| l.contains(&format!("who has {who}")));
     if !found {
-        println!("没有抓到询问 {who} 的邻居请求，抓到的 ICMPv6：\n{text}");
+        println!("没有抓到询问 {who} 的邻居请求，抓到的 ICMPv6：{seen:#?}");
     }
     let _ = (std::fs::remove_file(&etl), std::fs::remove_file(&txt));
     found
