@@ -2419,10 +2419,7 @@ impl App {
         let b = &mut self.draft.block_all;
         theme::section(ui, p, "始终放行");
         theme::card(ui, p, |ui| {
-            let mut fixed = vec![text::SELF_TITLE, "本机回环", "DHCP"];
-            if cfg!(target_os = "macos") {
-                fixed.push("IPv6 邻居发现");
-            }
+            let fixed = [text::SELF_TITLE, "本机回环", "DHCP", "IPv6 邻居发现"];
             theme::padded_label(ui, RichText::new(fixed.join("、")).color(p.label));
         });
 
