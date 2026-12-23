@@ -1,4 +1,4 @@
-//! 苹果风格的配色、样式和自绘控件（开关、卡片、分组行、图标等）。
+//! 「信号盘」风格的配色、样式和自绘控件（开关、卡片、分组行、图标等）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use eframe::egui::{
     Pos2, Rect, Response, RichText, Sense, Shape, Stroke, Theme, Ui, Vec2,
 };
 
-/// 一套配色（浅色或深色）。颜色取自苹果人机界面指南的系统色。
+/// 一套配色（浅色或深色）。
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
@@ -478,7 +478,7 @@ fn load_fonts(ctx: &egui::Context, regular_offset: f32, bold_offset: f32) {
     ctx.set_fonts(fonts);
 }
 
-/// 为浅色、深色两套主题设置苹果风格的样式；跟随系统切换。
+/// 为浅色、深色两套主题设置样式；跟随系统切换。
 pub fn apply_style(ctx: &egui::Context) {
     REDUCED_MOTION.store(!system_animations_enabled(), Ordering::Relaxed);
     let animation_time = if reduced_motion() { 0.0 } else { 0.14 };
@@ -701,7 +701,6 @@ pub fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool) -> Response {
     resp
 }
 
-/// 带悬停与按下反馈的填充按钮：悬停时颜色渐变，按下时略微收缩、变暗。
 /// 按钮的颜色：文字、底色、悬停时的底色、边框（没有边框为 None）。
 struct ButtonColors {
     text: Color32,
@@ -710,6 +709,7 @@ struct ButtonColors {
     border: Option<Color32>,
 }
 
+/// 带悬停与按下反馈的填充按钮：悬停时颜色渐变，按下时略微收缩、变暗。
 fn push_button(ui: &mut Ui, text: &str, font: FontId, colors: ButtonColors, enabled: bool) -> Response {
     let ButtonColors { text: text_color, fill, hover: hover_fill, border } = colors;
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, text_color);

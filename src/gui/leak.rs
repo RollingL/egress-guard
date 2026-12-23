@@ -518,7 +518,6 @@ impl App {
                             let e = m.egress.map(|i| format!("，当时出口 IP {i}")).unwrap_or_default();
                             format!("{}测试于 {at}{e}", if m.auto { "自动" } else { "" })
                         }
-                        _ if busy => "大约需要 10 秒".to_owned(),
                         _ => "大约需要 10 秒".to_owned(),
                     };
                     ui.label(RichText::new(sub).size(12.5).color(p.secondary));

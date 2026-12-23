@@ -143,7 +143,8 @@ impl LeakScheduler {
     }
 
     fn run(self) {
-        // 上一次的出口（不含代次：网络抖一下而出口没变时不必重测）
+        // 上一次的出口。不再是「放行」时清空，网络变化后重新检测期间也一样：
+        // 换了网络、出口没变时也要重测，DNS 可能跟着网络变了
         let mut last_key: Option<(IpAddr, Option<IpAddr>)> = None;
         // 网络变化后计划的那次测试；进入放行状态的时刻
         let mut change_at: Option<Instant> = None;

@@ -110,7 +110,7 @@ impl App {
         }
     }
 
-    /// 概览页「保护」里的一行。点了返回 true（跳到这一页）。
+    /// 「防泄露锁」页。
     pub(super) fn leak_lock_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.status.lock().unwrap().clone();
         theme::page_title(ui, p, "防泄露锁", "");

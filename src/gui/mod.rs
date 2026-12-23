@@ -1,4 +1,4 @@
-//! 图形界面（eframe/egui），苹果风格：侧边栏导航、大标题、分组圆角卡片、开关控件，
+//! 图形界面（eframe/egui），「信号盘」风格：侧边栏导航、大标题、分组圆角卡片、开关控件，
 //! 浅色/深色跟随系统。另有系统托盘（Windows）/ 菜单栏图标（macOS）。
 
 mod auto;
@@ -1098,15 +1098,16 @@ impl App {
             return;
         }
         match parse_net(&entry) {
-            Ok(_) if self.draft.whitelist.iter().any(|e| e == &entry) => {
+            // 按网段比较：`203.0.113.7` 和 `203.0.113.7/32` 是同一条
+            Ok(net) if self.draft.whitelist.iter().any(|e| parse_net(e).is_ok_and(|n| n == net)) => {
                 self.entry_error = Some("该条目已存在".into());
             }
-            Ok(_) => {
-                self.draft.whitelist.push(entry);
+            Ok(net) => {
+                self.draft.whitelist.push(crate::config::format_net(&net));
                 self.new_entry.clear();
                 self.entry_error = None;
             }
-            Err(e) => self.entry_error = Some(format!("{e}")),
+            Err(_) => self.entry_error = Some(format!("无法解析为 IP 或 CIDR：{entry}")),
         }
     }
 
