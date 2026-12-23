@@ -1,4 +1,4 @@
-name: 临时：Mac 上的两个疑点
+name: 临时：Mac 上被拦的连接多久失败
 
 # 只在这个分支上运行，随后删除
 on:
@@ -15,31 +15,25 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 8
     steps:
-      - name: ipleak：会话名带字母和全是数字
-        run: |
-          sw_vers; uname -a
-          scutil --dns | grep nameserver | sort -u
-          name() { python3 -c "import random,string,sys; print(''.join(random.choice(getattr(string, sys.argv[1])) for _ in range(40)))" "$1"; }
-          for kind in ascii_lowercase digits; do
-            for i in 1 2 3 4 5; do
-              (echo "$kind $(curl -sS -m 10 "https://$(name $kind)-1.ipleak.net/dnsdetection/" | tr -d ' \n')") &
-            done
-            wait
-          done
       - name: 被拦的连接多久失败
         run: |
+          set +e
+          sw_vers | tail -2
           NIC=$(route -n get default | awk '/interface:/{print $2}')
-          ifconfig "$NIC" | head -3
+          ifconfig "$NIC" | head -2
           sudo pfctl -E 2>&1 | tail -1
+          cksum() { sudo pfctl -s info 2>/dev/null | awk '/proto-cksum/{print $2}'; }
+          load() { sudo pfctl -a com.apple/egtest -f - 2>&1 | grep -v 'ALTQ\|flushing\|present in the main\|^$\|See /etc'; }
           try() {
-            echo "$1" | sudo pfctl -q -a com.apple/egtest -f - 2>/dev/null
-            local before after out
-            before=$(sudo pfctl -s info 2>/dev/null | awk '/proto-cksum/{print $2}')
-            for i in 1 2; do
-              out="$out $(curl -4 -s -o /dev/null -m 6 -w '%{exitcode}/%{time_total}秒' https://1.0.0.1)"
+            printf '%s\n' "$1" | load
+            local before after out=""
+            before=$(cksum)
+            for _ in 1 2; do
+              out="$out $(curl -4 -s -o /dev/null -m 5 -w '%{exitcode}/%{time_total}秒' https://1.0.0.1)"
             done
-            after=$(sudo pfctl -s info 2>/dev/null | awk '/proto-cksum/{print $2}')
-            echo "$1 ：$out ；proto-cksum ${before} → ${after}"
+            after=$(cksum)
+            echo "$1"
+            echo "    curl：$out；校验和不对的计数 ${before} → ${after}"
           }
           all() {
             try "block return out quick on $NIC inet from any to 1.0.0.1"
@@ -48,9 +42,32 @@ jobs:
             try "block return-icmp out quick on $NIC inet proto tcp from any to 1.0.0.1 flags S/SA"
           }
           echo "== 原样"; all
-          sudo pfctl -s info 2>/dev/null | tail -22
-          echo "== 关掉网卡的发送校验和卸载"
-          sudo ifconfig "$NIC" -txcsum; ifconfig "$NIC" | head -2; all
-          sudo ifconfig "$NIC" txcsum
           echo "== 不加规则"; sudo pfctl -a com.apple/egtest -F all 2>/dev/null
           curl -4 -s -o /dev/null -m 6 -w '%{exitcode}/%{time_total}秒\n' https://1.0.0.1
+          # 已经连上的连接：装上规则后再发数据，多久发现断了
+          cat > held.py <<'PY'
+          import socket, subprocess, sys, time
+          nic, rule = sys.argv[1:3]
+          s = socket.create_connection(("1.0.0.1", 443), 5)
+          subprocess.run(["sudo", "pfctl", "-a", "com.apple/egtest", "-f", "-"], input=rule + "\n", text=True, capture_output=True)
+          subprocess.run(["sudo", "pfctl", "-k", "0.0.0.0/0", "-k", "1.0.0.1"], capture_output=True)
+          s.settimeout(8)
+          t = time.time()
+          try:
+              for _ in range(8):
+                  s.send(b"x")
+                  time.sleep(1)
+              r = "8 秒内没有断"
+          except OSError as e:
+              r = repr(e)
+          print("   ", rule, "：", r, f"{time.time() - t:.1f} 秒")
+          PY
+          echo "== 已经连上的连接"
+          python3 held.py "$NIC" "block return out quick on $NIC inet from any to 1.0.0.1"
+          python3 held.py "$NIC" "block return-icmp out quick on $NIC inet proto tcp from any to 1.0.0.1"
+          echo "== 关掉网卡的发送校验和卸载"
+          sudo ifconfig "$NIC" -txcsum; ifconfig "$NIC" | head -2; sleep 3; all
+          python3 held.py "$NIC" "block return out quick on $NIC inet from any to 1.0.0.1"
+          sudo ifconfig "$NIC" txcsum
+          sudo pfctl -a com.apple/egtest -F all 2>/dev/null
+          exit 0
