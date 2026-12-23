@@ -46,6 +46,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # 装上真实的 WFP 规则，看连接是不是真的断了、该放行的是不是还通（不到一分钟，期间一直放行 GitHub 的运行器）
+      - name: 真实切断测试（按应用断网、全局断网、防泄露锁、IPv6）
+        timeout-minutes: 10
+        env:
+          EGRESS_GUARD_WFP_TEST: 1
+        run: cargo test --test win_wfp -- --nocapture
       - run: cargo build --release
       # C 运行库静态链接（.cargo/config.toml）：程序不能依赖 VCRUNTIME140.dll，干净的 Windows 上没有它。
       # 这台虚拟机装着 Visual Studio，运行一下看不出来，只能查程序导入的 DLL
