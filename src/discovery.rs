@@ -194,8 +194,14 @@ pub fn is_browser(norm: &str) -> bool {
 
 /// 识别到、等待用户确认的浏览器：确认前不阻断，它启动的程序也不识别。
 /// 所属受控应用本身就是浏览器时（用户明确要阻断浏览器）不需要确认。
+/// `roots` 只传还在配置里的（见 [`active_roots`]）：以前受控、现在已经移除的浏览器启动过它，不算用户要阻断它。
 fn needs_confirm(key: &str, roots: &Roots, learned: &Learned) -> bool {
     is_browser(key) && !learned.confirmed.contains(key) && !roots.iter().any(|r| is_browser(r))
+}
+
+/// 记录里的所属受控应用中，现在还在配置里的那些（`apps`：配置里的受控应用，规范路径）。
+fn active_roots(roots: &Roots, apps: &HashSet<String>) -> Roots {
+    roots.iter().filter(|r| apps.contains(*r)).cloned().collect()
 }
 
 /// 目标本身就是受控应用（而不是识别出来的关联程序）。
@@ -537,6 +543,9 @@ pub struct Learned {
 
 const CONFIRMED_PREFIX: &str = "#confirmed\t";
 
+/// 子进程记录超过这么多条时，启动时清掉文件已经不在了的（见 [`Learned::prune`]）。
+const PRUNE_ABOVE: usize = 200;
+
 impl Learned {
     pub fn load(file: Option<PathBuf>) -> Self {
         let mut me =
@@ -591,6 +600,22 @@ impl Learned {
             if let Some(f) = &self.file {
                 log::info!("已读取子进程记录 {}", f.display());
             }
+        }
+    }
+
+    /// 记录太多时去掉文件已经不在了的。有的程序每次更新、每次启动都换目录（`app-1.2.3\`、临时目录），
+    /// 旧路径只增不减，Windows 上每一条都要隔几秒查一次文件有没有出现。去掉的以后再运行时会重新识别。
+    /// 一时读不到的留着（见 [`crate::file_gone`]），用户确认过的浏览器（`confirmed`）不动。
+    fn prune(&mut self) {
+        let before = self.map.len();
+        if before <= PRUNE_ABOVE {
+            return;
+        }
+        self.map.retain(|_, (p, _)| !crate::file_gone(p));
+        let gone = before - self.map.len();
+        if gone > 0 {
+            self.dirty = true;
+            log::info!("子进程记录有 {before} 条，去掉文件已经不在了的 {gone} 条");
         }
     }
 
@@ -767,34 +792,40 @@ fn scan_app_dirs(roots: Vec<(PathBuf, Roots)>) -> Vec<(PathBuf, Roots)> {
 /// 被忽略的、所属应用都已不在配置中的记录不计入。
 fn targets(s: &WatchSettings, learned: &Learned, dir_exes: &[(PathBuf, Roots)]) -> HashMap<String, Roots> {
     let excluded: HashSet<String> = s.exclude.iter().map(|p| normalize_path(p)).collect();
-    let apps: HashSet<String> = s.apps.iter().map(|p| normalize_path(p)).collect();
+    let apps = configured(s);
     let mut t: HashMap<String, Roots> = HashMap::new();
     for k in &apps {
         t.entry(k.clone()).or_default().insert(k.clone());
     }
-    let mut add = |k: &String, roots: &Roots| {
-        let active: Roots = roots.iter().filter(|r| apps.contains(*r)).cloned().collect();
+    let mut add = |k: &String, active: Roots| {
         if !active.is_empty() && !excluded.contains(k) {
             t.entry(k.clone()).or_default().extend(active);
         }
     };
     if s.mode == ChildMode::Tree {
         for (k, _, roots) in learned.iter() {
-            if !needs_confirm(k, roots, learned) {
-                add(k, roots);
+            let active = active_roots(roots, &apps);
+            if !needs_confirm(k, &active, learned) {
+                add(k, active);
             }
         }
     }
     for (p, roots) in dir_exes {
-        add(&normalize_path(p), roots);
+        add(&normalize_path(p), active_roots(roots, &apps));
     }
     t
+}
+
+/// 配置里的受控应用（规范路径）。
+fn configured(s: &WatchSettings) -> HashSet<String> {
+    s.apps.iter().map(|p| normalize_path(p)).collect()
 }
 
 /// 汇总需要额外阻断的程序（去掉已配置的和被忽略的）和等待确认的浏览器。
 fn collect(s: &WatchSettings, learned: &Learned, dir_exes: &[(PathBuf, Roots)]) -> Found {
     let t = targets(s, learned, dir_exes);
-    let mut seen: HashSet<String> = s.apps.iter().map(|p| normalize_path(p)).collect();
+    let configured = configured(s);
+    let mut seen = configured.clone();
     let mut extra = Vec::new();
     for (k, p, _) in learned.iter() {
         if t.contains_key(k) && seen.insert(k.clone()) {
@@ -811,7 +842,7 @@ fn collect(s: &WatchSettings, learned: &Learned, dir_exes: &[(PathBuf, Roots)]) 
     if s.mode == ChildMode::Tree {
         let excluded: HashSet<String> = s.exclude.iter().map(|p| normalize_path(p)).collect();
         for (k, p, roots) in learned.iter() {
-            if seen.contains(k) || excluded.contains(k) || !needs_confirm(k, roots, learned) {
+            if seen.contains(k) || excluded.contains(k) || !needs_confirm(k, &active_roots(roots, &configured), learned) {
                 continue;
             }
             let apps: Vec<PathBuf> = s.apps.iter().filter(|a| roots.contains(&normalize_path(a))).cloned().collect();
@@ -870,7 +901,7 @@ fn learn_children(
             if learned.add(Path::new(&p.path), root) {
                 if known {
                     log::info!("{} 也由 {root} 启动，记下这个来源 (PID {})", p.path, p.pid);
-                } else if learned.map.get(&norm).is_some_and(|(_, r)| needs_confirm(&norm, r, learned)) {
+                } else if learned.map.get(&norm).is_some_and(|(_, r)| needs_confirm(&norm, &active_roots(r, &configured(s)), learned)) {
                     log::warn!("受控应用 {root} 启动了浏览器，等待确认是否阻断: {} (PID {})", p.path, p.pid);
                 } else {
                     log::warn!("识别到受控应用的子进程，加入阻断: {} (PID {})", p.path, p.pid);
@@ -889,6 +920,8 @@ fn run(
     tx: Sender<Event>,
 ) {
     let mut learned = Learned::load(learned_file);
+    // 查文件在不在可能要等（网络盘），所以放在这个线程里，不放在引擎启动时（initial_extra）
+    learned.prune();
     let mut recent = Tainted::default();
     let mut dir_exes: Vec<(PathBuf, Roots)> = Vec::new();
     // 目录结果对应的设置版本、上一轮核对完成的时刻、正在分批进行的这一轮核对
@@ -1232,6 +1265,32 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// 记录很多时启动时去掉文件已经不在了的；不多时原样留着；用户确认过的浏览器一直留着。
+    #[test]
+    fn long_learned_list_drops_missing_files() {
+        let dir = std::env::temp_dir().join(format!("egress-guard-learned-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (f, kept) = (dir.join("learned.txt"), dir.join("kept.exe"));
+        std::fs::write(&kept, b"x").unwrap();
+        let mut l = Learned::load(Some(f.clone()));
+        l.add(&kept, "root");
+        l.confirm(Path::new(r"C:\Browsers\chrome.exe"));
+        for i in 1..PRUNE_ABOVE {
+            l.add(&dir.join(format!("app-{i}/helper.exe")), "root");
+        }
+        l.prune();
+        assert_eq!(l.iter().count(), PRUNE_ABOVE, "不多时不清理");
+        l.add(&dir.join("app-new/helper.exe"), "root");
+        l.prune();
+        l.flush();
+        let l2 = Learned::load(Some(f));
+        for l in [&l, &l2] {
+            assert_eq!(l.iter().map(|(_, p, _)| p.clone()).collect::<Vec<_>>(), std::slice::from_ref(&kept));
+            assert_eq!(l.confirmed.len(), 1);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 写文件失败（这里是目录还不存在）：改动留着，下一轮再写，而不是丢掉。
     #[test]
     fn failed_learned_save_is_retried() {
@@ -1402,6 +1461,36 @@ mod tests {
         assert!(found.pending.is_empty());
         assert_eq!(found.extra.len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 以前受控的浏览器启动过另一个浏览器；它从配置里移除以后，别的受控应用再启动那个浏览器，
+    /// 照样要先确认，不能因为记录里还留着已移除的浏览器就直接阻断。
+    #[test]
+    fn removed_browser_does_not_confirm_for_other_apps() {
+        let sys = vec![normalize(r"C:\Windows")];
+        let edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+        let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        let foo = r"C:\Apps\Foo\foo.exe";
+        let settings = |apps: &[&str]| WatchSettings {
+            apps: apps.iter().map(PathBuf::from).collect(),
+            mode: ChildMode::Tree,
+            ..Default::default()
+        };
+        // Edge 受控时启动了 Chrome：用户明确要阻断浏览器，直接一并阻断
+        let mut l = Learned::load(None);
+        let s = settings(&[edge]);
+        learn_children(&s, &mut l, &[], &[p(10, 1, 1, edge), p(11, 10, 2, chrome)], &sys, &mut Tainted::default());
+        assert_eq!(collect(&s, &l, &[]).extra.len(), 1);
+        // 换成别的受控应用：Chrome 不再阻断，也没有待确认的
+        let s = settings(&[foo]);
+        assert_eq!(collect(&s, &l, &[]), Found::default());
+        // 它也启动了 Chrome：先待确认，不阻断
+        learn_children(&s, &mut l, &[], &[p(20, 1, 3, foo), p(21, 20, 4, chrome)], &sys, &mut Tainted::default());
+        let found = collect(&s, &l, &[]);
+        assert!(found.extra.is_empty(), "没有确认就阻断了 {:?}", found.extra);
+        assert_eq!(found.pending, vec![PendingChild { path: chrome.into(), apps: vec![foo.into()] }]);
+        // Edge 加回来：又不用确认了
+        assert_eq!(collect(&settings(&[edge, foo]), &l, &[]).extra.len(), 1);
     }
 
     /// macOS：受控应用是整个 .app 包时不扫描（网络扩展已按前缀覆盖整个包），是包里的单个程序时扫描整个包。
