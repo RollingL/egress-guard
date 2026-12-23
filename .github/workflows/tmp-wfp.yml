@@ -20,15 +20,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --no-run
-      - name: 开机自启任务
-        run: "cargo test --lib win:: -- --nocapture"
-      - name: 真实切断测试
-        timeout-minutes: 10
+      - run: cargo test --test win_wfp --no-run
+      - name: 旧规则（应该只有邻居发现一项失败）
+        timeout-minutes: 5
+        env:
+          EGRESS_GUARD_WFP_TEST: 1
+          EG_NO_NDP: 1
+        run: cargo test --test win_wfp -- --nocapture
+        continue-on-error: true
+      - name: 新规则（应该全部通过）
+        timeout-minutes: 5
         env:
           EGRESS_GUARD_WFP_TEST: 1
         run: cargo test --test win_wfp -- --nocapture
-      - name: 实验：邻居发现、重复的条件
-        if: always()
-        timeout-minutes: 10
-        run: cargo run --example tmp_ndp
