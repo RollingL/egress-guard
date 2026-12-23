@@ -15,60 +15,50 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 8
     steps:
-      - name: 被拦的连接多久失败
+      - name: ICMP 为什么不起作用
         run: |
           set +e
           sw_vers | tail -2
           NIC=$(route -n get default | awk '/interface:/{print $2}')
-          ifconfig "$NIC" | head -2
+          ifconfig "$NIC"
+          sysctl net.inet.tcp.icmp_may_rst net.inet.icmp.icmplim net.link.generic.system.hwcksum_tx net.link.generic.system.hwcksum_rx
           sudo pfctl -E 2>&1 | tail -1
-          # 给网卡加一个临时的 IPv6 地址和默认路由（下一跳不存在），好让 IPv6 连接交给这块网卡
-          sudo ifconfig "$NIC" inet6 2001:db8:99::2 prefixlen 64 alias
-          sudo route -n add -inet6 default 2001:db8:99::1
-          sleep 3
           cat > try.py <<'PY'
           import socket, subprocess, sys, time
           nic = sys.argv[1]
+          sh = lambda c: subprocess.run(c, shell=True, text=True, capture_output=True).stdout
           def pf(rules):
               r = subprocess.run(["sudo", "pfctl", "-a", "com.apple/egtest", "-f", "-"], input="".join(x + "\n" for x in rules), text=True, capture_output=True)
               if r.returncode: print("装规则失败", r.stderr)
-          def cksum():
-              out = subprocess.run(["sudo", "pfctl", "-s", "info"], text=True, capture_output=True).stdout
-              return next(int(l.split()[1]) for l in out.splitlines() if "proto-cksum" in l)
-          def connect(addr):
+          def connect(addr, bind=None):
               t = time.time()
               try:
-                  socket.create_connection(addr, 5).close(); r = "连上了"
+                  socket.create_connection(addr, 3, bind).close(); r = "连上了"
               except OSError as e: r = repr(e)
               return f"{r} {time.time() - t:.2f} 秒"
-          def held(rules):
-              pf([])
-              s = socket.create_connection(("1.0.0.1", 443), 5)
-              pf(rules)
-              subprocess.run(["sudo", "pfctl", "-k", "0.0.0.0/0", "-k", "1.0.0.1"], capture_output=True)
-              t = time.time()
-              try:
-                  while time.time() - t < 8:
-                      s.send(b"x"); time.sleep(0.5)
-                  r = "一直没有断"
-              except OSError as e: r = repr(e)
-              return f"{r} {time.time() - t:.1f} 秒"
-          v4, v6 = ("1.0.0.1", 443), ("2001:4860:4860::8888", 443)
-          rst4 = f"block return out quick on {nic} inet from any to 1.0.0.1"
-          icmp4 = f"block return-icmp out quick on {nic} proto tcp from any to 1.0.0.1 flags S/SA"
-          rst6 = f"block return out quick on {nic} inet6 from any to 2001:4860::/32"
-          icmp6 = f"block return-icmp out quick on {nic} proto tcp from any to 2001:4860::/32 flags S/SA"
-          print("不加规则：", connect(v4), "；IPv6", connect(v6))
-          for name, addr, rules in (("现在的规则 IPv4", v4, [rst4]), ("加一条 ICMP IPv4", v4, [icmp4, rst4]),
-                                    ("现在的规则 IPv6", v6, [rst6]), ("加一条 ICMP IPv6", v6, [icmp6, rst6])):
-              pf(rules); a = cksum()
-              print(name, "：", connect(addr), "；", connect(addr), "；校验和不对", cksum() - a, "次")
-          pf([f"block return-icmp out quick on {nic} proto tcp all flags S/SA"])
-          print(subprocess.run(["sudo", "pfctl", "-a", "com.apple/egtest", "-s", "rules"], text=True, capture_output=True).stdout.strip())
-          pf([])
-          print("已经连上的连接，现在的规则：", held([rst4]))
-          print("已经连上的连接，加一条 ICMP：", held([icmp4, rst4]))
-          print("已经连上的连接，全部回 ICMP：", held([icmp4.replace(" flags S/SA", "")]))
+          icmp = lambda: sh("netstat -s -p icmp")
+          v4 = ("1.0.0.1", 443)
+          for rule in ("return-icmp(port-unr)", "return-icmp(filter-prohib)", "return-icmp(host-unr)", "return-icmp(proto-unr)", "return"):
+              pf([f"block {rule} out quick on {nic} inet proto tcp from any to 1.0.0.1"])
+              caps = [subprocess.Popen(["sudo", "tcpdump", "-n", "-l", "-vv", "-i", i, "icmp or (tcp and host 1.0.0.1)"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) for i in ("lo0", nic)]
+              time.sleep(1.5)
+              a = icmp().splitlines()
+              r = connect(v4)
+              time.sleep(0.5)
+              b = icmp().splitlines()
+              sh("sudo pkill -INT tcpdump")
+              print("====", rule, "：", r)
+              for c, i in zip(caps, ("lo0", nic)):
+                  for l in c.communicate()[0].splitlines()[:6]: print("  ", i, l[:230])
+              for x, y in zip(a, b):
+                  if x != y: print("   计数", x.strip(), "→", y.strip())
+          # UDP：block return 回的是 ICMP
+          pf([f"block return out quick on {nic} inet from any to 1.0.0.1"])
+          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("1.0.0.1", 53)); s.settimeout(3); t = time.time()
+          try:
+              s.send(b"x"); s.recv(10); r = "收到了"
+          except OSError as e: r = repr(e)
+          print("UDP：", r, f"{time.time() - t:.2f} 秒")
           pf([])
           PY
           python3 try.py "$NIC"
