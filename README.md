@@ -19,9 +19,11 @@ Windows 版提供两个程序：
 
 | 浅色 | 深色 |
 | --- | --- |
-| ![概览（浅色）](docs/overview-light.png) | ![概览（深色）](docs/overview-dark.png) |
-| ![白名单](docs/whitelist-light.png) | ![设置（深色）](docs/settings-dark.png) |
-| ![受控应用与自动识别](docs/apps-light.png) | ![全局断网（深色）](docs/network-dark.png) |
+| ![Windows 概览：已放行](docs/overview-light.png) | ![macOS 概览：已放行](docs/macos-allowed-dark.png) |
+| ![全局断网](docs/macos-network-light.png) | ![出口 IP 白名单](docs/whitelist-dark.png) |
+| ![受控应用与自动识别](docs/macos-apps-connected-light.png) | ![设置](docs/settings-dark.png) |
+
+截图来自 GitHub Actions 的 Windows 和 macOS 虚拟机。
 
 界面是一块「信号盘」：左侧边栏用单色图标，只有「概览」前有一盏灯表示整体状态——绿色放行，红色阻断，琥珀色需要处理（如检测失败、规则没生效），灰色检测中；哪一项出了问题列在概览页。浅色/深色可在 **设置 → 外观** 中切换（默认跟随系统）。概览页用一条"出口通路"（本机 ─ 白名单闸门 ─ 互联网）显示当前是放行还是阻断，下面是读数：检测间隔、上次检测、IPv6 出口、拦截引擎、VPN 守护、DNS / WebRTC。点窗口的 × 会隐藏到托盘，右键托盘图标可以退出程序。动效保持克制（导航选中项滑动、页面淡入、按钮悬停与按下、状态切换），Windows 关闭了"动画效果"时不播放。
 
@@ -81,7 +83,7 @@ Windows 版提供两个程序：
 
 <p>
   <img src="docs/leaktest-windows-light.png" width="49%" alt="Windows 泄露测试页：解析器与出口属于同一网络，未发现泄露">
-  <img src="docs/leaktest-macos-dark.png" width="49%" alt="macOS 泄露测试页（深色）：发现白名单以外的解析器和 WebRTC 公网 IP">
+  <img src="docs/leaktest-macos-light.png" width="49%" alt="macOS 泄露测试页：自动测试、可信解析器和检测源的设置">
 </p>
 
 以上截图来自 GitHub Actions：Windows 虚拟机的解析器与出口同属 AS8075，判为未泄露；macOS 虚拟机用的是 Google 公共 DNS，且 STUN 看到的公网 IP 与出口 IP 不同，所以判为泄露。
@@ -260,11 +262,11 @@ macOS 版与 Windows 版共用同一套检测、决策逻辑和界面（侧边�
 
 <p>
   <img src="docs/macos-blocked-light.png" width="49%" alt="macOS 概览：出口 IP 不在白名单，全部网络已阻断">
-  <img src="docs/macos-allowed-dark.png" width="49%" alt="macOS 概览（深色）：出口 IP 命中白名单，已放行">
+  <img src="docs/macos-setup-light.png" width="49%" alt="首次打开：安装后台服务">
 </p>
 <p>
-  <img src="docs/macos-network-light.png" width="49%" alt="macOS 全局断网设置页">
-  <img src="docs/macos-setup-light.png" width="49%" alt="首次打开：安装后台服务">
+  <img src="docs/macos-leaklock-light.png" width="49%" alt="macOS 防泄露锁：物理网卡已锁住">
+  <img src="docs/macos-pfrules-light.png" width="49%" alt="macOS pf 规则页：检查结果和防泄露锁的规则">
 </p>
 
 以上截图来自 GitHub Actions 的 macOS 虚拟机，CI 每次都会真实安装后台服务并验证断网与恢复。菜单栏图标：<img src="docs/macos-menubar.png" height="22" alt="菜单栏中的红色盾牌图标">
