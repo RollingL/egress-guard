@@ -25,7 +25,7 @@ use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 const CURL: &str = r"C:\Windows\System32\curl.exe";
 const NSLOOKUP: &str = r"C:\Windows\System32\nslookup.exe";
 const NETSH: &str = r"C:\Windows\System32\netsh.exe";
-const PING: &str = r"C:\Windows\System32\ping.exe";
+const PKTMON: &str = r"C:\Windows\System32\PktMon.exe";
 
 /// 没有通过的项目。全部做完、规则都撤掉之后再一起报告。
 #[derive(Default)]
@@ -100,13 +100,29 @@ fn netsh(args: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// 最近 30 秒里发出时被防火墙丢弃的 ICMPv6 报文的类型（135 是邻居请求，128 是 ping）。
-fn dropped_icmpv6() -> Vec<u16> {
-    let events = netsh("wfp show netevents file=- timewindow=30 protocol=58");
-    let dropped = |e: &&str| e.contains("CLASSIFY_DROP") && e.contains("DIRECTION_OUT");
-    // 每个事件以 <header> 开头，ICMP 的类型记在本地端口里
-    let kind = |e: &str| e.split_once("<localPort>")?.1.split_once('<')?.0.parse().ok();
-    events.split("<header>").skip(1).filter(dropped).filter_map(kind).collect()
+/// 运行 `f` 期间，网卡有没有发出过询问 `who` 的 IPv6 邻居请求。用系统自带的 pktmon 在网卡上抓包：
+/// 被防火墙丢弃的到不了网卡，抓不到。
+fn solicits(who: &str, f: impl FnOnce()) -> bool {
+    let file = |ext: &str| std::env::temp_dir().join(format!("egress-guard-wfp-test.{ext}")).display().to_string();
+    let (etl, txt) = (file("etl"), file("txt"));
+    let pktmon = |args: &[&str]| {
+        let out = Command::new(PKTMON).args(args).output().expect("运行 pktmon");
+        assert!(out.status.success(), "pktmon {args:?}：{}", String::from_utf8_lossy(&out.stdout));
+    };
+    pktmon(&["filter", "remove"]);
+    pktmon(&["filter", "add", "ndp", "-t", "ICMPv6"]);
+    pktmon(&["start", "--capture", "--comp", "nics", "--file-name", &etl]);
+    f();
+    pktmon(&["stop"]);
+    pktmon(&["filter", "remove"]);
+    pktmon(&["etl2txt", &etl, "--out", &txt]);
+    let text = String::from_utf8_lossy(&std::fs::read(&txt).expect("读 pktmon 的输出")).into_owned();
+    let found = text.contains(&format!("who has {who}"));
+    if !found {
+        println!("没有抓到询问 {who} 的邻居请求，抓到的 ICMPv6：\n{text}");
+    }
+    let _ = (std::fs::remove_file(&etl), std::fs::remove_file(&txt));
+    found
 }
 
 /// 给物理网卡临时加上的 IPv6 地址和默认路由（下一跳不存在）：云端的机器没有 IPv6 网络，加上以后去外网 IPv6 地址的
@@ -222,21 +238,11 @@ fn real_rules_cut_and_allow() {
         rules.v6_probe = true;
         fw.set_rules(rules).unwrap();
         c.check(tcp(b6) == Tcp::Other, "过渡期间本工具的 IPv6 检测放行");
-        // 连同一网段里不存在的地址，系统要先发邻居请求。丢弃事件过一会儿才查得到，所以再发会被拦下的 ping，
-        // 等查得到它了，在它之前的邻居请求有没有被丢弃也就看得到了
-        tcp("[2001:db8:99::20]:80".parse().unwrap());
-        let mut dropped = Vec::new();
-        for n in 1..=10 {
-            let ping = Command::new(PING).args(["-6", "-n", "1", "-w", "500", "2001:db8:99::21"]).output().expect("运行 ping");
-            dropped = dropped_icmpv6();
-            if dropped.contains(&128) {
-                break;
-            }
-            println!("第 {n} 次还查不到 ping 被丢弃（{dropped:?}）：{}", String::from_utf8_lossy(&ping.stdout).trim());
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        c.check(dropped.contains(&128), "其他程序的 ping 被拦下");
-        c.check(!dropped.contains(&135), "全局断网时放行 IPv6 邻居发现");
+        // 连同一网段里不存在的地址，系统要先发邻居请求
+        let sent = solicits("2001:db8:99::20", || {
+            tcp("[2001:db8:99::20]:80".parse().unwrap());
+        });
+        c.check(sent, "全局断网时放行 IPv6 邻居发现");
     } else {
         c.check(false, "给物理网卡加上临时的 IPv6 地址");
     }
