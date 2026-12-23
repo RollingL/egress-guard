@@ -1,0 +1,37 @@
+name: 临时：真实 WFP 测试连跑
+
+# 只在这个分支上运行，随后删除
+on:
+  push:
+    branches: [claude/project-thread-pmx23u]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --test win_wfp --no-run
+      - name: 连跑 6 遍
+        shell: bash
+        env:
+          EGRESS_GUARD_WFP_TEST: 1
+        run: |
+          bad=0
+          for i in 1 2 3 4 5 6; do
+            echo "== 第 $i 遍"
+            cargo test --test win_wfp -- --nocapture 2>&1 | tr -d '\r' > out.txt || true
+            grep -E '^(失败|第 |test result)|还查不到|failure|failed\.|unreachable|timed out|panicked' out.txt || true
+            grep -q 'test result: ok' out.txt || bad=$((bad + 1))
+          done
+          echo "6 遍里失败 $bad 遍"
+          [[ "$bad" == 0 ]]
