@@ -1,0 +1,29 @@
+name: 临时：DNS 检测源探查
+
+# 只在这个分支上运行，随后删除
+on:
+  push:
+    branches: [claude/project-thread-pmx23u]
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
+    steps:
+      - name: 同一个名字、换序号各问几次
+        shell: bash
+        run: |
+          r() { head -c 4000 /dev/urandom | LC_ALL=C tr -dc 'a-z0-9' | head -c "$1"; }
+          ask() { curl -s -m 10 -w ' [DNS %{time_namelookup} 共 %{time_total}]' "$1" | tr -d '\n' | sed 's/  */ /g' | cut -c1-420; echo; }
+          for n in 1 2 3 4 5 6; do
+            s="k$(r 39)"
+            for k in 1 2 3; do printf 'ipleak 会话%s 第%s次 ' "$n" "$k"; ask "https://${s}-${k}.ipleak.net/dnsdetection/"; done
+          done
+          for n in 1 2 3 4 5 6; do
+            h="b$(r 29).u.fastly-analytics.com"
+            for k in 1 2 3; do printf 'fastly 名字%s 第%s次 ' "$n" "$k"; ask "https://$h/debug_resolver"; done
+          done
