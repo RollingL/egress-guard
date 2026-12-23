@@ -9,7 +9,14 @@ name: 发布
 on:
   push:
     branches: [main]
+  # GitHub 的 Apple 芯片机器排不上队时，手动运行并改用 Intel 的（见 ci.yml）；两种机器打的都是通用安装包
   workflow_dispatch:
+    inputs:
+      macos:
+        description: macOS 安装包用哪种机器打包
+        type: choice
+        options: [macos-latest, macos-26-intel]
+        default: macos-latest
 
 concurrency:
   group: release
@@ -99,6 +106,8 @@ jobs:
     needs: check
     if: needs.check.outputs.release == 'true' && needs.check.outputs.tested != 'true'
     uses: ./.github/workflows/ci.yml
+    with:
+      macos: ${{ inputs.macos || 'macos-latest' }}
 
   windows:
     name: Windows 安装包
@@ -163,13 +172,13 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.release == 'true' &&
       (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && needs.check.outputs.tested == 'true')) }}
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos || 'macos-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-apple-darwin
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: 打包 .app（通用二进制）
         run: |

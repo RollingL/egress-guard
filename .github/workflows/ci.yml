@@ -4,9 +4,21 @@ on:
   push:
     branches: [main]
   pull_request:
+  # 手动运行时可以选 macOS 作业用哪种机器：GitHub 的 Apple 芯片机器不够用时，排队 15 分钟还没排上，
+  # 作业就被取消（The job was not acquired by Runner），这时改用 Intel 的
   workflow_dispatch:
+    inputs:
+      macos:
+        description: macOS 作业用哪种机器
+        type: choice
+        options: [macos-latest, macos-26-intel]
+        default: macos-latest
   # 发布工作流在打包前调用一次，保证发布的提交本身通过了全部测试
   workflow_call:
+    inputs:
+      macos:
+        type: string
+        default: macos-latest
 
 concurrency:
   # 被发布工作流调用时 github.workflow 是「发布」，不会与 main 上的 CI 互相取消
@@ -308,14 +320,14 @@ jobs:
 
   macos:
     name: macOS 构建与端到端测试
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos || 'macos-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: x86_64-apple-darwin
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
