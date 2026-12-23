@@ -22,7 +22,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --no-run
       - name: 开机自启任务
-        run: cargo test --lib win:: -- --nocapture
+        run: "cargo test --lib win:: -- --nocapture"
       - name: 真实切断测试
         timeout-minutes: 10
         env:
