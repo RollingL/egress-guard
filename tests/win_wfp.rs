@@ -25,6 +25,7 @@ use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 const CURL: &str = r"C:\Windows\System32\curl.exe";
 const NSLOOKUP: &str = r"C:\Windows\System32\nslookup.exe";
 const NETSH: &str = r"C:\Windows\System32\netsh.exe";
+const PING: &str = r"C:\Windows\System32\ping.exe";
 
 /// 没有通过的项目。全部做完、规则都撤掉之后再一起报告。
 #[derive(Default)]
@@ -97,6 +98,15 @@ fn runner() -> Vec<PathBuf> {
 fn netsh(args: &str) -> String {
     let out = Command::new(NETSH).args(args.split(' ')).output().expect("运行 netsh");
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// 最近 15 秒里发出时被防火墙丢弃的 ICMPv6 报文的类型（135 是邻居请求，128 是 ping）。
+fn dropped_icmpv6() -> Vec<u16> {
+    let events = netsh("wfp show netevents file=- timewindow=15 protocol=58");
+    let dropped = |e: &&str| e.contains("CLASSIFY_DROP") && e.contains("DIRECTION_OUT");
+    // 每个事件以 <header> 开头，ICMP 的类型记在本地端口里
+    let kind = |e: &str| e.split_once("<localPort>")?.1.split_once('<')?.0.parse().ok();
+    events.split("<header>").skip(1).filter(dropped).filter_map(kind).collect()
 }
 
 /// 给物理网卡临时加上的 IPv6 地址和默认路由（下一跳不存在）：云端的机器没有 IPv6 网络，加上以后去外网 IPv6 地址的
@@ -210,6 +220,12 @@ fn real_rules_cut_and_allow() {
         rules.v6_probe = true;
         fw.set_rules(rules).unwrap();
         c.check(tcp(b6) == Tcp::Other, "过渡期间本工具的 IPv6 检测放行");
+        // 连同一网段里不存在的地址，系统要先发邻居请求；ping 应该被拦下，用它确认丢弃事件查得到
+        tcp("[2001:db8:99::20]:80".parse().unwrap());
+        let _ = Command::new(PING).args(["-6", "-n", "1", "-w", "1000", "2001:db8:99::21"]).output();
+        let dropped = dropped_icmpv6();
+        c.check(dropped.contains(&128), "其他程序的 ping 被拦下");
+        c.check(!dropped.contains(&135), "全局断网时放行 IPv6 邻居发现");
     } else {
         c.check(false, "给物理网卡加上临时的 IPv6 地址");
     }
