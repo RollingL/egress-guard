@@ -30,7 +30,7 @@ use anyhow::Result;
 use ipnet::IpNet;
 
 use crate::blockall::{
-    lan_nets, BlockAllPolicy, DHCP_V4_CLIENT_PORT, DHCP_V4_SERVER_PORT, DHCP_V6_CLIENT_PORT, DHCP_V6_SERVER_PORT,
+    allowed_nets, BlockAllPolicy, DHCP_V4_CLIENT_PORT, DHCP_V4_SERVER_PORT, DHCP_V6_CLIENT_PORT, DHCP_V6_SERVER_PORT,
 };
 use crate::controller::{Firewall, Rules};
 use crate::discovery::normalize_path;
@@ -588,8 +588,7 @@ impl<A: Api> Wfp<A> {
         ok_keys: &mut Vec<String>,
     ) -> Result<Permits> {
         let mut added = Vec::new();
-        let mut remote: Vec<IpNet> = if policy.allow_lan { lan_nets() } else { Vec::new() };
-        remote.extend(policy.allow_remote.iter().copied());
+        let remote = allowed_nets(policy.allow_lan, &policy.allow_remote);
         for layer in layers {
             let mut add = |api: &mut A, f: Filter<'_, A::AppId>| -> Result<()> {
                 added.push(Fid { v6: layer.v6, id: api.add(Sub::Main, layer, &f)? });
@@ -604,6 +603,11 @@ impl<A: Api> Wfp<A> {
                 (DHCP_V4_CLIENT_PORT, DHCP_V4_SERVER_PORT)
             };
             add(&mut self.api, Filter::Dhcp { client, server })?;
+            if layer.v6 {
+                // 没有邻居发现就找不到 IPv6 网关：不开「放行局域网」时，本工具自己的 IPv6 出口检测和
+                // 例外里的 IPv6 地址都会连不上（防泄露锁和 macOS 的规则一直是放行的）
+                add(&mut self.api, Filter::Ndp)?;
+            }
             if policy.allow_dns && layer.connect {
                 add(&mut self.api, Filter::Dns)?;
             }
@@ -1747,6 +1751,23 @@ mod tests {
             assert_eq!(api.0.borrow().commits, commits, "没有要改的规则");
             assert!(!w.has_pending(), "{apps:?}");
             assert!(w.degraded().is_none(), "{:?}", w.degraded());
+        }
+    }
+
+    /// 全局断网（阻断时的整套、放行期间常驻的 IPv6 兜底）都放行 IPv6 邻居发现，不管开没开「放行局域网」：
+    /// 找不到网关，本工具的 IPv6 检测和例外里的 IPv6 地址就连不上。每一条 IPv6 兜底阻断都配一条，IPv4 层没有。
+    #[test]
+    fn global_block_permits_neighbour_discovery() {
+        for allow_lan in [false, true] {
+            let (api, mut w) = wfp();
+            let count = |v6: bool, what: &str| api.0.borrow().count(|e| e.v6 == v6 && e.what == what);
+            let mut r = rules(&["C:\\a.exe"], true);
+            r.block_all = Some(BlockAllPolicy { allow_lan, ..Default::default() });
+            w.set_rules(r).unwrap();
+            assert_eq!((count(true, "block all"), count(true, "allow ndp")), (2, 2), "放行期间的 IPv6 兜底");
+            w.block().unwrap();
+            assert_eq!((count(true, "block all"), count(true, "allow ndp")), (4, 4), "阻断期间（和 IPv6 兜底各一套）");
+            assert_eq!((count(false, "block all"), count(false, "allow ndp")), (2, 0));
         }
     }
 

@@ -1,6 +1,6 @@
 //! 全局断网：出口 IP 不在白名单时切断本机全部网络，只保留必要的例外。
 //!
-//! 始终放行：本工具自身（否则无法再检测出口 IP）、回环地址、DHCP（否则拿不到地址）。
+//! 始终放行：本工具自身（否则无法再检测出口 IP）、回环地址、DHCP 和 IPv6 邻居发现（否则拿不到地址、找不到网关）。
 //! 可选放行：局域网、DNS、指定的例外程序（如 VPN 客户端）和例外地址（如 VPN 服务器）。
 
 use std::net::IpAddr;
@@ -41,6 +41,17 @@ pub struct BlockAllPolicy {
 
 pub fn lan_nets() -> Vec<IpNet> {
     LAN_NETS.iter().map(|s| s.parse().expect("内置网段")).collect()
+}
+
+/// 放行的远端网段：局域网（`lan` 时）加上名单里的地址，去重。
+pub fn allowed_nets(lan: bool, remote: &[IpNet]) -> Vec<IpNet> {
+    let mut v = if lan { lan_nets() } else { Vec::new() };
+    for n in remote.iter().map(|n| n.trunc()) {
+        if !v.contains(&n) {
+            v.push(n);
+        }
+    }
+    v
 }
 
 impl BlockAllPolicy {
@@ -85,5 +96,15 @@ mod tests {
         assert!(!p.permits_remote(ip("8.8.8.8"), 443));
         assert!(p.permits_remote(ip("198.51.100.7"), 51820));
         assert!(!p.permits_remote(ip("198.51.100.8"), 51820));
+    }
+
+    #[test]
+    fn allowed_nets_has_no_duplicates() {
+        let nets = |l: &[&str]| l.iter().map(|s| s.parse().unwrap()).collect::<Vec<IpNet>>();
+        // 例外里又写了一遍局域网网段（没截断的也算同一段）
+        let v = allowed_nets(true, &nets(&["192.168.1.1/16", "198.51.100.7/32", "10.0.0.0/8", "198.51.100.7/32"]));
+        assert_eq!(v[..LAN_NETS.len()], lan_nets()[..]);
+        assert_eq!(v[LAN_NETS.len()..], nets(&["198.51.100.7/32"])[..]);
+        assert!(allowed_nets(false, &[]).is_empty());
     }
 }
