@@ -13,25 +13,45 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3]
+        n: [新规则 1, 新规则 2, 新规则 3, 旧规则]
+    name: ${{ matrix.n }}
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: 旧规则：去掉全局断网里的邻居发现
+        if: matrix.n == '旧规则'
+        shell: bash
+        run: |
+          python - <<'PY'
+          p = 'src/wfpcore.rs'
+          s = open(p, encoding='utf-8').read()
+          i = s.index('fn add_global_filters')
+          j = s.index('add(&mut self.api, Filter::Ndp)?;', i)
+          s = s[:j] + s[j:].replace('add(&mut self.api, Filter::Ndp)?;', '', 1)
+          open(p, 'w', encoding='utf-8').write(s)
+          PY
+          git diff
       - run: cargo test --test win_wfp --no-run
-      - name: 连跑 6 遍
+      - name: 连跑
         shell: bash
         env:
           EGRESS_GUARD_WFP_TEST: 1
+          OLD: ${{ matrix.n == '旧规则' }}
         run: |
           bad=0
           for i in 1 2 3 4 5 6; do
             echo "== 第 $i 遍"
             cargo test --test win_wfp -- --nocapture 2>&1 | tr -d '\r' > out.txt || true
-            grep -E '^(失败|第 |test result)|还查不到|failure|failed\.|unreachable|timed out|panicked' out.txt || true
-            grep -q 'test result: ok' out.txt || bad=$((bad + 1))
+            grep -E '^(失败|test result|没有抓到)|panicked|没有通过' out.txt || true
+            sed -n '/没有抓到/,/^\(通过\|失败\)/p' out.txt | head -40
+            if [[ "$OLD" == true ]]; then
+              grep -q '1 项没有通过：全局断网时放行 IPv6 邻居发现' out.txt || bad=$((bad + 1))
+            else
+              grep -q 'test result: ok' out.txt || bad=$((bad + 1))
+            fi
           done
-          echo "6 遍里失败 $bad 遍"
+          echo "6 遍里和预期不一样的有 $bad 遍"
           [[ "$bad" == 0 ]]
