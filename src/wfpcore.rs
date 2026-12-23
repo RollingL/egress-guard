@@ -603,7 +603,7 @@ impl<A: Api> Wfp<A> {
                 (DHCP_V4_CLIENT_PORT, DHCP_V4_SERVER_PORT)
             };
             add(&mut self.api, Filter::Dhcp { client, server })?;
-            if layer.v6 && std::env::var_os("EG_NO_NDP").is_none() {
+            if layer.v6 {
                 // 没有邻居发现就找不到 IPv6 网关：不开「放行局域网」时，本工具自己的 IPv6 出口检测和
                 // 例外里的 IPv6 地址都会连不上（防泄露锁和 macOS 的规则一直是放行的）
                 add(&mut self.api, Filter::Ndp)?;
