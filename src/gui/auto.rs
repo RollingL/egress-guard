@@ -255,6 +255,8 @@ pub struct UpdateState {
     pub checked_at: Option<String>,
     /// 最新的发布版本（检查成功时）。
     pub latest: Option<Release>,
+    /// 查到 `latest` 时用的仓库和令牌，下载安装包也用它们。
+    pub source: UpdateConfig,
     pub error: Option<String>,
 }
 
@@ -314,6 +316,7 @@ impl UpdateChecker {
                     log::info!("检查更新：最新版本 {}，当前 {}", rel.version, update::CURRENT);
                     st.error = None;
                     st.latest = Some(rel);
+                    st.source = cfg;
                     wait = CHECK_EVERY;
                 }
                 Err(e) => {
@@ -335,7 +338,7 @@ impl UpdateChecker {
                 if first {
                     notify::show(
                         &format!("Egress Guard {} 已发布", rel.version),
-                        &format!("当前 {}。打开 Egress Guard 下载新版本。", update::CURRENT),
+                        &format!("当前 {}。打开 Egress Guard 可以一键更新。", update::CURRENT),
                     );
                 }
             }

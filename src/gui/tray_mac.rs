@@ -236,3 +236,6 @@ pub fn spawn(t: TrayCtx, state_rx: Receiver<TrayState>) {
 
 /// 有新状态时唤醒托盘线程：macOS 的状态线程阻塞在通道上，不需要额外唤醒。
 pub fn wake() {}
+
+/// 撤掉菜单栏图标：进程结束时系统会自己撤掉。
+pub fn remove() {}

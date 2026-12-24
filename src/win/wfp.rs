@@ -25,10 +25,16 @@ use super::tcpkill;
 use crate::blockall::DNS_PORT;
 use crate::wfpcore::{Api, Filter, Kill, Layer, Nic, Sub, Wfp, NDP_TYPES};
 
-/// 本工具子层的固定 GUID。固定值便于识别"已有实例在运行"。
-const SUBLAYER_KEY: GUID = GUID::from_u128(0x6a1e_93c4_2b7d_4f0e_9c51_3e8a_d4b2_7f10);
-/// 防泄露锁的子层。
-const LOCK_SUBLAYER_KEY: GUID = GUID::from_u128(0x6a1e_93c4_2b7d_4f0e_9c51_3e8a_d4b2_7f11);
+/// 本工具两个子层的固定 GUID：阻断规则、防泄露锁。固定值便于识别"已有实例在运行"。
+const SUBLAYERS: [GUID; 2] = [
+    GUID::from_u128(0x6a1e_93c4_2b7d_4f0e_9c51_3e8a_d4b2_7f10),
+    GUID::from_u128(0x6a1e_93c4_2b7d_4f0e_9c51_3e8a_d4b2_7f11),
+];
+/// 一键更新的过渡规则用的两个子层（见 [`crate::interim`]）：装它们时旧版本还在运行，上面那两个还被它占着。
+const INTERIM_SUBLAYERS: [GUID; 2] = [
+    GUID::from_u128(0x6a1e_93c4_2b7d_4f0e_9c51_3e8a_d4b2_7f12),
+    GUID::from_u128(0x6a1e_93c4_2b7d_4f0e_9c51_3e8a_d4b2_7f13),
+];
 
 /// [`crate::wfpcore::LAYERS`] 各层对应的 WFP 层。
 const LAYER_KEYS: [GUID; 4] = [
@@ -50,6 +56,8 @@ pub type WfpFirewall = Wfp<WinApi>;
 /// 打开的 WFP 动态会话。
 pub struct WinApi {
     engine: HANDLE,
+    /// 本会话的两个子层：阻断规则、防泄露锁。
+    sublayers: [GUID; 2],
     /// 有已经开始、还没提交或回滚的事务。
     in_txn: bool,
 }
@@ -82,7 +90,7 @@ fn check(code: u32, what: &str) -> Result<()> {
 }
 
 impl WinApi {
-    fn open() -> Result<Self> {
+    fn open(sublayers: [GUID; 2]) -> Result<Self> {
         let mut session_name = wide("egress-guard");
         let mut session_desc = wide("Egress IP based app network control (dynamic session)");
         let session = FWPM_SESSION0 {
@@ -101,11 +109,11 @@ impl WinApi {
             },
             "FwpmEngineOpen0",
         )?;
-        let api = Self { engine, in_txn: false };
+        let api = Self { engine, sublayers, in_txn: false };
 
         // 两个子层都用很高的权重；谁先谁后不影响结果（任何一个子层阻断，连接就被阻断）
         for (key, name, weight) in
-            [(SUBLAYER_KEY, "egress-guard sublayer", 0xFFFF), (LOCK_SUBLAYER_KEY, "egress-guard leak lock sublayer", 0xFFFE)]
+            [(sublayers[0], "egress-guard sublayer", 0xFFFF), (sublayers[1], "egress-guard leak lock sublayer", 0xFFFE)]
         {
             let mut sl_name = wide(name);
             let sublayer = FWPM_SUBLAYER0 {
@@ -132,7 +140,7 @@ impl WinApi {
             displayData: FWPM_DISPLAY_DATA0 { name: PWSTR(name.as_mut_ptr()), description: PWSTR::null() },
             flags: if permit { FWPM_FILTER_FLAG_NONE } else { FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT },
             layerKey: LAYER_KEYS[layer.index],
-            subLayerKey: if lock { LOCK_SUBLAYER_KEY } else { SUBLAYER_KEY },
+            subLayerKey: self.sublayers[usize::from(lock)],
             weight: FWP_VALUE0 { r#type: FWP_UINT8, Anonymous: FWP_VALUE0_0 { uint8: f.weight() } },
             numFilterConditions: conds.len() as u32,
             filterCondition: if conds.is_empty() { std::ptr::null_mut() } else { conds.as_mut_ptr() },
@@ -299,14 +307,25 @@ impl Drop for WinApi {
         }
         // 关闭动态会话后，系统自动删除本会话的全部子层与过滤器
         unsafe { FwpmEngineClose0(self.engine) };
-        log::info!("WFP 会话已关闭，所有阻断规则已移除");
+        if self.sublayers == SUBLAYERS {
+            log::info!("WFP 会话已关闭，所有阻断规则已移除");
+        }
     }
 }
 
 /// 打开 WFP 动态会话。
 pub fn open() -> Result<WfpFirewall> {
+    open_with(SUBLAYERS)
+}
+
+/// 打开放过渡规则的会话，可以与正在运行的旧版本同时存在（见 [`crate::interim`]）。
+pub fn open_interim() -> Result<WfpFirewall> {
+    open_with(INTERIM_SUBLAYERS)
+}
+
+fn open_with(sublayers: [GUID; 2]) -> Result<WfpFirewall> {
     let self_exe: Option<PathBuf> = std::env::current_exe().ok();
-    Ok(Wfp::new(WinApi::open()?, self_exe))
+    Ok(Wfp::new(WinApi::open(sublayers)?, self_exe))
 }
 
 fn cond_u8(field: GUID, v: u8) -> FWPM_FILTER_CONDITION0 {

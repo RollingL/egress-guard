@@ -26,3 +26,6 @@ pub fn spawn(_t: TrayCtx, _rx: Receiver<TrayState>) {}
 
 /// 有新状态时唤醒托盘线程（这里没有托盘）。
 pub fn wake() {}
+
+/// 撤掉托盘图标（这里没有托盘）。
+pub fn remove() {}

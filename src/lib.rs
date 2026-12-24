@@ -16,6 +16,7 @@ pub mod eventlog;
 pub mod filterfeed;
 pub mod leaktest;
 pub mod gui;
+pub mod interim;
 #[cfg(unix)]
 pub mod ipc;
 pub mod leaklock;
@@ -27,6 +28,7 @@ pub mod netstate;
 pub mod pfreport;
 pub mod pfstate;
 pub mod pfrules;
+pub mod selfupdate;
 pub mod uninstall;
 pub mod update;
 pub mod vpn;

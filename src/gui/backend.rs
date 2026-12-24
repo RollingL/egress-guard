@@ -68,6 +68,8 @@ pub trait Backend: Send + Sync {
     }
     /// 退出程序：移除全部阻断规则后结束进程。
     fn quit(&self) -> !;
+    /// 一键更新：新版本已经准备好接替，结束本进程。macOS 的后台服务不停，继续保护。
+    fn hand_over(&self) -> !;
 }
 
 /// 引擎在界面进程里运行。
@@ -149,6 +151,16 @@ impl Backend for Local {
 
     fn quit(&self) -> ! {
         log::info!("用户选择退出");
+        let _ = self.engine.shutdown();
+        std::process::exit(0);
+    }
+
+    fn hand_over(&self) -> ! {
+        // 引擎停不下来也要退出：新版本在等着，它的过渡规则已经装好了
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            std::process::exit(0);
+        });
         let _ = self.engine.shutdown();
         std::process::exit(0);
     }
@@ -385,10 +397,12 @@ mod remote {
 
         fn install_service(&self) -> Result<()> {
             let cli = Self::cli_path()?;
-            service::run_as_admin(
-                &[&cli.to_string_lossy(), "service", "install"],
-                "Egress Guard 要安装后台服务，用 pf 防火墙在出口 IP 不在白名单时断网。",
-            )
+            let why = if matches!(self.service(), ServiceState::Running { .. }) {
+                concat!("Egress Guard 要把后台服务更新到 ", env!("CARGO_PKG_VERSION"), "。更新期间保护会中断几秒。")
+            } else {
+                "Egress Guard 要安装后台服务，用 pf 防火墙在出口 IP 不在白名单时断网。"
+            };
+            service::run_as_admin(&[&cli.to_string_lossy(), "service", "install"], why)
         }
 
         fn uninstall_service(&self) -> Result<()> {
@@ -444,6 +458,11 @@ mod remote {
                 }
             }
             std::process::exit(0);
+        }
+
+        fn hand_over(&self) -> ! {
+            // 从后台线程调用，主线程还在处理界面事件：直接结束进程，不运行 atexit 里的清理
+            unsafe { libc::_exit(0) }
         }
     }
 

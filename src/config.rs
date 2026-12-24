@@ -419,9 +419,19 @@ impl Config {
     /// - 配置文件不存在、但副本还在（例如被误删）：用副本恢复（[`Loaded::LastGood`]），副本不能被默认配置覆盖；
     /// - 其他情况（包括无法判断文件是否存在的权限、I/O 错误）：见 [`Config::load_recovering`]。
     pub fn load_startup(path: &Path) -> Loaded {
+        Self::load_startup_with(path, true)
+    }
+
+    /// 启动时会读到的配置，但只看不动：不更新最近有效配置的副本，不另存有误的文件
+    /// （一键更新时旧版本还在运行、还会写这些文件）。
+    pub fn peek_startup(path: &Path) -> Loaded {
+        Self::load_startup_with(path, false)
+    }
+
+    fn load_startup_with(path: &Path, write: bool) -> Loaded {
         let exists = |p: &Path| !matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
         if exists(path) {
-            return Self::load_recovering(path);
+            return Self::load_recovering_with(path, write);
         }
         if !exists(&last_good_path(path)) {
             return Loaded::Missing;
@@ -434,6 +444,11 @@ impl Config {
     ///
     /// 成功读取后顺便更新最近有效配置。
     pub fn load_recovering(path: &Path) -> Loaded {
+        Self::load_recovering_with(path, true)
+    }
+
+    /// `write`：要不要更新副本、另存有误的文件。
+    fn load_recovering_with(path: &Path, write: bool) -> Loaded {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
@@ -457,11 +472,16 @@ impl Config {
         match Self::parse_lenient(&text) {
             Ok(cfg) => {
                 // 副本按校验后的配置重新生成（不是原文）：原文里写错、被忽略的一节可能带着令牌等凭据
-                cfg.write_last_good(path);
+                if write {
+                    cfg.write_last_good(path);
+                }
                 Loaded::Ok(cfg)
             }
             Err(e) => {
                 let error = format!("配置文件 {} 有误：{e:#}", path.display());
+                if !write {
+                    return Self::from_last_good(path, error, None);
+                }
                 // 原文件可能含令牌等凭据：另存的副本一律只让所有者读写
                 let broken = broken_path(path);
                 let broken = match write_atomic(&broken, text.as_bytes(), Some(true)) {
