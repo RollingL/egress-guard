@@ -28,8 +28,8 @@ CLI="$APP/Contents/MacOS/egress-guard"
 WORK_DIR="/Applications/.egress-guard-update"
 LOG="$HOME/Library/Logs/egress-guard-gui.log"
 AGENT="$HOME/Library/LaunchAgents/com.egressguard.ci-update.plist"
-# 要临时放开的两个授权：改证书信任、以管理员权限运行命令（更新后台服务时的密码框）
-RIGHTS=(com.apple.trust-settings.admin system.privilege.admin)
+# 要临时放开的授权：以管理员权限运行命令（更新后台服务时的密码框）
+RIGHT=system.privilege.admin
 FAILED=0
 mkdir -p "$W" "$SHOTS"
 
@@ -73,9 +73,7 @@ cleanup() {
   stop_github
   [[ -f "$W/hosts" ]] && sudo cp "$W/hosts" /etc/hosts
   sudo security delete-certificate -c "Egress Guard CI" /Library/Keychains/System.keychain >/dev/null 2>&1
-  for r in "${RIGHTS[@]}"; do
-    [[ -s "$W/$r.plist" ]] && sudo security authorizationdb write "$r" < "$W/$r.plist" 2>/dev/null
-  done
+  [[ -s "$W/$RIGHT.plist" ]] && sudo security authorizationdb write "$RIGHT" < "$W/$RIGHT.plist" 2>/dev/null
   sudo rm -rf "$APP" "$WORK_DIR"
   git worktree remove --force "$W/src" 2>/dev/null
   exit "$rc"
@@ -85,6 +83,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 step "旧版本 $OLD"
+csrutil status
 git worktree add --quiet --detach "$W/src" HEAD
 sed -i '' "1,/^version = /s/^version = .*/version = \"$OLD\"/" "$W/src/Cargo.toml"
 (cd "$W/src" && CARGO_TARGET_DIR="$OLDPWD/target" cargo build --bins) || exit 1
@@ -105,10 +104,8 @@ SIZE=$(stat -f %z "$ZIP")
 ls -l "$ZIP" "$W/broken-macos.zip"
 
 step "假的 GitHub"
-for r in "${RIGHTS[@]}"; do
-  sudo security authorizationdb read "$r" > "$W/$r.plist" 2>/dev/null
-  sudo security authorizationdb write "$r" allow
-done
+sudo security authorizationdb read "$RIGHT" > "$W/$RIGHT.plist" 2>/dev/null
+sudo security authorizationdb write "$RIGHT" allow || exit 1
 start_github "$W/broken-macos.zip" --rate 20000000
 sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$W/github/ca.pem" || exit 1
 cp /etc/hosts "$W/hosts"

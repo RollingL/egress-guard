@@ -1,27 +1,81 @@
-name: 临时：一键更新测试
+name: 临时：从真的 GitHub 下载更新
 on:
   push:
     branches: [claude/project-thread-pmx23u]
 env:
   CARGO_TERM_COLOR: always
 jobs:
-  macos:
-    runs-on: macos-26-intel
+  windows:
+    runs-on: windows-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: false
-      - run: scripts/macos/bundle.sh --universal
-      - name: 一键更新
-        timeout-minutes: 15
-        run: scripts/macos/ci-update.sh
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - shell: bash
+        run: sed -i '1,/^version = /s/^version = .*/version = "0.9.1"/' Cargo.toml && cargo build --bins
+      - name: Mesa
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '26.3.1'
+          $rel = Invoke-RestMethod -MaximumRetryCount 4 -RetryIntervalSec 15 -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } "https://api.github.com/repos/pal1000/mesa-dist-win/releases/tags/$tag"
+          $asset = $rel.assets | Where-Object { $_.name -eq "mesa3d-$tag-release-msvc.7z" } | Select-Object -First 1
+          $dir = Join-Path $env:RUNNER_TEMP 'mesa'
+          Invoke-WebRequest -MaximumRetryCount 4 -RetryIntervalSec 15 $asset.browser_download_url -OutFile "$dir.7z"
+          7z x "$dir.7z" "-o$dir" -y | Out-Null
+      - name: 真的 GitHub
+        shell: pwsh
+        env:
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP 'real'
+          New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item target\debug\egress-guard.exe, target\debug\egress-guard-gui.exe $d
+          Copy-Item "$env:RUNNER_TEMP\mesa\x64\*.dll" $d
+          $before = (Get-FileHash "$d\egress-guard-gui.exe").Hash
+          $p = Start-Process "$d\egress-guard-gui.exe" -ArgumentList '--update' -PassThru
+          for ($i = 0; $i -lt 120; $i++) {
+            Start-Sleep 1
+            if (Select-String -Quiet -Path "$d\egress-guard.log" -Pattern '没能更新到|检查更新失败' -ErrorAction SilentlyContinue) { break }
+          }
+          Start-Sleep 2
+          Get-Content "$d\egress-guard.log"
+          Get-ChildItem $d -Force | Select-Object Name, Length
+          if ((Get-FileHash "$d\egress-guard-gui.exe").Hash -ne $before) { Write-Error '没有换回来' }
+          if (-not (Select-String -Quiet -Path "$d\egress-guard.log" -Pattern '安装包已下载并核对')) { Write-Error '没有下载成功' }
+          Stop-Process -Id $p.Id -Force
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          name: tmp-macos-shots
-          path: target/macos/shots/
+          save-if: false
+      - run: sed -i '' '1,/^version = /s/^version = .*/version = "0.9.1"/' Cargo.toml && cargo build --bins
+      - name: 真的 GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --pattern '*macos.zip' --output /tmp/p.zip
+          ditto -x -k /tmp/p.zip /tmp/p
+          app="/tmp/p/Egress Guard.app"
+          cp target/debug/egress-guard target/debug/egress-guard-gui "$app/Contents/MacOS/"
+          plutil -replace CFBundleShortVersionString -string 0.9.1 "$app/Contents/Info.plist"
+          codesign --force --sign - "$app/Contents/MacOS/egress-guard"
+          codesign --force --sign - "$app"
+          ditto "$app" "/Applications/Egress Guard.app"
+          open "/Applications/Egress Guard.app" --args --update
+          log=~/Library/Logs/egress-guard-gui.log
+          for _ in $(seq 120); do sleep 1; grep -qE '没能更新到|检查更新失败' "$log" 2>/dev/null && break; done
+          sleep 2
+          cat "$log"
+          ls -la /Applications | head -8
+          [[ "$(plutil -extract CFBundleShortVersionString raw "/Applications/Egress Guard.app/Contents/Info.plist")" == 0.9.1 ]]
+          grep -q '安装包已下载并核对' "$log"
+          pkill -f egress-guard-gui
