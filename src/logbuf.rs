@@ -142,7 +142,8 @@ pub fn init(level: &str, stderr: bool, file: Option<&Path>) {
         lines: Mutex::new(VecDeque::new()),
     });
     let _ = log::set_logger(logger);
-    log::set_max_level(LevelFilter::Trace);
+    // 不输出的级别在调用处就跳过；第三方库的警告始终要（见 enabled）
+    log::set_max_level(logger.level.max(LevelFilter::Warn));
 }
 
 /// 最近的日志行。

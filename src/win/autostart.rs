@@ -1,43 +1,31 @@
 //! 开机（登录）自启：用任务计划程序以最高权限启动界面程序，避免每次弹出 UAC。
 //!
-//! 任务记录程序和配置文件的绝对路径。任务定义通过任务计划程序的 COM 接口直接从内存提交，
-//! 不经过临时文件：其他进程没有机会在注册前替换要注册的内容。查询、删除仍用系统目录里的 schtasks。
+//! 任务记录程序和配置文件的绝对路径。查询、注册、删除都通过任务计划程序的 COM 接口：
+//! 任务定义直接从内存提交，不经过临时文件，其他进程没有机会在注册前替换要注册的内容；
+//! 也不用启动 schtasks（它的输出是系统代码页，中文系统上读不出出错原因）。
 
 use std::ffi::c_void;
-use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
-use anyhow::{anyhow, bail, Context, Result};
-use windows::core::{BSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+use anyhow::{anyhow, Context, Result};
+use windows::core::{Interface, BSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
-use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::TaskScheduler::{
-    ITaskFolder, ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN,
+    IExecAction, IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::Variant::VARIANT;
 
 pub const TASK_NAME: &str = "egress-guard";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// 系统目录里的 schtasks.exe（不依赖 PATH 和当前目录）
-fn schtasks() -> Result<Command> {
-    let mut buf = [0u16; 520];
-    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
-    if n == 0 || n >= buf.len() {
-        bail!("无法确定系统目录");
-    }
-    let exe = PathBuf::from(String::from_utf16_lossy(&buf[..n])).join("schtasks.exe");
-    let mut c = Command::new(exe);
-    c.creation_flags(CREATE_NO_WINDOW);
-    Ok(c)
-}
+/// 任务的优先级。4–6 是普通优先级；不设时是 7，程序以「低于正常」的优先级运行，
+/// 电脑忙的时候，网络变化后的检测和切断都要排在别的程序后面。
+const PRIORITY: i32 = 4;
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -46,11 +34,28 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// 开机自启是否开着：有这个任务，并且没有在任务计划程序里被停用。
 pub fn is_enabled() -> bool {
-    schtasks()
-        .and_then(|mut c| Ok(c.args(["/Query", "/TN", TASK_NAME]).output()?))
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    enabled_named(TASK_NAME).unwrap_or_else(|e| {
+        log::warn!("无法查询开机自启任务：{e:#}");
+        false
+    })
+}
+
+fn enabled_named(name: &str) -> Result<bool> {
+    with_tasks(|folder| match find(folder, name)? {
+        Some(task) => Ok(unsafe { task.Enabled()? }.as_bool()),
+        None => Ok(false),
+    })
+}
+
+/// 按名字取任务；没有这个任务时为 None。
+fn find(folder: &ITaskFolder, name: &str) -> Result<Option<IRegisteredTask>> {
+    match unsafe { folder.GetTask(&BSTR::from(name)) } {
+        Ok(task) => Ok(Some(task)),
+        Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(None),
+        Err(e) => Err(anyhow!("读取计划任务失败：{e}")),
+    }
 }
 
 /// 某个 SID 的字符串形式
@@ -101,15 +106,17 @@ fn enable_named(name: &str, exe: &Path, config: &Path) -> Result<()> {
     let exe = std::path::absolute(exe).context("无法确定程序路径")?;
     let dir = exe.parent().context("无法确定程序目录")?.to_path_buf();
     let config = std::path::absolute(config).context("无法确定配置文件路径")?;
-    let user = current_user_sid()?;
     let args = format!("--minimized --config {}", quote_arg(&config));
-    let xml = task_xml(&user, &exe, &args, &dir);
+    register(name, &task_xml(&current_user_sid()?, &exe, &args, &dir))
+}
+
+fn register(name: &str, xml: &str) -> Result<()> {
     with_tasks(|folder| unsafe {
         let empty = VARIANT::default();
         folder
             .RegisterTask(
                 &BSTR::from(name),
-                &BSTR::from(xml.as_str()),
+                &BSTR::from(xml),
                 TASK_CREATE_OR_UPDATE.0,
                 &empty,
                 &empty,
@@ -138,7 +145,7 @@ fn task_xml(user: &str, exe: &Path, args: &str, dir: &Path) -> String {
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>7</Priority>
+    <Priority>{PRIORITY}</Priority>
   </Settings>
   <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>{args}</Arguments><WorkingDirectory>{dir}</WorkingDirectory></Exec></Actions>
 </Task>
@@ -179,47 +186,119 @@ fn with_tasks<T: Send>(f: impl FnOnce(&ITaskFolder) -> Result<T> + Send) -> Resu
 }
 
 pub fn disable() -> Result<()> {
-    let out = schtasks()?
-        .args(["/Delete", "/F", "/TN", TASK_NAME])
-        .output()
-        .context("无法运行 schtasks")?;
-    if !out.status.success() {
-        bail!("删除计划任务失败: {}", decode(&out.stderr));
-    }
-    Ok(())
+    disable_named(TASK_NAME)
 }
 
-fn contains(hay: &[u8], needle: &str) -> bool {
-    let utf16: Vec<u8> = needle.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    hay.windows(needle.len()).any(|w| w == needle.as_bytes())
-        || hay.windows(utf16.len()).any(|w| w == utf16)
+fn disable_named(name: &str) -> Result<()> {
+    with_tasks(|folder| match unsafe { folder.DeleteTask(&BSTR::from(name), 0) } {
+        Err(e) if e.code() != ERROR_FILE_NOT_FOUND.to_hresult() => Err(anyhow!("删除计划任务失败：{e}")),
+        _ => Ok(()),
+    })
 }
 
-/// 旧版本注册的任务没有记录配置路径：启动时发现这种任务就重新注册一次，登录后加载同一份配置。
-pub fn upgrade_legacy(config: &Path) {
-    let Ok(out) = schtasks().and_then(|mut c| {
-        Ok(c.args(["/Query", "/TN", TASK_NAME, "/XML", "ONE"])
-            .output()?)
-    }) else {
-        return;
-    };
-    if !out.status.success() || contains(&out.stdout, "--config") {
-        return;
+/// 任务里要核对的内容。
+#[derive(Debug)]
+struct Registered {
+    /// 启动的程序，按任务里写的原样（可能带引号或 `%变量%`）。
+    exe: String,
+    args: String,
+    priority: i32,
+}
+
+/// 任务要怎么更新。
+#[derive(Debug, PartialEq, Eq)]
+enum Update {
+    /// 重新注册：启动当前这个程序，带上当前的配置文件路径。
+    Register(&'static str),
+    /// 只改优先级，其他设置不动。
+    Priority,
+}
+
+impl Registered {
+    fn read(task: &IRegisteredTask) -> Result<Self> {
+        unsafe {
+            let def = task.Definition()?;
+            let mut priority = 0;
+            def.Settings()?.Priority(&mut priority)?;
+            let action: IExecAction = def.Actions()?.get_Item(1)?.cast()?;
+            let (mut exe, mut args) = (BSTR::new(), BSTR::new());
+            action.Path(&mut exe)?;
+            action.Arguments(&mut args)?;
+            Ok(Registered { exe: exe.to_string(), args: args.to_string(), priority })
+        }
     }
-    let result = std::env::current_exe()
-        .context("无法确定程序路径")
-        .and_then(|exe| enable(&exe, config));
-    match result {
-        Ok(()) => log::info!("已更新开机自启任务（记录配置文件路径）"),
-        Err(e) => log::warn!("旧版本创建的开机自启任务没能更新：{e:#}"),
+
+    /// 登记的程序已经不在了（被移走或删掉）。另一份还在时不算：用户可能特意留着两份，开机启动的仍是原来那份。
+    /// 写法认不出来（带 `%变量%`、相对路径），或者一时读不到（网络盘没连上）时也不算。
+    fn exe_gone(&self) -> bool {
+        let p = Path::new(self.exe.trim().trim_matches('"'));
+        p.is_absolute() && crate::file_gone(p)
+    }
+
+    fn update(&self) -> Option<Update> {
+        if self.exe_gone() {
+            Some(Update::Register("原来的程序已经不在，改为启动当前这个程序"))
+        } else if !self.args.contains("--config") {
+            // 旧版本注册的任务没有记录配置路径，登录后可能加载另一份配置
+            Some(Update::Register("记录配置文件路径"))
+        } else if self.priority > 6 {
+            Some(Update::Priority)
+        } else {
+            None
+        }
     }
 }
 
-/// schtasks 输出使用系统代码页（中文系统为 GBK），这里尽力解码。
-fn decode(b: &[u8]) -> String {
-    match String::from_utf8(b.to_vec()) {
-        Ok(s) => s.trim().to_owned(),
-        Err(_) => format!("（输出无法解码，{} 字节）", b.len()),
+/// 界面启动时核对开机自启任务，需要时更新（见 [`Registered::update`]）。没开自启时什么也不做。
+pub fn refresh(config: &Path) {
+    match refresh_named(TASK_NAME, config) {
+        Ok(Some(what)) => log::info!("已更新开机自启任务：{what}"),
+        Ok(None) => {}
+        Err(e) => log::warn!("开机自启任务没能更新：{e:#}"),
+    }
+}
+
+fn refresh_named(name: &str, config: &Path) -> Result<Option<&'static str>> {
+    let update = with_tasks(|folder| {
+        // 在任务计划程序里停用了的不动
+        let Some(task) = find(folder, name)? else { return Ok(None) };
+        if !unsafe { task.Enabled()? }.as_bool() {
+            return Ok(None);
+        }
+        let update = Registered::read(&task).context("无法读取计划任务的内容")?.update();
+        if update == Some(Update::Priority) {
+            set_priority(folder, name, &task)?;
+        }
+        Ok(update)
+    })?;
+    match update {
+        Some(Update::Register(what)) => {
+            enable_named(name, &std::env::current_exe().context("无法确定程序路径")?, config)?;
+            Ok(Some(what))
+        }
+        Some(Update::Priority) => Ok(Some("改为普通优先级")),
+        None => Ok(None),
+    }
+}
+
+/// 只改任务的优先级（用户在任务计划程序里改过的其他设置保持原样）。
+fn set_priority(folder: &ITaskFolder, name: &str, task: &IRegisteredTask) -> Result<()> {
+    unsafe {
+        let def = task.Definition()?;
+        def.Settings()?.SetPriority(PRIORITY)?;
+        let empty = VARIANT::default();
+        folder
+            .RegisterTaskDefinition(
+                &BSTR::from(name),
+                &def,
+                TASK_CREATE_OR_UPDATE.0,
+                &empty,
+                &empty,
+                TASK_LOGON_INTERACTIVE_TOKEN,
+                &empty,
+            )
+            .map(|_| ())
+            .map_err(|e| anyhow!("修改计划任务失败：{e}"))
     }
 }
 
@@ -283,17 +362,80 @@ mod tests {
         assert!(x.contains("<UserId>S-1-5-21-1</UserId>"));
     }
 
+    /// 核对已有的任务：旧版本的优先级改成普通（其他设置不动）、缺配置路径的补上、程序不在了的改为启动当前程序；
+    /// 都对了就不再改。登记的是另一份还在的程序时不改它。需要管理员权限，没有时跳过。
     #[test]
-    fn finds_ascii_and_utf16() {
-        assert!(contains(
-            b"<Arguments>--minimized --config x</Arguments>",
-            "--config"
-        ));
-        let utf16: Vec<u8> = "a --config b"
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        assert!(contains(&utf16, "--config"));
-        assert!(!contains(b"--minimized", "--config"));
+    fn refreshes_existing_task() {
+        let name = format!("egress-guard-test-refresh-{}", std::process::id());
+        let dir = std::env::temp_dir().join(&name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("另一份 & 程序.exe");
+        std::fs::write(&other, b"x").unwrap();
+        let config = dir.join("config.toml");
+        let me = std::env::current_exe().unwrap();
+        let read = || with_tasks(|folder| Registered::read(&find(folder, &name)?.context("没有任务")?)).unwrap();
+        // 0.9.22 及以前注册的任务：优先级 7；另外加一项用户自己改的设置（登录后延迟 30 秒）
+        let old = |args: &str| {
+            task_xml(&current_user_sid().unwrap(), &other, args, &dir)
+                .replace("<Priority>4<", "<Priority>7<")
+                .replace("</UserId></LogonTrigger>", "</UserId><Delay>PT30S</Delay></LogonTrigger>")
+        };
+
+        // 没有任务：什么也不做
+        assert_eq!(refresh_named(&name, &config).unwrap(), None);
+        assert!(!enabled_named(&name).unwrap());
+
+        let xml = old("--minimized --config \"C:\\别处\\config.toml\"");
+        assert!(xml.contains("<Priority>7<") && xml.contains("PT30S"), "{xml}");
+        match register(&name, &xml) {
+            Err(e) if format!("{e:#}").contains("0x80070005") => {
+                eprintln!("没有管理员权限，跳过：{e:#}");
+                return;
+            }
+            r => r.unwrap(),
+        }
+        assert!(enabled_named(&name).unwrap());
+        assert_eq!(read().priority, 7);
+        assert_eq!(refresh_named(&name, &config).unwrap(), Some("改为普通优先级"));
+        let t = read();
+        assert_eq!((t.priority, t.exe.as_str()), (PRIORITY, &*other.to_string_lossy()), "另一份程序还在，不改");
+        assert!(t.args.contains("C:\\别处\\config.toml"), "{t:?}");
+        let xml = with_tasks(|folder| Ok(unsafe { find(folder, &name)?.context("没有任务")?.Xml()? }.to_string())).unwrap();
+        assert!(xml.contains("PT30S") && xml.contains("HighestAvailable"), "其他设置保持原样：{xml}");
+        assert_eq!(refresh_named(&name, &config).unwrap(), None, "已经对了，不再改");
+
+        // 很早的版本：没有记录配置路径
+        register(&name, &old("--minimized")).unwrap();
+        assert_eq!(refresh_named(&name, &config).unwrap(), Some("记录配置文件路径"));
+        let t = read();
+        assert!(t.args.contains(&*config.to_string_lossy()) && t.priority == PRIORITY, "{t:?}");
+
+        // 登记的程序不在了：改为启动当前程序，用当前的配置
+        register(&name, &old("--minimized --config \"C:\\别处\\config.toml\"")).unwrap();
+        std::fs::remove_file(&other).unwrap();
+        assert_eq!(refresh_named(&name, &config).unwrap(), Some("原来的程序已经不在，改为启动当前这个程序"));
+        let t = read();
+        assert_eq!(t.exe, me.to_string_lossy());
+        assert!(t.args.contains(&*config.to_string_lossy()) && t.priority == PRIORITY, "{t:?}");
+        assert_eq!(refresh_named(&name, &config).unwrap(), None);
+
+        // 删除；再删一次也没问题
+        disable_named(&name).unwrap();
+        assert!(!enabled_named(&name).unwrap());
+        disable_named(&name).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_program_is_recognised() {
+        let task = |exe: &str| Registered { exe: exe.into(), args: "--config x".into(), priority: PRIORITY };
+        let me = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        assert!(!task(&me).exe_gone() && !task(&format!("\"{me}\"")).exe_gone());
+        assert!(task(&format!("{me}.old")).exe_gone() && task(&format!("\"{me}.old\"")).exe_gone());
+        // 认不出来的写法不当成不在
+        assert!(!task("%ProgramFiles%\\eg\\egress-guard-gui.exe").exe_gone());
+        assert!(!task("egress-guard-gui.exe").exe_gone() && !task("").exe_gone());
+        assert_eq!(task(&me).update(), None);
+        assert_eq!(Registered { priority: 7, ..task(&me) }.update(), Some(Update::Priority));
     }
 }

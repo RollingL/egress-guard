@@ -576,8 +576,13 @@ echo "只开锁：名单内 1.1.1.1（退出码 耗时）${L_IN}；名单外 1.0
 [[ " $L_LOCKED " == *" $NIC "* ]] && echo "OK：默认路由所在的网卡 $NIC 被锁住" || fail "状态里被锁的网卡没有 $NIC"
 [[ "$L_IN" == 0\ * ]] && echo "OK：名单内的地址可以连" || fail "开锁后名单内的地址 1.1.1.1 连不上"
 [[ "$L_OUT" != 0\ * ]] && echo "OK：名单外的地址连不上" || fail "开锁后名单外的地址 1.0.0.1 仍能连上"
-# block return：程序立刻得到「连不上」，而不是一直等到超时（curl 的超时是 8 秒）
-[[ "${L_OUT#* }" -le 3 ]] && echo "OK：被拦的连接立即失败" || fail "被拦的连接等了 ${L_OUT#* } 秒才失败"
+# block return：程序立刻得到「连不上」，而不是一直等到超时（curl 的超时是 8 秒）。
+# 由网卡计算校验和（TXCSUM，例如 Intel 的 Mac 虚拟机）时，pf 不为 IPv4 的 TCP 回 RST，只能等到超时（见 pfrules.rs 的 render_lock）
+if grep -q TXCSUM <<<"$(ifconfig "$NIC")"; then
+  echo "跳过「被拦的连接立即失败」：${NIC} 由网卡计算校验和，系统不回 RST（这次等了 ${L_OUT#* } 秒）"
+else
+  [[ "${L_OUT#* }" -le 3 ]] && echo "OK：被拦的连接立即失败" || fail "被拦的连接等了 ${L_OUT#* } 秒才失败"
+fi
 [[ "$L_TUN" == passed* ]] && echo "OK：VPN 虚拟网卡上的流量不受锁影响" || fail "开锁后虚拟网卡上的流量被拦了：$L_TUN"
 grep -q ' on en15 ' <<<"$L_RULES" && echo "OK：还没插上的网卡（en15）也预先锁住" || fail "规则里没有预先锁住 en15"
 # 用 awk 一次读完再判断：pipefail 下 `grep … | grep -q` 找到后提前退出，前面的 grep 可能因 SIGPIPE 失败，把找到当成没找到

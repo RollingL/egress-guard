@@ -19,6 +19,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// 托盘线程的 ID（0：还没启动）。有新状态时向它投递一条空消息，把它从等待中唤醒。
 static TRAY_THREAD: AtomicU32 = AtomicU32::new(0);
 
+/// 要撤掉托盘图标；已经撤掉了（见 [`remove`]）。
+static REMOVE: AtomicBool = AtomicBool::new(false);
+static REMOVED: AtomicBool = AtomicBool::new(false);
+
 /// 等待消息的最长时间：唤醒消息万一丢了，状态也最多晚这么久更新。
 const MAX_WAIT_MS: u32 = 2000;
 
@@ -27,6 +31,16 @@ pub fn wake() {
     let id = TRAY_THREAD.load(Ordering::Acquire);
     if id != 0 {
         let _ = unsafe { PostThreadMessageW(id, WM_NULL, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// 撤掉托盘图标，等它消失（最多 1 秒）。进程直接结束的话，图标会一直留到鼠标移上去。
+pub fn remove() {
+    REMOVE.store(true, Ordering::Release);
+    wake();
+    let until = Instant::now() + Duration::from_secs(1);
+    while TRAY_THREAD.load(Ordering::Acquire) != 0 && !REMOVED.load(Ordering::Acquire) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -146,12 +160,20 @@ fn run(t: TrayCtx, state_rx: Receiver<TrayState>) -> anyhow::Result<()> {
             }
         }
 
+        if REMOVE.load(Ordering::Acquire) {
+            drop(tray);
+            REMOVED.store(true, Ordering::Release);
+            return Ok(());
+        }
+
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             if ev.id == show.id() {
                 request_show(&t, &mut fallback_at);
             } else if ev.id == check.id() {
                 t.backend.check_now();
             } else if ev.id == quit.id() {
+                // 先撤掉图标：进程直接结束的话，它会一直留到鼠标移上去
+                drop(tray);
                 t.backend.quit();
             }
         }

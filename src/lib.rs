@@ -16,6 +16,7 @@ pub mod eventlog;
 pub mod filterfeed;
 pub mod leaktest;
 pub mod gui;
+pub mod interim;
 #[cfg(unix)]
 pub mod ipc;
 pub mod leaklock;
@@ -27,6 +28,7 @@ pub mod netstate;
 pub mod pfreport;
 pub mod pfstate;
 pub mod pfrules;
+pub mod selfupdate;
 pub mod uninstall;
 pub mod update;
 pub mod vpn;
@@ -39,6 +41,16 @@ use std::path::{Path, PathBuf};
 /// exe 所在目录。
 pub fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+/// 文件确实不在了：系统明确说找不到。一时读不到的（没有权限、Windows 上网络盘没连上）不算。
+pub fn file_gone(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(_) => false,
+        // Windows 上只认「找不到文件」（2）和「找不到路径」（3）：标准库把「找不到网络路径」也归为 NotFound
+        Err(e) if cfg!(windows) => matches!(e.raw_os_error(), Some(2 | 3)),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 fn config_dir(config_path: &Path) -> &Path {

@@ -1,6 +1,6 @@
 [package]
 name = "egress-guard"
-version = "0.9.22"
+version = "0.9.23"
 edition = "2021"
 description = "根据本机公网出口 IP 判断是否阻断选中应用（Windows：WFP；macOS：网络扩展）或全部网络（Windows：WFP；macOS：pf）的连接"
 
@@ -21,6 +21,8 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 # 加密库用 ring：只需要 C 编译器，体积小；rustls 默认的 aws-lc-rs 多出来的是后量子密钥交换，这条连接用不上
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-platform-verifier = "0.6"
+# 一键更新：核对下载的安装包（SHA-256）。rustls 已经在用同一个库
+ring = "0.17"
 
 # 界面在 Windows、macOS 上发布；Linux 仅用于开发时预览界面
 # clipboard：接入系统剪贴板（不开时只能在程序内部复制粘贴，从别处复制的内容粘不进来）
@@ -31,6 +33,10 @@ libc = "0.2"
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+# 一键更新：解开安装包（macOS 用系统的 ditto，保留签名、符号链接）
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tray-icon = "0.26"
@@ -55,6 +61,8 @@ windows = { version = "0.62", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Rpc",
+    # 一键更新：接替旧版本后不再使用它给的标准输入输出
+    "Win32_System_Console",
     # 开机自启：直接从内存向任务计划程序注册（不经过临时文件）
     "Win32_System_Com",
     "Win32_System_Ole",

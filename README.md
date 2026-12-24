@@ -4,7 +4,7 @@
 
 - 出口 IP 命中白名单 → 放行
 - 出口 IP 不在白名单内（或检测失败）→ 用 **WFP（Windows Filtering Platform）** 阻断这些应用的全部网络连接
-- 可选**全局断网**：出口 IP 不在白名单时切断本机全部网络，只保留必要的例外（本工具、回环、DHCP，以及可选的局域网、DNS、VPN 客户端和 VPN 服务器地址）
+- 可选**全局断网**：出口 IP 不在白名单时切断本机全部网络，只保留必要的例外（本工具、回环、DHCP、IPv6 邻居发现，以及可选的局域网、DNS、VPN 客户端和 VPN 服务器地址）
 
 Rust 编写，只用 WFP 用户态 API（`fwpuclnt.dll`），**不需要安装驱动**。
 
@@ -19,9 +19,11 @@ Windows 版提供两个程序：
 
 | 浅色 | 深色 |
 | --- | --- |
-| ![概览（浅色）](docs/overview-light.png) | ![概览（深色）](docs/overview-dark.png) |
-| ![白名单](docs/whitelist-light.png) | ![设置（深色）](docs/settings-dark.png) |
-| ![受控应用与自动识别](docs/apps-light.png) | ![全局断网（深色）](docs/network-dark.png) |
+| ![Windows 概览：已放行](docs/overview-light.png) | ![macOS 概览：已放行](docs/macos-allowed-dark.png) |
+| ![全局断网](docs/macos-network-light.png) | ![出口 IP 白名单](docs/whitelist-dark.png) |
+| ![受控应用与自动识别](docs/macos-apps-connected-light.png) | ![设置](docs/settings-dark.png) |
+
+截图来自 GitHub Actions 的 Windows 和 macOS 虚拟机。
 
 界面是一块「信号盘」：左侧边栏用单色图标，只有「概览」前有一盏灯表示整体状态——绿色放行，红色阻断，琥珀色需要处理（如检测失败、规则没生效），灰色检测中；哪一项出了问题列在概览页。浅色/深色可在 **设置 → 外观** 中切换（默认跟随系统）。概览页用一条"出口通路"（本机 ─ 白名单闸门 ─ 互联网）显示当前是放行还是阻断，下面是读数：检测间隔、上次检测、IPv6 出口、拦截引擎、VPN 守护、DNS / WebRTC。点窗口的 × 会隐藏到托盘，右键托盘图标可以退出程序。动效保持克制（导航选中项滑动、页面淡入、按钮悬停与按下、状态切换），Windows 关闭了"动画效果"时不播放。
 
@@ -35,7 +37,7 @@ Windows 版提供两个程序：
 | 出口 IP 检测 | 定时（默认 60 秒）依次查询配置的公网 IP 服务，取第一个成功结果；同时用 `NotifyIpInterfaceChange` / `NotifyUnicastIpAddressChange` / `NotifyRouteChange2` 监听网卡、地址、路由变化，网络真的变了（见下面的「网络变化的判断」）就防抖 2 秒后立即重新检测。 |
 | 防泄漏 | 默认启动时先阻断；网络变化时也先阻断，确认新出口 IP 在白名单后再放行。只有网卡地址、路由或去公网的源地址真的变了才算网络变化，系统发来的「参数刷新」类通知不会断网。 |
 | 子进程 | 每 2 秒扫描一次进程树，受控应用启动的子进程（即使是不同的 exe，含多级后代）自动加入阻断，并记录到 `learned-apps.txt`。用进程创建时间排除 PID 复用误判；`%WINDIR%` 下的系统程序不会被加入；识别到常见浏览器时不自动加入，先列为待确认（见「注意事项」）。可选同时阻断受控应用所在目录下的全部 exe（macOS 上受控应用是整个 `.app` 时网络扩展本来就覆盖整个包，不用扫描）。规则增量更新，没有放行空档。 |
-| 全局断网 | 开启后阻断时额外添加一条不带条件的兜底 Block 过滤器（四个层，`CLEAR_ACTION_RIGHT`）和若干 Permit 例外：本工具自身（按应用 ID）、回环（`FWP_CONDITION_FLAG_IS_LOOPBACK`）、DHCP（UDP 本地端口 68/546 且远端端口 67/547），以及可选的局域网网段、DNS（远端端口 53）、例外程序和例外地址。同一子层内按权重裁决：受控应用阻断 15 > 例外放行 8 > 兜底阻断 0，所以受控应用不享受这些例外。切换时同样断开非例外的 IPv4 TCP 连接。 |
+| 全局断网 | 开启后阻断时额外添加一条不带条件的兜底 Block 过滤器（四个层，`CLEAR_ACTION_RIGHT`）和若干 Permit 例外：本工具自身（按应用 ID）、回环（`FWP_CONDITION_FLAG_IS_LOOPBACK`）、DHCP（UDP 本地端口 68/546 且远端端口 67/547）、IPv6 邻居发现（ICMPv6 类型 133–137），以及可选的局域网网段、DNS（远端端口 53）、例外程序和例外地址。同一子层内按权重裁决：受控应用阻断 15 > 例外放行 8 > 兜底阻断 0，所以受控应用不享受这些例外。切换时同样断开非例外的 IPv4 TCP 连接。 |
 | 白名单 | 单个 IPv4/IPv6 地址或 CIDR 网段（如 `198.51.100.0/24`、`2001:db8::/32`）。 |
 
 ## 快速开始（图形界面）
@@ -55,9 +57,11 @@ Windows 版提供两个程序：
 
 开机自启：在 **设置** 页勾选"登录 Windows 时自动启动"。程序会注册一个任务计划程序任务，登录后以最高权限在托盘中启动，不弹出 UAC。任务不限运行时长，用电池时也会运行，并记录当前使用的配置文件路径（用 `--config` 指定的配置在登录后照样加载）。
 
-0.9.3 及以前注册的任务没有记录配置文件路径，新版本启动时会自动重新注册一次。
+界面每次启动时核对这个任务：程序已经不在原来的位置（移动过文件夹，或者换到新文件夹后删掉了旧的）时，改为启动当前这一份、用当前的配置；原来那份还在时不改，想换成现在这份就把开关关掉再打开。以前的版本注册的任务也在这时更新：0.9.3 及以前的补上配置文件路径，0.9.22 及以前的改为普通优先级（计划任务默认的优先级低于正常，电脑忙时切断会变慢）。
 
-日志在 **日志** 页查看，同时写入 exe 同目录的 `egress-guard.log`，每次启动时覆盖。
+更新到新版本：概览页提示有新版本时点「更新」（见[检查更新、一键更新](#检查更新一键更新)）。0.9.22 及以前的版本没有这个功能，要手动更新一次：先在托盘图标的菜单里选「退出程序」，用新版本的两个 exe 覆盖原来的，再打开即可，设置和记录都会保留。
+
+日志在 **日志** 页查看，同时写入 exe 同目录的 `egress-guard.log`；每次启动时把上一份改名为 `egress-guard.log.1`。
 
 如果概览页显示"拦截规则未生效"，说明 WFP 打开失败（通常是因为没有以管理员身份运行）。这时程序处于模拟模式，**不会真正阻断**。
 
@@ -79,7 +83,7 @@ Windows 版提供两个程序：
 
 <p>
   <img src="docs/leaktest-windows-light.png" width="49%" alt="Windows 泄露测试页：解析器与出口属于同一网络，未发现泄露">
-  <img src="docs/leaktest-macos-dark.png" width="49%" alt="macOS 泄露测试页（深色）：发现白名单以外的解析器和 WebRTC 公网 IP">
+  <img src="docs/leaktest-macos-light.png" width="49%" alt="macOS 泄露测试页：自动测试、可信解析器和检测源的设置">
 </p>
 
 以上截图来自 GitHub Actions：Windows 虚拟机的解析器与出口同属 AS8075，判为未泄露；macOS 虚拟机用的是 Google 公共 DNS，且 STUN 看到的公网 IP 与出口 IP 不同，所以判为泄露。
@@ -87,7 +91,7 @@ Windows 版提供两个程序：
 - DNS 检测源：主要用 [addr.tools](https://github.com/brianshea2/addr.tools) 的 dnscheck 服务（`wss://ws.dnscheck.tools/watch/<ID>` 实时推送每一个查询的来源，能看到全部解析器和 ECS，服务端开源、可以自建）；另外参考 [MyIP](https://github.com/jason5ng32/MyIP)，并行使用 ip-api、every1dns、fastly、surfshark、ipleak、browserleaks 六个「一次 HTTP 请求」式的检测源，dnscheck 连不上时也能给出结果。这六个检测源本身不太稳定，失败时会换一个新的随机子域名自动再试，最多 3 次（0.9.18 起）。这些请求不走代理，域名一定由本机系统解析器解析。dnscheck.tools 的服务器从 2026 年 12 月起只接受 TLS 1.3，而 macOS 和 Windows 10 系统自带的 TLS 最高只到 1.2，所以这一条连接用 rustls 握手（0.9.17 起），证书仍然交给系统验证。
 - 用 Cloudflare、Google 等公共解析器时，它们向外查询的 IP 不固定，可以在结果里点「信任 AS…」，按自治系统信任整个服务商。
 - 解析器和出口 IP 的归属（运营商、自治系统号、地区）来自 `api.ip.sb`；它查不到或没有给出 AS 号时，用 RIPE NCC 的 `stat.ripe.net` 补上 AS 号和名称（原来用的 `ip.addr.tools` 已被作者停用）。`api.ip.sb` 的免费接口每个 IP 每秒最多 5 次，所以查询是排开发出的（每秒最多 4 个），被拒绝（HTTP 429）时等一会儿再试一次。查询结果显示在 DNS 结果下方「检测源」一行末尾的「归属查询」，没查到时变成橙色，悬停可以看原因。
-- 自动测试（默认关闭）：在 **泄露测试 → 自动测试** 里打开「允许后台自动测试」后，界面在后台自动测试，窗口收在托盘 / 菜单栏里也照常进行。出口放行后、出口 IP 变化后等 10 秒测一次，之后默认每 60 分钟测一次（距上次测试，手动的也算）。发现泄露时发系统通知（同一出口、同样的结论只提醒一次），并写进「连接记录」。出口处于阻断、模拟模式、切换没有生效时不测试；测试期间网络、设置或阻断状态变了会停止发出后续探测，结果作废。命令行版本只在执行 `leak-test` 时测试。
+- 自动测试（默认关闭）：在 **泄露测试 → 自动测试** 里打开「允许后台自动测试」后，界面在后台自动测试，窗口收在托盘 / 菜单栏里也照常进行。出口放行后、网络或出口 IP 变化后等 10 秒测一次，之后默认每 60 分钟测一次（距上次测试，手动的也算）。发现泄露时发系统通知（同一出口、同样的结论只提醒一次），并写进「连接记录」。出口处于阻断、模拟模式、切换没有生效时不测试；测试期间网络、设置或阻断状态变了会停止发出后续探测，结果作废。命令行版本只在执行 `leak-test` 时测试。
   - 为什么默认关闭：测试本身会绕过代理直连上面的检测源和 STUN 服务器（用系统 DNS 解析检测域名，并从默认路由和每个网卡地址发 UDP）。只靠 HTTP 代理上网的用户，会因此在后台向这些第三方暴露直连的公网地址。0.9.0 保存的配置升级后同样是关闭的。
 - 测试由 Egress Guard 自己发出：Windows 上全局断网会放行本程序，所以断网时测到的是「不断网时会怎样」；macOS 上测试以当前用户身份运行，全局断网时会被 pf 拦截。
 - 两个参考项目都使用 AGPL-3.0 许可。本程序只调用它们（及上述检测源）的公开服务、按公开的协议自己实现，没有复制它们的代码。
@@ -112,7 +116,7 @@ Windows 版提供两个程序：
 
 | 模式 | 做法 |
 | --- | --- |
-| 始终阻断 IPv6（默认） | 放行时也阻断受控应用的全部 IPv6（Windows 在 WFP 的 v6 层，macOS 由网络扩展判定）。Windows 上某个应用的 IPv6 规则没能加上时，放行时先保留这个应用原来的阻断规则（IPv4 也不放行），每 5 秒重试，加上后再放行，概览页会提示。开启全局断网时阻断本机全部 IPv6，例外与全局断网相同（macOS 用 pf 的 `inet6` 规则）。 |
+| 始终阻断 IPv6（默认） | 放行时也阻断受控应用的全部 IPv6（Windows 在 WFP 的 v6 层，macOS 由网络扩展判定）。Windows 上某个应用的 IPv6 规则没能加上时，放行时先保留这个应用原来的 IPv6 阻断（IPv4 照常放行），每 5 秒重试，概览页会提示。开启全局断网时阻断本机全部 IPv6，例外与全局断网相同（macOS 用 pf 的 `inet6` 规则）。 |
 | 检查 IPv6 出口 | 每次检测时 IPv4、IPv6 **分别**检测出口（只走 IPv4、只走 IPv6，同时进行），两个都要在白名单内才放行。常见的情况是 VPN 只接管 IPv4，IPv6 流量仍然从本地网络直连出去。本机没有某个地址族的路由时不需要验证它；有路由却测不到出口（超时等）时按检测失败处理（见「检测失败时」），因为不知道这部分流量从哪里出去。VPN 不支持 IPv6 时建议改用「始终阻断」。 |
 | 不处理 | 与旧版本相同。 |
 
@@ -146,7 +150,7 @@ Windows 版提供两个程序：
 - **哪些网卡上锁**：名字是 `en` 加数字的网卡都算物理网卡，包括 Wi-Fi、网线、USB / 雷雳网卡、iPhone USB 共享网络、蓝牙共享网络。`en0` 到 `en15` 预先写进规则，之后才插上的网卡一出现就已经锁住；编号更大的网卡出现时自动补上。VPN / TUN（`utun`、`ipsec`、`ppp`）、回环、AirDrop（`awdl`）、虚拟机网桥不锁；带 T2 芯片的 Mac 上连着芯片的内部网卡（触控 ID 靠它工作）自动排除。**防泄露锁** 页的「现在的网卡」会列出哪些上了锁、哪些不受影响。
 - **放行代理程序（按账户）**：pf 分不清是哪个程序，只分得清程序以哪个账户运行。TUN 模式的代理软件（sing-box / SFM、mihomo 等）的内核以 root 运行，打开「放行以 root 运行的程序」（配置里 `allow_users = ["root"]`）后，内核按分流规则直连（direct）不受锁限制；你自己打开的应用（浏览器、聊天、下载软件）以登录账户运行，仍然被锁住。代价是其他以 root 运行的系统后台程序（苹果推送、系统更新等）和用 `sudo` 运行的命令在 VPN 断开时也能直接联网。只放行往外发起的 TCP / UDP 连接，别人从物理网卡连进来的照样拦。这些 TCP 连接 pf 不记状态，每个包按账户认（进来的只放行已有连接的回包）：拔网线切到 Wi-Fi、代理内核重启时连接来不及收尾，记下的状态会留 24 小时，之后同一端口的新连接会被当成旧连接、握手包被丢掉（代理内核报 `dial tcp …: i/o timeout`）。0.9.18 及更早的版本有这个问题，0.9.19 起不再记状态，装上锁时也会清掉物理网卡上留下的旧状态。代理服务器的 IP 仍建议填进放行地址（可以从全局断网的例外地址一键导入）：在一台用 SFM 的 Mac 上实测，只靠放行 root（0.9.18）时连代理服务器的新连接约两成会卡住 5 秒，把服务器按地址放行之后一次也没有；按地址放行的规则不认账户、不记状态，最稳。页面上会列出是哪个程序建了现在连着的 VPN 虚拟网卡、它以哪个账户运行；内核以登录账户运行的客户端和你的应用分不开，无法单独放行（页面会标出来）。
 - **IPv6**：物理网卡上 IPv6 和 IPv4 一样处理，名单外的一律拦掉（放行地址里可以填 IPv6 地址）。「IPv6」设置为始终阻断时（默认），放行的账户也只放行 IPv4：代理的直连不会用真实的 IPv6 地址出去。
-- 被拦的连接立即失败（程序马上得到「连不上」），不会一直等到超时。
+- 被拦的连接立即失败（程序马上得到「连不上」），不会一直等到超时。由网卡计算校验和时（`ifconfig` 里这块网卡带 `TXCSUM`，多见于有线网卡）例外：IPv4 的 TCP 连接同样出不去，但 macOS 不会马上告诉程序，要等到超时。
 - 开锁的那一刻，连着名单里地址的已有连接不受影响（VPN 不会断），其余已有连接的下一个包就被拦；放行账户的已有 TCP 连接也不受影响（0.9.18 及更早的版本会断开重连一次）。
 - 退出程序、停止或卸载后台服务时规则清空、锁解除；更新后台服务时有几秒钟没有锁。后台服务异常退出时规则留在 pf 里（继续锁着），重启后接管。开机后到后台服务启动之前没有锁。
 - 想知道 pf 里现在到底装了什么，看侧边栏的 **pf 规则** 页（见下面的「pf 规则页」）。
@@ -177,11 +181,27 @@ Windows 版提供两个程序：
 
 每次阻断、恢复放行都会记下时间、原因（如「VPN 断开（utun4）」「出口 IP 203.0.113.9 不在白名单内」「IPv6 出口 2001:db8::1 不在白名单内」）和当时的出口 IP，自动泄露测试发现的泄露也会记下。在侧边栏 **连接记录** 页查看，可以按类型筛选、清空。记录保存在配置文件旁的 `connection-log.jsonl`（每行一条 JSON），保留最近 1000 条。macOS 上在 `/Library/Application Support/EgressGuard/connection-log.jsonl`。
 
-## 检查更新
+## 检查更新、一键更新
 
-界面启动 20 秒后、之后每天检查一次 GitHub Releases，有新版本时在概览页顶部提示，并发一次系统通知。只提醒，不会自动下载安装：点「下载」打开对应平台的安装包。在 **设置 → 检查更新** 里可以关闭或立即检查。仓库是私有的时候需要填一个只有读取权限的 GitHub 令牌。
+界面启动 20 秒后、之后每天检查一次 GitHub Releases，有新版本时在概览页顶部提示，并发一次系统通知。点 **更新** 以后自动完成（不点就不会下载）：
 
-发布：合并到 `main` 后，如果 `Cargo.toml` 里的版本还没有发布过，`.github/workflows/release.yml` 会构建 Windows、macOS 两个安装包（`egress-guard-v<版本>-windows.zip`、`-macos.zip`），并创建标签为 `v<版本>` 的 Release。所以发新版本只需要改版本号。发布前会对同一个提交再跑一遍完整的 CI（三个平台），通过后才打包；两个安装包都会解开最终的 zip 再运行一次（版本号、文件齐全、macOS 签名和通用二进制），记录 SHA-256。Release 先建草稿（正文带本次提交的标记），上传后按大小和 SHA-256 逐个核对远端资产，确认标签指向本次提交（没有标签时先绑定到本次提交）后才公开；中途失败时保持草稿，重跑会接着用同一个草稿，已经公开的版本直接跳过。逻辑在 `scripts/release/publish.sh`，CI 用假 gh 测试各种情况（`scripts/release/test-publish.sh`）。手动运行只对 `main` 生效。
+1. 从 GitHub 下载安装包，网络中断时从断开的地方接着下载，下载完用 GitHub 记录的 SHA-256 核对内容；
+2. 换上新文件。Windows 上是两个 exe，以及同一个文件夹里的 `README.md` 和 `config.example.toml`（没有就不添加，第一行和本程序的不一样就当作是你自己的文件，不动它），macOS 上是整个 .app（换好的不带「从网上下载」的标记，不用再点一次“仍要打开”）。配置和记录不变；
+3. 启动新版本，等它准备好了旧版本才退出。新版本打不开、60 秒没有准备好时，自动换回原来的文件，旧版本继续运行。
+
+更新期间的保护：Windows 上旧版本退出之前，新版本已经按同样的设置装好一份过渡的规则，中间没有空档；macOS 上的规则由后台服务负责，它一直在运行，界面换成新版本后会接着更新后台服务，这时要输入一次密码，保护中断几秒。
+
+有未保存的修改时，保存或撤销以后才替换文件。这几种情况不能自动更新，会说明原因，这时手动更新：
+
+- 连不上 GitHub（下载不走「通过代理检测」里填的代理）；macOS 上全局断网生效时也下载不了；
+- 程序所在的文件夹不能写入；macOS 上没有把应用放进「应用程序」文件夹就直接打开（系统会在一个临时的只读位置运行它）；
+- macOS 上用自己的开发者证书签名的版本：发布的安装包没有这个签名，换上以后网络扩展不能用。
+
+macOS 上如果出现「已阻止“Egress Guard”修改 Mac 上的 App」的通知，点通知上的「允许…」，或者在「系统设置 → 隐私与安全性 → App 管理」里允许 Egress Guard，再点「重试」。
+
+在 **设置 → 检查更新** 里可以关闭或立即检查。仓库是私有的时候需要填一个只有读取权限的 GitHub 令牌。
+
+发布：合并到 `main` 后，如果 `Cargo.toml` 里的版本还没有发布过，`.github/workflows/release.yml` 会构建 Windows、macOS 两个安装包（`egress-guard-v<版本>-windows.zip`、`-macos.zip`），并创建标签为 `v<版本>` 的 Release。所以发新版本只需要改版本号。同一份代码在 PR 上已经通过完整的 CI（三个平台）时直接打包，没有时先跑一遍、通过后才打包；两个安装包都会解开最终的 zip 再运行一次（版本号、文件齐全、macOS 签名和通用二进制），记录 SHA-256。Release 先建草稿（正文带本次提交的标记），上传后按大小和 SHA-256 逐个核对远端资产，确认标签指向本次提交（没有标签时先绑定到本次提交）后才公开；中途失败时保持草稿，重跑会接着用同一个草稿，已经公开的版本直接跳过。逻辑在 `scripts/release/publish.sh`，CI 用假 gh 测试各种情况（`scripts/release/test-publish.sh`）。手动运行只对 `main` 生效。安装包的名字（带 `windows` / `macos`，`.zip`）、里面的文件名，以及新旧版本交接的约定（`src/selfupdate/handover.rs`），用户电脑上的旧版本更新时都要用到，以后的版本不能改。
 
 系统通知：Windows 用 Toast 通知，程序会在 `HKCU\Software\Classes\AppUserModelId\EgressGuard.App` 登记显示名称和图标。macOS 用系统通知中心，第一次会请求权限；被拒绝时改用 AppleScript 的 `display notification`。
 
@@ -203,7 +223,7 @@ Windows 版提供两个程序：
 $exe = "C:\Tools\egress-guard\egress-guard.exe"
 $action   = New-ScheduledTaskAction -Execute $exe -Argument "run" -WorkingDirectory (Split-Path $exe)
 $trigger  = New-ScheduledTaskTrigger -AtLogOn
-$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4
 Register-ScheduledTask -TaskName "egress-guard-cli" -Action $action -Trigger $trigger -Settings $settings -RunLevel Highest
 ```
 
@@ -258,11 +278,11 @@ macOS 版与 Windows 版共用同一套检测、决策逻辑和界面（侧边�
 
 <p>
   <img src="docs/macos-blocked-light.png" width="49%" alt="macOS 概览：出口 IP 不在白名单，全部网络已阻断">
-  <img src="docs/macos-allowed-dark.png" width="49%" alt="macOS 概览（深色）：出口 IP 命中白名单，已放行">
+  <img src="docs/macos-setup-light.png" width="49%" alt="首次打开：安装后台服务">
 </p>
 <p>
-  <img src="docs/macos-network-light.png" width="49%" alt="macOS 全局断网设置页">
-  <img src="docs/macos-setup-light.png" width="49%" alt="首次打开：安装后台服务">
+  <img src="docs/macos-leaklock-light.png" width="49%" alt="macOS 防泄露锁：物理网卡已锁住">
+  <img src="docs/macos-pfrules-light.png" width="49%" alt="macOS pf 规则页：检查结果和防泄露锁的规则">
 </p>
 
 以上截图来自 GitHub Actions 的 macOS 虚拟机，CI 每次都会真实安装后台服务并验证断网与恢复。菜单栏图标：<img src="docs/macos-menubar.png" height="22" alt="菜单栏中的红色盾牌图标">
@@ -289,7 +309,7 @@ pf 只认地址、端口和用户，分不清是哪个应用发出的连接。ma
 
 菜单栏图标颜色与 Windows 托盘相同：绿色放行，红色阻断，灰色检测中/未连接，黄色表示规则没有真正生效（模拟模式，或者全局断网没开、出口 IP 不在白名单也不会断网）。点关闭按钮只是隐藏窗口；菜单栏图标里选「退出并解除阻断」会让后台服务移除全部规则并停止，下次打开界面时服务会自动重新启动。
 
-**更新到新版本**不需要先卸载后台服务：菜单栏图标里选「退出并解除阻断」，把新的 Egress Guard.app 拖进「应用程序」替换旧的，再打开。界面发现后台服务的版本和自己不一样时，概览页顶部会出现「后台服务需要更新」，点 **更新后台服务…** 输入一次密码即可；白名单、受控应用等配置和「开机自动启动」设置都会保留。
+**更新到新版本**：概览页提示有新版本时点「更新」，换好以后输入一次密码更新后台服务（见[检查更新、一键更新](#检查更新一键更新)）。0.9.22 及以前的版本没有这个功能，要手动更新一次，不需要先卸载后台服务：菜单栏图标里选「退出并解除阻断」，把新的 Egress Guard.app 拖进「应用程序」替换旧的，再打开。界面发现后台服务的版本和自己不一样时，概览页顶部会出现「后台服务需要更新」，点 **更新后台服务…** 输入一次密码即可；白名单、受控应用等配置和「开机自动启动」设置都会保留。把 Egress Guard.app 移到别处后也打开一次，登录时启动的位置会跟着更新。
 
 ### macOS 工作原理
 
@@ -344,7 +364,7 @@ scripts/macos/bundle.sh --universal  # Apple 芯片 + Intel 通用版本
 
 单元测试（白名单匹配、IP 解析、决策逻辑、pf 规则生成、本地通信协议）可在任意平台运行：`cargo test`。
 
-CI（`.github/workflows/ci.yml`）在 Linux、Windows、macOS 上测试和构建；macOS 任务还会编译网络扩展、运行它的 Swift 单元测试，并在 GitHub 的 Mac 虚拟机上安装后台服务，实际验证全局断网、例外地址、白名单放行、退出恢复，以及后台服务向网络扩展推送规则的协议（`scripts/macos/ci-e2e.sh`）。
+CI（`.github/workflows/ci.yml`）在 Linux、Windows、macOS 上测试和构建；Windows 任务还会装上真实的 WFP 规则，核对按应用断网、全局断网和它的例外、防泄露锁、IPv6 阻断时的实际连接（`tests/win_wfp.rs`）；macOS 任务还会编译网络扩展、运行它的 Swift 单元测试，并在 GitHub 的 Mac 虚拟机上安装后台服务，实际验证全局断网、例外地址、白名单放行、退出恢复，以及后台服务向网络扩展推送规则的协议（`scripts/macos/ci-e2e.sh`）。这两个任务还会真的做一遍一键更新：编译一个版本号更小的旧版本，由它从假的 GitHub 发布页更新到这次构建的版本，包括下载中途断开、新版本打不开时换回来，并检查更新期间受控应用有没有连上过网（`scripts/ci/update-windows.ps1`、`scripts/macos/ci-update.sh`）。
 
 ## 代码结构
 
@@ -365,6 +385,8 @@ src/
   vpn.rs            VPN 网卡识别与断线检查
   eventlog.rs       连接记录（阻断、放行、泄露，JSON 行文件）
   update.rs         检查 GitHub Releases 上的新版本
+  selfupdate/       一键更新：下载并核对（download.rs）、换上新文件（swap.rs）、新旧版本交接（handover.rs）
+  interim.rs        一键更新时，新版本在旧版本退出之前装的过渡规则（Windows）
   leaktest/         泄露测试：判定逻辑（mod.rs）、DNS（dns.rs）、WebRTC（webrtc.rs）、STUN 客户端（stun.rs）、网卡地址（ifaces.rs）
   controller.rs     阻断/放行决策逻辑，Firewall 抽象，dry-run 后端
   blockall.rs       全局断网的例外规则（局域网网段、DNS、DHCP 端口）
@@ -376,9 +398,10 @@ src/
   gui/lock.rs       「防泄露锁」页
   gui/pfview.rs     「pf 规则」页（macOS）
   gui/auto.rs       界面的后台任务：自动泄露测试、检查更新
+  gui/update.rs     新版本提示、更新的进度，设置里的「检查更新」
   gui/notify.rs     系统通知（Windows Toast、macOS 通知中心）
   gui/backend.rs    界面背后的引擎：本进程（Windows）或后台服务（macOS）
-  gui/theme.rs      苹果风格配色、样式和自绘控件（开关、分段控件、卡片、图标）
+  gui/theme.rs      配色、样式和自绘控件（开关、分段控件、卡片、图标）
   gui/tray.rs       系统托盘（独立消息循环线程）
   gui/tray_mac.rs   macOS 菜单栏图标
   gui/icons.rs      运行时绘制的状态图标
@@ -399,6 +422,7 @@ macos/Bridge/       界面调用的网络扩展管理和系统通知（Swift，�
 macos/Tests/        Swift 单元测试与协议测试客户端
 assets/             exe 图标、界面程序清单（requireAdministrator）
 scripts/macos/      .app 打包、Info.plist、CI 端到端测试
+scripts/ci/         CI 用：假的 GitHub 发布页、Windows 上的一键更新测试
 ```
 
 在 Linux 上可以预览界面布局（没有托盘和 WFP，会进入模拟模式）：`cargo run --bin egress-guard-gui -- config.toml`。

@@ -29,8 +29,7 @@ pub trait Backend: Send + Sync {
     fn clear_learned(&self);
     /// 确认一并阻断识别到的浏览器。
     fn confirm_child(&self, path: &std::path::Path);
-    /// 校验、保存并应用配置。
-    /// 保存并应用配置，返回配置版本（0 表示不知道，例如旧版本的后台服务）。
+    /// 校验、保存并应用配置，返回配置版本（0 表示不知道，例如旧版本的后台服务）。
     /// 引擎应用后 [`crate::engine::Status::config_version`] 会追上这个版本。
     fn apply(&self, cfg: &Config) -> Result<u64>;
     fn logs(&self) -> Vec<String>;
@@ -69,6 +68,8 @@ pub trait Backend: Send + Sync {
     }
     /// 退出程序：移除全部阻断规则后结束进程。
     fn quit(&self) -> !;
+    /// 一键更新：新版本已经准备好接替，结束本进程。macOS 的后台服务不停，继续保护。
+    fn hand_over(&self) -> !;
 }
 
 /// 引擎在界面进程里运行。
@@ -153,6 +154,31 @@ impl Backend for Local {
         let _ = self.engine.shutdown();
         std::process::exit(0);
     }
+
+    fn hand_over(&self) -> ! {
+        // 引擎停不下来也要退出：新版本在等着，它的过渡规则已经装好了
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            end_process()
+        });
+        let _ = self.engine.shutdown();
+        end_process()
+    }
+}
+
+/// 马上结束进程，不运行 atexit、DLL 卸载时的清理：从后台线程退出时，主线程还在用窗口和显卡，清理会和它冲突。
+fn end_process() -> ! {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(0)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(0)
 }
 
 #[cfg(target_os = "macos")]
@@ -345,7 +371,7 @@ mod remote {
 
         fn set_autostart(&self, on: bool) -> Result<()> {
             let exe = std::env::current_exe()?;
-            if on && exe.to_string_lossy().contains("/AppTranslocation/") {
+            if on && service::translocated(&exe) {
                 anyhow::bail!("请先把 Egress Guard 移到「应用程序」文件夹，从那里打开后再开启");
             }
             // 后台服务开机启动 + 界面登录时在菜单栏启动
@@ -386,10 +412,12 @@ mod remote {
 
         fn install_service(&self) -> Result<()> {
             let cli = Self::cli_path()?;
-            service::run_as_admin(
-                &[&cli.to_string_lossy(), "service", "install"],
-                "Egress Guard 要安装后台服务，用 pf 防火墙在出口 IP 不在白名单时断网。",
-            )
+            let why = if matches!(self.service(), ServiceState::Running { .. }) {
+                concat!("Egress Guard 要把后台服务更新到 ", env!("CARGO_PKG_VERSION"), "。更新期间保护会中断几秒。")
+            } else {
+                "Egress Guard 要安装后台服务，用 pf 防火墙在出口 IP 不在白名单时断网。"
+            };
+            service::run_as_admin(&[&cli.to_string_lossy(), "service", "install"], why)
         }
 
         fn uninstall_service(&self) -> Result<()> {
@@ -445,6 +473,10 @@ mod remote {
                 }
             }
             std::process::exit(0);
+        }
+
+        fn hand_over(&self) -> ! {
+            super::end_process()
         }
     }
 

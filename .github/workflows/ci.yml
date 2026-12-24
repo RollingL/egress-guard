@@ -4,9 +4,21 @@ on:
   push:
     branches: [main]
   pull_request:
+  # 手动运行时可以选 macOS 作业用哪种机器：GitHub 的 Apple 芯片机器不够用时，排队 15 分钟还没排上，
+  # 作业就被取消（The job was not acquired by Runner），这时改用 Intel 的
   workflow_dispatch:
+    inputs:
+      macos:
+        description: macOS 作业用哪种机器
+        type: choice
+        options: [macos-latest, macos-26-intel]
+        default: macos-latest
   # 发布工作流在打包前调用一次，保证发布的提交本身通过了全部测试
   workflow_call:
+    inputs:
+      macos:
+        type: string
+        default: macos-latest
 
 concurrency:
   # 被发布工作流调用时 github.workflow 是「发布」，不会与 main 上的 CI 互相取消
@@ -46,6 +58,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # 装上真实的 WFP 规则，看连接是不是真的断了、该放行的是不是还通（不到一分钟，期间一直放行 GitHub 的运行器）
+      - name: 真实切断测试（按应用断网、全局断网、防泄露锁、IPv6）
+        timeout-minutes: 10
+        env:
+          EGRESS_GUARD_WFP_TEST: 1
+        run: cargo test --test win_wfp -- --nocapture
       - run: cargo build --release
       # C 运行库静态链接（.cargo/config.toml）：程序不能依赖 VCRUNTIME140.dll，干净的 Windows 上没有它。
       # 这台虚拟机装着 Visual Studio，运行一下看不出来，只能查程序导入的 DLL
@@ -287,6 +305,18 @@ jobs:
           Start-Sleep 2
           Capture 'notification.png' $false
           Get-ChildItem $shots | Select-Object Name, Length
+      - name: 上一个发布的安装包（测试它能不能更新到这次的版本）
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          p=$(scripts/ci/last-release.sh windows target/published)
+          echo "PUBLISHED=$p" >> "$GITHUB_ENV"
+      # 编译一个版本号更小的旧版本，由它从假的 GitHub 更新到上面构建的版本；期间受控应用一次也不能连上网
+      - name: 一键更新（下载中断、新版本打不开、更新期间不断保护）
+        shell: pwsh
+        timeout-minutes: 15
+        run: scripts\ci\update-windows.ps1 -New target\release -Mesa "$env:RUNNER_TEMP\mesa\x64" -Shots "$env:RUNNER_TEMP\shots" -Published $env:PUBLISHED
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -302,14 +332,14 @@ jobs:
 
   macos:
     name: macOS 构建与端到端测试
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos || 'macos-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: x86_64-apple-darwin
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
@@ -330,6 +360,15 @@ jobs:
       - name: 端到端测试（pf 全局断网、按应用断网的规则推送）
         timeout-minutes: 30
         run: scripts/macos/ci-e2e.sh
+      - name: 上一个发布的安装包（测试它能不能更新到这次的版本）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          p=$(scripts/ci/last-release.sh macos target/published)
+          echo "PUBLISHED=$p" >> "$GITHUB_ENV"
+      - name: 一键更新（下载中断、新版本打不开、由登录项启动时）
+        timeout-minutes: 15
+        run: scripts/macos/ci-update.sh "$PUBLISHED"
       # 测试超时、被取消时脚本自己的清理不一定来得及运行，防泄露锁可能还锁着网卡：
       # 卸载后台服务、清掉测试装的 pf 规则，后面的上传才连得上 GitHub
       - name: 清理端到端测试留下的后台服务和 pf 规则

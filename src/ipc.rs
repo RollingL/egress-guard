@@ -170,7 +170,6 @@ fn peer_uid(s: &UnixStream) -> Option<u32> {
     (r == 0).then_some(cred.uid)
 }
 
-/// root、与服务相同的用户，以及（macOS）管理员组成员可以修改设置。
 /// 读配置的回复：GitHub 令牌、代理地址里的用户名密码只给能修改设置的账户（管理员）。
 /// 其他账户读到的配置里没有令牌，代理显示为 `***`（他们也不能保存设置，不会把 *** 写回去）。
 fn config_for(mut raw: RawConfig, admin: bool) -> RawConfig {
@@ -181,6 +180,7 @@ fn config_for(mut raw: RawConfig, admin: bool) -> RawConfig {
     raw
 }
 
+/// root、与服务相同的用户，以及（macOS）管理员组成员可以修改设置。
 fn may_modify(uid: u32) -> bool {
     uid == 0 || uid == unsafe { libc::geteuid() } || is_admin(uid)
 }

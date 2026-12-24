@@ -286,9 +286,8 @@ pub fn run(
 
 /// 「一次 HTTP 请求」式的检测源每个最多试几次。每次 [`HttpSource::url`] 都换一个新的随机子域名。
 ///
-/// 这些检测源本来就不稳：browserleaks 的权威 DNS 对一大半随机名字回答「不存在」，fastly 经常对不上号
-/// （回答 not found）；经过 TUN 模式的代理时，同时发出的连接里偶尔有一条被代理掐断
-/// （「peer disconnected」「通过错误关闭连接」）。换个名字再试一次多半就好了。
+/// 这些检测源本来就不稳：fastly 经常对不上号（回答 not found）；经过 TUN 模式的代理时，同时发出的连接里
+/// 偶尔有一条被代理掐断（「peer disconnected」「通过错误关闭连接」）。换个名字再试一次多半就好了。
 const HTTP_ATTEMPTS: u32 = 3;
 /// 从第一次开始过了这么久就不再重试（单次请求的超时是 10 秒；整个测试不为重试多等太久）。
 const HTTP_RETRY_WITHIN: Duration = Duration::from_secs(8);
@@ -374,8 +373,11 @@ impl HttpSource {
             HttpSource::Every1Dns => format!("https://{}.map.help.every1dns.net/", random_label(32)),
             HttpSource::Fastly => format!("https://{}.u.fastly-analytics.com/debug_resolver", random_label(30)),
             HttpSource::Surfshark => format!("https://{}.ipv4.surfsharkdns.com/", random_label(13)),
-            HttpSource::IpLeak => format!("https://{}-1.ipleak.net/dnsdetection/", random_label(40)),
-            HttpSource::BrowserLeaks => format!("https://{}.dns4.browserleaks.net/", random_label(12)),
+            // 会话名要正好 40 个字符，并且只用数字：它区分大小写，而有的解析器（例如 Google 的公共 DNS）为了防伪造应答，
+            // 查询时随机改变字母的大小写，查询就记到了别的会话里，回来取的结果总是空的
+            HttpSource::IpLeak => format!("https://{}-1.ipleak.net/dnsdetection/", random_digits(40)),
+            // 名字里有字母时，它的权威 DNS 对其中一小半回答「不存在」；只用数字就不会
+            HttpSource::BrowserLeaks => format!("https://{}.dns4.browserleaks.net/", random_digits(12)),
         }
     }
 
@@ -448,6 +450,11 @@ fn random_label(n: usize) -> String {
         r /= ABC.len() as u64;
     }
     s
+}
+
+/// 随机的数字标签。
+fn random_digits(n: usize) -> String {
+    (0..n).map(|_| char::from(b'0' + (super::random_u64() % 10) as u8)).collect()
 }
 
 /// 连接 `addrs` 中的一个（Happy Eyeballs，RFC 8305）：按地址族交替排列，先连第一个；每隔 [`CONNECT_STAGGER`]
@@ -959,6 +966,10 @@ mod tests {
             let url = s.url();
             assert!(url.starts_with("http") && url.is_ascii(), "{url}");
         }
+        // 会话名区分大小写，解析器可能改变字母的大小写：只能用数字
+        let url = HttpSource::IpLeak.url();
+        let session = url.trim_start_matches("https://").trim_end_matches("-1.ipleak.net/dnsdetection/");
+        assert!(session.len() == 40 && session.bytes().all(|b| b.is_ascii_digit()), "{url}");
         let l = random_label(40);
         assert_eq!(l.len(), 40);
         assert!(l.as_bytes()[0].is_ascii_lowercase());

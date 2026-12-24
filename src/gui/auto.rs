@@ -143,7 +143,8 @@ impl LeakScheduler {
     }
 
     fn run(self) {
-        // 上一次的出口（不含代次：网络抖一下而出口没变时不必重测）
+        // 上一次的出口。不再是「放行」时清空，网络变化后重新检测期间也一样：
+        // 换了网络、出口没变时也要重测，DNS 可能跟着网络变了
         let mut last_key: Option<(IpAddr, Option<IpAddr>)> = None;
         // 网络变化后计划的那次测试；进入放行状态的时刻
         let mut change_at: Option<Instant> = None;
@@ -254,6 +255,8 @@ pub struct UpdateState {
     pub checked_at: Option<String>,
     /// 最新的发布版本（检查成功时）。
     pub latest: Option<Release>,
+    /// 查到 `latest` 时用的仓库和令牌，下载安装包也用它们。
+    pub source: UpdateConfig,
     pub error: Option<String>,
 }
 
@@ -313,6 +316,7 @@ impl UpdateChecker {
                     log::info!("检查更新：最新版本 {}，当前 {}", rel.version, update::CURRENT);
                     st.error = None;
                     st.latest = Some(rel);
+                    st.source = cfg;
                     wait = CHECK_EVERY;
                 }
                 Err(e) => {
@@ -334,7 +338,7 @@ impl UpdateChecker {
                 if first {
                     notify::show(
                         &format!("Egress Guard {} 已发布", rel.version),
-                        &format!("当前 {}。打开 Egress Guard 下载新版本。", update::CURRENT),
+                        &format!("当前 {}。打开 Egress Guard 可以一键更新。", update::CURRENT),
                     );
                 }
             }

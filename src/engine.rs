@@ -46,7 +46,6 @@ pub enum Event {
     NetworkChanged,
     /// 立即检测一次出口 IP。
     CheckNow,
-    /// 应用新配置。
     /// 应用新配置；第二项是保存时分配的配置版本（单调递增），应用后写入 [`Status::config_version`]。
     Reconfigure(Box<Config>, u64),
     /// 退出（移除全部阻断规则）。

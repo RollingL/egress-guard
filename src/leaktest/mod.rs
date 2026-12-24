@@ -5,7 +5,7 @@
 //! - WebRTC（[`webrtc`]）：像浏览器收集 ICE 候选地址那样，列出本机各网卡的地址（host 候选），
 //!   并从默认路由和每个网卡分别向 STUN 服务器发送绑定请求（srflx 候选），看 UDP 从哪个公网 IP 出去。
 //!
-//! 测试只在用户手动点「开始测试」或运行 `egress-guard leak-test` 时进行，不会定时运行。
+//! 用户点「开始测试」、运行 `egress-guard leak-test` 时测试；界面打开了自动测试时也在后台定时测（见 gui/auto.rs，默认关闭）。
 
 pub mod dns;
 pub mod ifaces;

@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
-use crate::blockall::lan_nets;
+use crate::blockall::allowed_nets;
 
 /// 这个平台的拦截后端有没有实现防泄露锁。没有实现时界面不显示这一页，配置里开了也不生效。
 /// 每个平台各占一行，各自实现后把自己那一行改成 true。
@@ -69,13 +69,7 @@ pub fn valid_user(s: &str) -> bool {
 impl LeakLockPolicy {
     /// 物理网卡上放行的全部远端网段：局域网（开启时）加上名单里的地址，去重。
     pub fn nets(&self) -> Vec<IpNet> {
-        let mut v: Vec<IpNet> = if self.allow_lan { lan_nets() } else { Vec::new() };
-        for n in self.allow_remote.iter().map(|n| n.trunc()) {
-            if !v.contains(&n) {
-                v.push(n);
-            }
-        }
-        v
+        allowed_nets(self.allow_lan, &self.allow_remote)
     }
 
     /// 物理网卡上能不能连这个远端地址（不含 DHCP、邻居发现这些始终放行的）。

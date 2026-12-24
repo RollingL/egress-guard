@@ -419,9 +419,19 @@ impl Config {
     /// - 配置文件不存在、但副本还在（例如被误删）：用副本恢复（[`Loaded::LastGood`]），副本不能被默认配置覆盖；
     /// - 其他情况（包括无法判断文件是否存在的权限、I/O 错误）：见 [`Config::load_recovering`]。
     pub fn load_startup(path: &Path) -> Loaded {
+        Self::load_startup_with(path, true)
+    }
+
+    /// 启动时会读到的配置，但只看不动：不更新最近有效配置的副本，不另存有误的文件
+    /// （一键更新时旧版本还在运行、还会写这些文件）。
+    pub fn peek_startup(path: &Path) -> Loaded {
+        Self::load_startup_with(path, false)
+    }
+
+    fn load_startup_with(path: &Path, write: bool) -> Loaded {
         let exists = |p: &Path| !matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
         if exists(path) {
-            return Self::load_recovering(path);
+            return Self::load_recovering_with(path, write);
         }
         if !exists(&last_good_path(path)) {
             return Loaded::Missing;
@@ -434,6 +444,11 @@ impl Config {
     ///
     /// 成功读取后顺便更新最近有效配置。
     pub fn load_recovering(path: &Path) -> Loaded {
+        Self::load_recovering_with(path, true)
+    }
+
+    /// `write`：要不要更新副本、另存有误的文件。
+    fn load_recovering_with(path: &Path, write: bool) -> Loaded {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
@@ -457,11 +472,16 @@ impl Config {
         match Self::parse_lenient(&text) {
             Ok(cfg) => {
                 // 副本按校验后的配置重新生成（不是原文）：原文里写错、被忽略的一节可能带着令牌等凭据
-                cfg.write_last_good(path);
+                if write {
+                    cfg.write_last_good(path);
+                }
                 Loaded::Ok(cfg)
             }
             Err(e) => {
                 let error = format!("配置文件 {} 有误：{e:#}", path.display());
+                if !write {
+                    return Self::from_last_good(path, error, None);
+                }
                 // 原文件可能含令牌等凭据：另存的副本一律只让所有者读写
                 let broken = broken_path(path);
                 let broken = match write_atomic(&broken, text.as_bytes(), Some(true)) {
@@ -555,7 +575,7 @@ impl Config {
         let whitelist = raw
             .whitelist
             .iter()
-            .map(|s| parse_net(s))
+            .map(|s| parse_net(s).context("白名单条目有误"))
             .collect::<Result<Vec<_>>>()?;
         for app in &raw.apps {
             if !is_absolute_app_path(&app.to_string_lossy()) {
@@ -568,12 +588,7 @@ impl Config {
             }
         }
         let mut block_all = raw.block_all;
-        block_all.allow_remote = block_all
-            .allow_remote
-            .iter()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| parse_net(s).map(|n| format_net(&n)).with_context(|| "例外地址有误"))
-            .collect::<Result<Vec<_>>>()?;
+        block_all.allow_remote = net_list(&block_all.allow_remote).context("例外地址有误")?;
         if raw.detect.services.iter().all(|s| s.trim().is_empty()) {
             bail!("至少需要一个出口 IP 查询服务");
         }
@@ -656,14 +671,7 @@ impl Config {
             }
         }
         let mut leak_lock = raw.leak_lock;
-        let mut allow: Vec<String> = Vec::new();
-        for s in leak_lock.allow_remote.iter().filter(|s| !s.trim().is_empty()) {
-            let net = format_net(&parse_net(s).with_context(|| "防泄露锁的放行地址有误")?);
-            if !allow.contains(&net) {
-                allow.push(net);
-            }
-        }
-        leak_lock.allow_remote = allow;
+        leak_lock.allow_remote = net_list(&leak_lock.allow_remote).context("防泄露锁的放行地址有误")?;
         let mut users: Vec<String> = Vec::new();
         for u in leak_lock.allow_users.iter().map(|u| u.trim()).filter(|u| !u.is_empty()) {
             if !crate::leaklock::valid_user(u) {
@@ -1039,7 +1047,19 @@ pub fn parse_net(s: &str) -> Result<IpNet> {
     if let Ok(ip) = s.parse::<IpAddr>() {
         return Ok(IpNet::from(normalize(ip)));
     }
-    bail!("白名单条目无法解析为 IP 或 CIDR: {s:?}")
+    bail!("无法解析为 IP 或 CIDR: {s:?}")
+}
+
+/// 地址列表换成规范写法：跳过空行，去掉重复的。
+fn net_list(list: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for s in list.iter().filter(|s| !s.trim().is_empty()) {
+        let net = format_net(&parse_net(s)?);
+        if !out.contains(&net) {
+            out.push(net);
+        }
+    }
+    Ok(out)
 }
 
 /// 单个主机显示为纯 IP，网段显示为 CIDR。
@@ -1225,14 +1245,18 @@ apps = ['C:\Program Files\App\app.exe']
         let cfg = Config::parse(SAMPLE).unwrap();
         assert!(cfg.block_all_policy().is_none());
         let cfg = Config::parse(&format!(
-            "{SAMPLE}\n[block_all]\nenabled=true\nallow_dns=false\nallow_apps=['C:\\vpn\\vpn.exe']\nallow_remote=[\"198.51.100.7\", \"203.0.113.9/24\"]"
+            "{SAMPLE}\n[block_all]\nenabled=true\nallow_dns=false\nallow_apps=['C:\\vpn\\vpn.exe']\nallow_remote=[\"198.51.100.7\", \"203.0.113.9/24\", \"198.51.100.7/32\"]"
         ))
         .unwrap();
         let p = cfg.block_all_policy().unwrap();
         assert!(p.allow_lan && !p.allow_dns);
         assert_eq!(p.allow_apps.len(), 1);
-        assert_eq!(cfg.block_all.allow_remote, vec!["198.51.100.7", "203.0.113.0/24"]);
-        assert!(Config::parse(&format!("{SAMPLE}\n[block_all]\nallow_remote=[\"x\"]")).is_err());
+        assert_eq!(cfg.block_all.allow_remote, vec!["198.51.100.7", "203.0.113.0/24"], "规范化、去重");
+        // 写不对时说清楚是哪个列表里的
+        let err = |toml: String| format!("{:#}", Config::parse(&toml).unwrap_err());
+        let e = err(format!("{SAMPLE}\n[block_all]\nallow_remote=[\"x\"]"));
+        assert!(e.contains("例外地址有误") && e.contains("\"x\"") && !e.contains("白名单"), "{e}");
+        assert!(err("whitelist = [\"x\"]\napps = []".into()).contains("白名单条目有误"));
         assert!(Config::parse(&format!("{SAMPLE}\n[block_all]\nallow_apps=['vpn.exe']")).is_err());
     }
 

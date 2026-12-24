@@ -1,4 +1,4 @@
-//! 图形界面（eframe/egui），苹果风格：侧边栏导航、大标题、分组圆角卡片、开关控件，
+//! 图形界面（eframe/egui），「信号盘」风格：侧边栏导航、大标题、分组圆角卡片、开关控件，
 //! 浅色/深色跟随系统。另有系统托盘（Windows）/ 菜单栏图标（macOS）。
 
 mod auto;
@@ -12,6 +12,7 @@ mod pfview;
 mod platform;
 mod services;
 mod theme;
+mod update;
 #[cfg(windows)]
 mod tray;
 #[cfg(target_os = "macos")]
@@ -34,6 +35,8 @@ use crate::config::{self, parse_net, Appearance, ChildMode, Config, FailMode, Ip
 use crate::discovery::Source;
 use crate::engine::{self, Status};
 use crate::eventlog::Kind;
+use crate::interim::Interim;
+use crate::selfupdate::handover;
 use backend::{Backend, ServiceState};
 use icons::Shade;
 use platform::procs;
@@ -102,6 +105,18 @@ pub struct Options {
     pub run_leak_test: bool,
     /// 打开时页面向下滚动的距离（截图用）。
     pub scroll: Option<f32>,
+    /// 立即检查更新，有新版本就开始更新（CI 用）。
+    pub auto_update: bool,
+    /// 由旧版本启动、来接替它（一键更新）。
+    pub takeover: Option<Takeover>,
+}
+
+/// 一键更新后接替旧版本，见 [`crate::selfupdate::handover`]。
+pub struct Takeover {
+    /// 旧版本号。
+    pub from: String,
+    /// 旧版本退出以后才能做的：取得单实例锁、打开日志文件等。
+    pub begin: Box<dyn FnOnce()>,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -415,6 +430,10 @@ struct App {
     update: Arc<Mutex<auto::UpdateState>>,
     /// 「立即检查更新」。
     update_tx: mpsc::Sender<config::UpdateConfig>,
+    /// 一键更新的进度。
+    updates: update::UpdateUi,
+    /// 配置文件（一键更新后，新版本用同一份）。
+    config_path: PathBuf,
     gui_state: auto::GuiState,
     /// 「VPN 守护」网卡名称的文本框。
     vpn_text: String,
@@ -484,8 +503,42 @@ fn load_config(path: &std::path::Path) -> Result<(Config, Option<String>)> {
     }
 }
 
+/// 等旧版本退出最多等多久。它收到「准备好了」以后马上就退出，引擎停不下来时最多拖 10 秒。
+const TAKEOVER_WAIT: Duration = Duration::from_secs(15);
+
+/// 接替旧版本：本进程能打开窗口、能装上阻断规则以后，让旧版本退出；之后才读配置、启动引擎。
+/// 返回的过渡规则要留到引擎装好自己的规则。
+fn take_over(t: Takeover, config_path: &std::path::Path) -> Result<Option<Interim>> {
+    #[cfg(windows)]
+    let rules = crate::interim::install(config_path, || Ok(Box::new(crate::win::wfp::open_interim()?)))?;
+    // macOS 的规则由后台服务管，它一直在运行
+    #[cfg(not(windows))]
+    let rules = {
+        let _ = config_path;
+        None
+    };
+    let gone = handover::ready_and_wait(TAKEOVER_WAIT);
+    (t.begin)();
+    log::info!("已从 {} 更新到 {}{}", t.from, crate::update::CURRENT, if gone { "" } else { "（旧版本没有按时退出）" });
+    Ok(rules)
+}
+
 pub fn run(opts: Options) -> Result<()> {
-    let (cfg, load_error) = load_config(&opts.config_path)?;
+    let taking_over = Arc::new(AtomicBool::new(opts.takeover.is_some()));
+    let waiting = taking_over.clone();
+    run_app(opts, taking_over).inspect_err(|e| {
+        if waiting.load(Ordering::SeqCst) {
+            // 旧版本还在运行：告诉它原因，由它恢复原来的文件、提示用户
+            handover::report_failure(&format!("{e:#}"));
+            std::process::exit(1);
+        }
+    })
+}
+
+/// `taking_over`：还没有接替旧版本（接替之后变为 false）。
+fn run_app(mut opts: Options, taking_over: Arc<AtomicBool>) -> Result<()> {
+    // 接替旧版本时，等它退出以后再读：它退出之前还可能保存配置
+    let loaded = if opts.takeover.is_none() { Some(load_config(&opts.config_path)?) } else { None };
 
     let viewport = egui::ViewportBuilder::default()
         .with_title(if UNIFIED_TITLEBAR { "Egress Guard" } else { WINDOW_TITLE })
@@ -509,6 +562,17 @@ pub fn run(opts: Options) -> Result<()> {
             #[cfg(not(target_os = "macos"))]
             let window_view = None;
             let ctx = cc.egui_ctx.clone();
+            let updated_from = opts.takeover.as_ref().map(|t| t.from.clone());
+            let interim = match opts.takeover.take() {
+                Some(t) => take_over(t, &opts.config_path)?,
+                None => None,
+            };
+            taking_over.store(false, Ordering::SeqCst);
+            update::clean_up();
+            let (cfg, load_error) = match loaded {
+                Some(l) => l,
+                None => load_config(&opts.config_path)?,
+            };
             let status = Arc::new(Mutex::new(Status::default()));
             let (tray_tx, tray_rx) = mpsc::channel();
 
@@ -517,7 +581,12 @@ pub fn run(opts: Options) -> Result<()> {
                 let ctx = ctx.clone();
                 // 托盘只在显示的内容变了时更新
                 let last_tray: Mutex<Option<tray::TrayState>> = Mutex::new(None);
+                let interim = Mutex::new(interim);
                 Arc::new(move |s: &Status| {
+                    // 引擎第一次报告状态时已经装好了自己的规则：过渡规则可以撤了
+                    if s.running && !s.simulated {
+                        interim.lock().unwrap().take();
+                    }
                     *status.lock().unwrap() = s.clone();
                     notify_new_pending(s);
                     let t = tray_state(s);
@@ -561,12 +630,23 @@ pub fn run(opts: Options) -> Result<()> {
             let (update_tx, update_rx) = mpsc::channel();
             auto::UpdateChecker { config: shared_cfg.clone(), state: update.clone(), manual: update_rx, ctx: ctx.clone() }
                 .spawn();
+            if opts.auto_update {
+                let _ = update_tx.send(raw.update.clone());
+            }
+            if let (true, Some(from)) = (opts.start_minimized, updated_from.clone()) {
+                // 更新时窗口收着：没有别的地方能看到结果
+                std::thread::spawn(move || {
+                    notify::show(&format!("Egress Guard 已更新到 {}", crate::update::CURRENT), &format!("之前是 {from}。"));
+                });
+            }
             Ok(Box::new(App {
                 leak,
                 shared_cfg,
                 auto_leak,
                 update,
                 update_tx,
+                updates: update::UpdateUi::new(updated_from, opts.auto_update),
+                config_path: opts.config_path,
                 gui_state: auto::GuiState::load(),
                 vpn_text: raw.vpn.interfaces.join("\n"),
                 adapters: (None, Vec::new()),
@@ -1084,10 +1164,15 @@ impl App {
         services::ProbeSettings::from_config(&self.draft.detect, family)
     }
 
-    /// macOS 的全局断网（pf）只放行后台服务自己的检测，界面发出的检测请求在断网期间也会被切断。
+    /// 界面自己的网络请求（检测查询服务、下载更新）现在也被切断。
+    /// macOS 的全局断网（pf）只放行后台服务自己的检测，界面发出的请求在断网期间也会被切断。
     /// Windows 上引擎就在界面进程里，规则放行本程序，不受影响。
+    fn own_traffic_blocked(&self) -> bool {
+        cfg!(target_os = "macos") && self.applied.block_all.enabled && self.status.lock().unwrap().blocked
+    }
+
     fn probe_blocked_note(&self, ui: &mut egui::Ui, p: &Palette) {
-        if cfg!(target_os = "macos") && self.applied.block_all.enabled && self.status.lock().unwrap().blocked {
+        if self.own_traffic_blocked() {
             theme::footnote(ui, p, "全局断网生效中，这里的检测会失败。");
         }
     }
@@ -1098,15 +1183,16 @@ impl App {
             return;
         }
         match parse_net(&entry) {
-            Ok(_) if self.draft.whitelist.iter().any(|e| e == &entry) => {
+            // 按网段比较：`203.0.113.7` 和 `203.0.113.7/32` 是同一条
+            Ok(net) if self.draft.whitelist.iter().any(|e| parse_net(e).is_ok_and(|n| n == net)) => {
                 self.entry_error = Some("该条目已存在".into());
             }
-            Ok(_) => {
-                self.draft.whitelist.push(entry);
+            Ok(net) => {
+                self.draft.whitelist.push(crate::config::format_net(&net));
                 self.new_entry.clear();
                 self.entry_error = None;
             }
-            Err(e) => self.entry_error = Some(format!("{e}")),
+            Err(_) => self.entry_error = Some(format!("无法解析为 IP 或 CIDR：{entry}")),
         }
     }
 
@@ -1157,7 +1243,12 @@ impl App {
             ctx.request_repaint();
         });
         self.service_error = None;
-        self.service_job = Some((job, if install { "后台服务已安装" } else { "后台服务已卸载" }));
+        let done = match self.backend.service() {
+            _ if !install => "后台服务已卸载",
+            ServiceState::Running { .. } => "后台服务已更新",
+            _ => "后台服务已安装",
+        };
+        self.service_job = Some((job, done));
     }
 
     fn poll_service_job(&mut self) {
@@ -1255,102 +1346,6 @@ impl App {
         if let Some(install) = action {
             self.start_service_job(ui.ctx(), install);
         }
-    }
-
-    // ---------------- 检查更新 ----------------
-
-    /// 概览顶部：发现新版本时的提示。
-    fn update_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let rel = match self.update.lock().unwrap().newer() {
-            Some(r) if r.version != self.gui_state.dismissed_version => r.clone(),
-            _ => return,
-        };
-        let notes = rel.notes.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("");
-        let body = format!(
-            "当前是 {}。{}",
-            crate::update::CURRENT,
-            if notes.is_empty() { String::new() } else { shorten(notes.trim_start_matches(['-', '*', ' ']), 120) }
-        );
-        let (mut download, mut dismiss) = (false, false);
-        info_card_with(ui, p, &format!("Egress Guard {} 已发布", rel.version), &body, |ui| {
-            dismiss = theme::text_button(ui, p.secondary, "忽略这个版本").clicked();
-            download = theme::accent_button(ui, p, if rel.download.is_some() { "下载" } else { "查看" }, true).clicked();
-        });
-        if download {
-            open_url(rel.download.as_deref().unwrap_or(&rel.url));
-        }
-        if dismiss {
-            // 后台线程也会写这个文件（已通知的版本）：在最新的内容上改
-            self.gui_state = auto::GuiState::update(|gs| gs.dismissed_version = rel.version.clone()).0;
-        }
-        ui.add_space(4.0);
-    }
-
-    fn update_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        theme::section(ui, p, "检查更新");
-        let st = self.update.lock().unwrap().clone();
-        let mut check_now = false;
-        theme::card(ui, p, |ui| {
-            let u = &mut self.draft.update;
-            theme::row(ui, p, "自动检查新版本", Some("启动时和每天一次，查询 GitHub 发布页"), |ui| {
-                theme::toggle(ui, p, &mut u.check);
-            });
-            theme::hairline(ui, p);
-            theme::row(ui, p, "仓库", None, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut u.repo)
-                        .desired_width(220.0)
-                        .font(egui::TextStyle::Monospace)
-                        .margin(Margin::symmetric(8, 4)),
-                );
-            });
-            theme::hairline(ui, p);
-            theme::row(ui, p, "访问令牌", Some("仅私有仓库需要：细粒度令牌，Contents 只读"), |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut u.token)
-                        .password(true)
-                        .hint_text("公开仓库留空")
-                        .desired_width(220.0)
-                        .margin(Margin::symmetric(8, 4)),
-                );
-            });
-            theme::hairline(ui, p);
-            let (color, text) = match (&st.newer(), &st.latest, &st.error) {
-                _ if st.checking => (p.secondary, "正在检查…".to_owned()),
-                (Some(r), _, _) => (p.accent, format!("有新版本 {}", r.version)),
-                (None, Some(r), _) => (p.green, format!("已是最新（最新发布 {}）", r.version)),
-                (None, None, Some(e)) => (p.orange, shorten(e, 60)),
-                _ => (p.secondary, "尚未检查".to_owned()),
-            };
-            let sub = st.checked_at.as_ref().map(|t| format!("上次检查：{t}"));
-            theme::row(ui, p, &format!("当前版本 {}", crate::update::CURRENT), sub.as_deref(), |ui| {
-                if st.checking {
-                    ui.add(egui::Spinner::new().size(14.0));
-                } else {
-                    check_now = theme::gray_button(ui, p, "立即检查").clicked();
-                }
-                ui.label(RichText::new(text).size(12.5).color(p.text_of(color)))
-                    .on_hover_text(st.error.clone().unwrap_or_default());
-            });
-            if let Some(r) = st.newer() {
-                theme::hairline(ui, p);
-                let r = r.clone();
-                theme::row(ui, p, &format!("新版本 {}", r.version), None, |ui| {
-                    if theme::text_button(ui, p.accent, "打开发布页  ›").on_hover_text(&r.url).clicked() {
-                        open_url(&r.url);
-                    }
-                });
-            }
-        });
-        if check_now {
-            // 用正在编辑的仓库和令牌（尚未保存时也能先试试）。只用于这一次：
-            // 不放进已保存的配置，之后的定时检查仍按已保存的设置（没保存、撤销了的修改不会留在后台）
-            let mut u = self.draft.update.clone();
-            u.repo = u.repo.trim().trim_matches('/').to_owned();
-            u.token = u.token.trim().to_owned();
-            let _ = self.update_tx.send(u);
-        }
-        theme::footnote(ui, p, "只读取发布信息，不自动下载安装。令牌存在配置文件里。");
     }
 
     // ---------------- VPN 守护、IPv6 ----------------
@@ -2418,10 +2413,7 @@ impl App {
         let b = &mut self.draft.block_all;
         theme::section(ui, p, "始终放行");
         theme::card(ui, p, |ui| {
-            let mut fixed = vec![text::SELF_TITLE, "本机回环", "DHCP"];
-            if cfg!(target_os = "macos") {
-                fixed.push("IPv6 邻居发现");
-            }
+            let fixed = [text::SELF_TITLE, "本机回环", "DHCP", "IPv6 邻居发现"];
             theme::padded_label(ui, RichText::new(fixed.join("、")).color(p.label));
         });
 
@@ -2819,25 +2811,6 @@ fn info_card(ui: &mut egui::Ui, p: &Palette, title: &str, text: &str) {
         });
 }
 
-/// 带右侧操作的提示卡片（蓝色）。
-fn info_card_with(ui: &mut egui::Ui, p: &Palette, title: &str, text: &str, action: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(p.accent.gamma_multiply(if p.dark { 0.16 } else { 0.08 }))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-                ui.painter().circle_filled(r.center(), 8.0, p.accent);
-                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "↑", theme::bold(12.0), Color32::WHITE);
-                ui.label(RichText::new(title).font(theme::bold(14.0)).color(p.label));
-                ui.with_layout(Layout::right_to_left(Align::Center), action);
-            });
-            ui.label(RichText::new(text).size(12.5).color(p.label));
-        });
-}
-
 fn empty_state(ui: &mut egui::Ui, p: &Palette, title: &str, text: &str) {
     ui.vertical_centered(|ui| {
         ui.add_space(14.0);
@@ -2931,6 +2904,7 @@ impl eframe::App for App {
         self.poll_service_job();
         self.poll_netext(ctx);
         self.poll_applying();
+        self.poll_update(ctx);
         // macOS：连上后台服务后以服务里的配置为准（没有未保存的修改时）
         if let Some(raw) = self.backend.take_new_config() {
             // 界面自己读配置文件时遇到的问题已经过时（服务的配置有问题时由服务报告，见 Backend::config_error）
@@ -3010,7 +2984,8 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin::symmetric(12, 14)))
             .show(ui, |ui| self.sidebar(ui, &p));
 
-        if self.page.editable() {
+        // 一键更新在等未保存的修改：在看着进度的概览页也能直接处理
+        if self.page.editable() || (self.dirty() && self.updates.waiting()) {
             egui::Panel::bottom("save")
                 .show_separator_line(false)
                 .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 28, right: 28, top: 0, bottom: 14 }))
