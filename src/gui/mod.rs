@@ -2984,7 +2984,8 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin::symmetric(12, 14)))
             .show(ui, |ui| self.sidebar(ui, &p));
 
-        if self.page.editable() {
+        // 一键更新在等未保存的修改：在看着进度的概览页也能直接处理
+        if self.page.editable() || (self.dirty() && self.updates.waiting()) {
             egui::Panel::bottom("save")
                 .show_separator_line(false)
                 .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin { left: 28, right: 28, top: 0, bottom: 14 }))

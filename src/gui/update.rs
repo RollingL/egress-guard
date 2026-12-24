@@ -86,6 +86,11 @@ impl UpdateUi {
             auto,
         }
     }
+
+    /// 新版本已经准备好，在等着替换文件。
+    pub(super) fn waiting(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| *j.phase.lock().unwrap() == Phase::Prepared)
+    }
 }
 
 /// 删除更新留下的临时文件夹（没有时什么也不做）。旧版本刚退出时它的程序文件可能还删不掉，过一会儿再试。

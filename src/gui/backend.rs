@@ -159,11 +159,26 @@ impl Backend for Local {
         // 引擎停不下来也要退出：新版本在等着，它的过渡规则已经装好了
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(10));
-            std::process::exit(0);
+            end_process()
         });
         let _ = self.engine.shutdown();
-        std::process::exit(0);
+        end_process()
     }
+}
+
+/// 马上结束进程，不运行 atexit、DLL 卸载时的清理：从后台线程退出时，主线程还在用窗口和显卡，清理会和它冲突。
+fn end_process() -> ! {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(0)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(0)
 }
 
 #[cfg(target_os = "macos")]
@@ -461,8 +476,7 @@ mod remote {
         }
 
         fn hand_over(&self) -> ! {
-            // 从后台线程调用，主线程还在处理界面事件：直接结束进程，不运行 atexit 里的清理
-            unsafe { libc::_exit(0) }
+            super::end_process()
         }
     }
 
