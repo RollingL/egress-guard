@@ -2,9 +2,6 @@ name: 临时：一键更新测试
 on:
   push:
     branches: [claude/project-thread-pmx23u]
-concurrency:
-  group: tmp-update
-  cancel-in-progress: true
 env:
   CARGO_TERM_COLOR: always
 jobs:

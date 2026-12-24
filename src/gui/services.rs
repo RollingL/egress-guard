@@ -329,6 +329,8 @@ pub fn friendly_error(e: &str) -> String {
         "连接被拒绝"
     } else if has(&["Network is unreachable", "os error 10051", "os error 101", "No route to host"]) {
         "网络不通（没有这个地址族的路由）"
+    } else if has(&["Peer disconnected", "peer disconnected", "Connection reset", "os error 10054", "os error 54", "os error 104", "unexpected end of file"]) {
+        "连接中断"
     } else if has(&["certificate", "cert chain", "native-tls", "SSL", "TLS"]) {
         "TLS 连接失败（证书校验没通过）"
     } else if let Some(code) = e.split("http status: ").nth(1) {
@@ -411,6 +413,8 @@ mod tests {
         assert!(friendly_error("timeout: global").contains("超时"));
         assert!(friendly_error("io: Network is unreachable (os error 101)").contains("网络不通"));
         assert!(friendly_error("native-tls: unable to find any user-specified roots in the final cert chain").contains("TLS"));
+        assert_eq!(friendly_error("Peer disconnected"), "连接中断");
+        assert_eq!(friendly_error("io: 远程主机强迫关闭了一个现有的连接。 (os error 10054)"), "连接中断");
         assert_eq!(friendly_error("http status: 403"), "服务返回 HTTP 403");
         assert_eq!(friendly_error("响应中没有 IP: \"<html>\""), "响应中没有 IP: \"<html>\"");
         assert_eq!(friendly_error("返回的不是 IPv4 地址（2001:db8::1）"), "返回的不是 IPv4 地址（2001:db8::1）");

@@ -132,24 +132,30 @@ impl Install {
     #[cfg(not(target_os = "macos"))]
     fn items(&self, new: &Path) -> Result<Vec<Item>> {
         let program = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
-        let gui = new.join(program(GUI));
-        if !gui.is_file() {
-            bail!("安装包里没有 {}", program(GUI));
+        let (gui, cli) = (program(GUI), program(CLI));
+        if !new.join(&gui).is_file() {
+            bail!("安装包里没有 {gui}");
         }
+        let mut names = std::fs::read_dir(new)?.map(|e| Ok(e?.file_name())).collect::<std::io::Result<Vec<_>>>()?;
+        names.sort();
         let mut items = Vec::new();
-        let mut add = |name: &str, replace: fn(&Path, &Path) -> bool| {
-            let it = Item { new: new.join(name), dst: self.dir.join(name) };
-            if it.new.is_file() && it.dst.is_file() && replace(&it.new, &it.dst) {
+        for name in names {
+            let it = Item { new: new.join(&name), dst: self.dir.join(&name) };
+            let replace = match name.to_str() {
+                Some(n) if n == gui => false,
+                // 用户可能只留下了界面程序
+                Some(n) if n == cli => it.dst.exists(),
+                // 文件夹里同名的文件可能是用户自己的：第一行一样才当作是本程序的
+                Some("README.md" | "config.example.toml") => same_first_line(&it.new, &it.dst),
+                // 现在的安装包里没有别的。以后的版本要是多带了文件（例如 DLL），也要放好，否则它打不开
+                _ => true,
+            };
+            if replace {
                 items.push(it);
             }
-        };
-        // 只换原来就有的：用户可能只留下了界面程序
-        add(&program(CLI), |_, _| true);
-        // 说明和示例配置：文件夹里同名的文件可能是用户自己的，第一行一样才当作是本程序的
-        add("README.md", same_first_line);
-        add("config.example.toml", same_first_line);
+        }
         // 界面程序最后换：前面出错时它还没有动。它可能被改过名，换到正在运行的这个位置
-        items.push(Item { new: gui, dst: self.exe.clone() });
+        items.push(Item { new: new.join(gui), dst: self.exe.clone() });
         Ok(items)
     }
 
@@ -353,6 +359,7 @@ mod tests {
             (cli(), "新"),
             ("README.md".into(), "# egress-guard\n新"),
             ("config.example.toml".into(), "# egress-guard 配置示例\n新"),
+            ("以后才有的.dll".into(), "新"),
         ] {
             z.start_file(name, program).unwrap();
             z.write_all(text.as_bytes()).unwrap();
@@ -383,10 +390,11 @@ mod tests {
         assert_eq!(f.gui(), "旧", "解开时不动现有的程序");
         let dst: Vec<_> = items.iter().map(|i| i.dst.file_name().unwrap().to_string_lossy().into_owned()).collect();
         // 示例配置是用户自己的（第一行不同），不换；界面程序最后换，保留用户起的名字
-        assert_eq!(dst, [cli(), "README.md".into(), format!("我的 Egress{}", std::env::consts::EXE_SUFFIX)]);
+        let gui = format!("我的 Egress{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(dst, ["README.md".into(), cli(), "以后才有的.dll".into(), gui]);
         // 用户删掉了命令行程序：不再加回来
         fs::remove_file(f.dir.join(cli())).unwrap();
-        assert_eq!(f.unpacked("新").len(), 2);
+        assert_eq!(f.unpacked("新").len(), 3);
         fs::write(f.dir.join(cli()), "旧").unwrap();
         f.install.abandon().unwrap();
         assert_eq!(f.names(), before);

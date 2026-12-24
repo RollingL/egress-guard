@@ -305,6 +305,11 @@ jobs:
           Start-Sleep 2
           Capture 'notification.png' $false
           Get-ChildItem $shots | Select-Object Name, Length
+      # 编译一个版本号更小的旧版本，由它从假的 GitHub 更新到上面构建的版本；期间受控应用一次也不能连上网
+      - name: 一键更新（下载中断、新版本打不开、更新期间不断保护）
+        shell: pwsh
+        timeout-minutes: 15
+        run: scripts\ci\update-windows.ps1 -New target\release -Mesa "$env:RUNNER_TEMP\mesa\x64" -Shots "$env:RUNNER_TEMP\shots"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -348,6 +353,9 @@ jobs:
       - name: 端到端测试（pf 全局断网、按应用断网的规则推送）
         timeout-minutes: 30
         run: scripts/macos/ci-e2e.sh
+      - name: 一键更新（下载中断、新版本打不开、由登录项启动时）
+        timeout-minutes: 15
+        run: scripts/macos/ci-update.sh
       # 测试超时、被取消时脚本自己的清理不一定来得及运行，防泄露锁可能还锁着网卡：
       # 卸载后台服务、清掉测试装的 pf 规则，后面的上传才连得上 GitHub
       - name: 清理端到端测试留下的后台服务和 pf 规则

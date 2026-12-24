@@ -172,7 +172,7 @@ mode = "block"
 services = ["https://api-ipv6.ip.sb/ip", "https://api6.ipify.org", "https://v6.ident.me"]
 
 [update]
-# 界面启动 20 秒后、之后每天检查一次 GitHub Releases，有新版本时提醒（只提醒，不会自动下载安装）
+# 界面启动 20 秒后、之后每天检查一次 GitHub Releases，有新版本时提醒（点「更新」以后才下载安装）
 check = true
 # 发布所在的仓库（所有者/仓库名）
 repo = "RollingL/egress-guard"

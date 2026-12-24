@@ -6,11 +6,12 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText};
 
 use super::auto::GuiState;
 use super::backend::{Backend, ServiceState};
+use super::services::friendly_error;
 use super::theme::{self, Palette};
 use super::{notify, open_url, shorten, tray, warning_card_with, App};
 use crate::config::UpdateConfig;
@@ -162,7 +163,7 @@ impl Worker {
                 *self.phase.lock().unwrap() = Phase::Downloading(p);
                 self.ctx.request_repaint_after(Duration::from_millis(100));
             })
-            .context("下载失败")?;
+            .map_err(|e| anyhow!("下载失败：{}", friendly_error(&format!("{e:#}"))))?;
             self.set(Phase::Unpacking);
             let files = install.unpack(&data)?;
             drop(data);
@@ -408,7 +409,7 @@ impl App {
                 _ if st.checking => (p.secondary, "正在检查…".to_owned()),
                 (Some(r), _, _) => (p.accent, format!("有新版本 {}", r.version)),
                 (None, Some(r), _) => (p.green, format!("已是最新（最新发布 {}）", r.version)),
-                (None, None, Some(e)) => (p.orange, shorten(e, 60)),
+                (None, None, Some(e)) => (p.orange, shorten(&friendly_error(e), 60)),
                 _ => (p.secondary, "尚未检查".to_owned()),
             };
             let sub = st.checked_at.as_ref().map(|t| format!("上次检查：{t}"));

@@ -25,6 +25,7 @@ import pathlib
 import re
 import ssl
 import subprocess
+import sys
 import threading
 import time
 
@@ -125,6 +126,8 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 def main() -> None:
+    # Windows 上重定向的输出默认不是 UTF-8，写中文会出错
+    sys.stdout.reconfigure(encoding="utf-8")
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("work", type=pathlib.Path)
     a.add_argument("repo")

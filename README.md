@@ -59,7 +59,7 @@ Windows 版提供两个程序：
 
 界面每次启动时核对这个任务：程序已经不在原来的位置（移动过文件夹，或者换到新文件夹后删掉了旧的）时，改为启动当前这一份、用当前的配置；原来那份还在时不改，想换成现在这份就把开关关掉再打开。以前的版本注册的任务也在这时更新：0.9.3 及以前的补上配置文件路径，0.9.22 及以前的改为普通优先级（计划任务默认的优先级低于正常，电脑忙时切断会变慢）。
 
-更新到新版本：先在托盘图标的菜单里选「退出程序」，用新版本的两个 exe 覆盖原来的，再打开即可，设置和记录都会保留。
+更新到新版本：概览页提示有新版本时点「更新」（见[检查更新、一键更新](#检查更新一键更新)）。0.9.22 及以前的版本没有这个功能，要手动更新一次：先在托盘图标的菜单里选「退出程序」，用新版本的两个 exe 覆盖原来的，再打开即可，设置和记录都会保留。
 
 日志在 **日志** 页查看，同时写入 exe 同目录的 `egress-guard.log`；每次启动时把上一份改名为 `egress-guard.log.1`。
 
@@ -181,11 +181,25 @@ Windows 版提供两个程序：
 
 每次阻断、恢复放行都会记下时间、原因（如「VPN 断开（utun4）」「出口 IP 203.0.113.9 不在白名单内」「IPv6 出口 2001:db8::1 不在白名单内」）和当时的出口 IP，自动泄露测试发现的泄露也会记下。在侧边栏 **连接记录** 页查看，可以按类型筛选、清空。记录保存在配置文件旁的 `connection-log.jsonl`（每行一条 JSON），保留最近 1000 条。macOS 上在 `/Library/Application Support/EgressGuard/connection-log.jsonl`。
 
-## 检查更新
+## 检查更新、一键更新
 
-界面启动 20 秒后、之后每天检查一次 GitHub Releases，有新版本时在概览页顶部提示，并发一次系统通知。只提醒，不会自动下载安装：点「下载」打开对应平台的安装包。在 **设置 → 检查更新** 里可以关闭或立即检查。仓库是私有的时候需要填一个只有读取权限的 GitHub 令牌。
+界面启动 20 秒后、之后每天检查一次 GitHub Releases，有新版本时在概览页顶部提示，并发一次系统通知。点 **更新** 以后自动完成（不点就不会下载）：
 
-发布：合并到 `main` 后，如果 `Cargo.toml` 里的版本还没有发布过，`.github/workflows/release.yml` 会构建 Windows、macOS 两个安装包（`egress-guard-v<版本>-windows.zip`、`-macos.zip`），并创建标签为 `v<版本>` 的 Release。所以发新版本只需要改版本号。同一份代码在 PR 上已经通过完整的 CI（三个平台）时直接打包，没有时先跑一遍、通过后才打包；两个安装包都会解开最终的 zip 再运行一次（版本号、文件齐全、macOS 签名和通用二进制），记录 SHA-256。Release 先建草稿（正文带本次提交的标记），上传后按大小和 SHA-256 逐个核对远端资产，确认标签指向本次提交（没有标签时先绑定到本次提交）后才公开；中途失败时保持草稿，重跑会接着用同一个草稿，已经公开的版本直接跳过。逻辑在 `scripts/release/publish.sh`，CI 用假 gh 测试各种情况（`scripts/release/test-publish.sh`）。手动运行只对 `main` 生效。
+1. 从 GitHub 下载安装包，网络中断时从断开的地方接着下载，下载完用 GitHub 记录的 SHA-256 核对内容；
+2. 换上新文件。Windows 上是两个 exe，以及同一个文件夹里的 `README.md` 和 `config.example.toml`（没有就不添加，第一行和本程序的不一样就当作是你自己的文件，不动它），macOS 上是整个 .app。配置和记录不变；
+3. 启动新版本，等它准备好了旧版本才退出。新版本打不开、60 秒没有准备好时，自动换回原来的文件，旧版本继续运行。
+
+更新期间的保护：Windows 上旧版本退出之前，新版本已经按同样的设置装好一份过渡的规则，中间没有空档；macOS 上的规则由后台服务负责，它一直在运行，界面换成新版本后会接着更新后台服务，这时要输入一次密码，保护中断几秒。
+
+有未保存的修改时，保存或撤销以后才替换文件。这几种情况不能自动更新，会说明原因，这时手动更新：
+
+- 连不上 GitHub（下载不走「通过代理检测」里填的代理）；macOS 上全局断网生效时也下载不了；
+- 程序所在的文件夹不能写入；macOS 上没有把应用放进「应用程序」文件夹就直接打开（系统会在一个临时的只读位置运行它）；
+- macOS 上用自己的开发者证书签名的版本：发布的安装包没有这个签名，换上以后网络扩展不能用。
+
+在 **设置 → 检查更新** 里可以关闭或立即检查。仓库是私有的时候需要填一个只有读取权限的 GitHub 令牌。
+
+发布：合并到 `main` 后，如果 `Cargo.toml` 里的版本还没有发布过，`.github/workflows/release.yml` 会构建 Windows、macOS 两个安装包（`egress-guard-v<版本>-windows.zip`、`-macos.zip`），并创建标签为 `v<版本>` 的 Release。所以发新版本只需要改版本号。同一份代码在 PR 上已经通过完整的 CI（三个平台）时直接打包，没有时先跑一遍、通过后才打包；两个安装包都会解开最终的 zip 再运行一次（版本号、文件齐全、macOS 签名和通用二进制），记录 SHA-256。Release 先建草稿（正文带本次提交的标记），上传后按大小和 SHA-256 逐个核对远端资产，确认标签指向本次提交（没有标签时先绑定到本次提交）后才公开；中途失败时保持草稿，重跑会接着用同一个草稿，已经公开的版本直接跳过。逻辑在 `scripts/release/publish.sh`，CI 用假 gh 测试各种情况（`scripts/release/test-publish.sh`）。手动运行只对 `main` 生效。安装包的名字（带 `windows` / `macos`，`.zip`）、里面的文件名，以及新旧版本交接的约定（`src/selfupdate/handover.rs`），用户电脑上的旧版本更新时都要用到，以后的版本不能改。
 
 系统通知：Windows 用 Toast 通知，程序会在 `HKCU\Software\Classes\AppUserModelId\EgressGuard.App` 登记显示名称和图标。macOS 用系统通知中心，第一次会请求权限；被拒绝时改用 AppleScript 的 `display notification`。
 
@@ -293,7 +307,7 @@ pf 只认地址、端口和用户，分不清是哪个应用发出的连接。ma
 
 菜单栏图标颜色与 Windows 托盘相同：绿色放行，红色阻断，灰色检测中/未连接，黄色表示规则没有真正生效（模拟模式，或者全局断网没开、出口 IP 不在白名单也不会断网）。点关闭按钮只是隐藏窗口；菜单栏图标里选「退出并解除阻断」会让后台服务移除全部规则并停止，下次打开界面时服务会自动重新启动。
 
-**更新到新版本**不需要先卸载后台服务：菜单栏图标里选「退出并解除阻断」，把新的 Egress Guard.app 拖进「应用程序」替换旧的，再打开。界面发现后台服务的版本和自己不一样时，概览页顶部会出现「后台服务需要更新」，点 **更新后台服务…** 输入一次密码即可；白名单、受控应用等配置和「开机自动启动」设置都会保留。把 Egress Guard.app 移到别处后也打开一次，登录时启动的位置会跟着更新。
+**更新到新版本**：概览页提示有新版本时点「更新」，换好以后输入一次密码更新后台服务（见[检查更新、一键更新](#检查更新一键更新)）。0.9.22 及以前的版本没有这个功能，要手动更新一次，不需要先卸载后台服务：菜单栏图标里选「退出并解除阻断」，把新的 Egress Guard.app 拖进「应用程序」替换旧的，再打开。界面发现后台服务的版本和自己不一样时，概览页顶部会出现「后台服务需要更新」，点 **更新后台服务…** 输入一次密码即可；白名单、受控应用等配置和「开机自动启动」设置都会保留。把 Egress Guard.app 移到别处后也打开一次，登录时启动的位置会跟着更新。
 
 ### macOS 工作原理
 
@@ -348,7 +362,7 @@ scripts/macos/bundle.sh --universal  # Apple 芯片 + Intel 通用版本
 
 单元测试（白名单匹配、IP 解析、决策逻辑、pf 规则生成、本地通信协议）可在任意平台运行：`cargo test`。
 
-CI（`.github/workflows/ci.yml`）在 Linux、Windows、macOS 上测试和构建；Windows 任务还会装上真实的 WFP 规则，核对按应用断网、全局断网和它的例外、防泄露锁、IPv6 阻断时的实际连接（`tests/win_wfp.rs`）；macOS 任务还会编译网络扩展、运行它的 Swift 单元测试，并在 GitHub 的 Mac 虚拟机上安装后台服务，实际验证全局断网、例外地址、白名单放行、退出恢复，以及后台服务向网络扩展推送规则的协议（`scripts/macos/ci-e2e.sh`）。
+CI（`.github/workflows/ci.yml`）在 Linux、Windows、macOS 上测试和构建；Windows 任务还会装上真实的 WFP 规则，核对按应用断网、全局断网和它的例外、防泄露锁、IPv6 阻断时的实际连接（`tests/win_wfp.rs`）；macOS 任务还会编译网络扩展、运行它的 Swift 单元测试，并在 GitHub 的 Mac 虚拟机上安装后台服务，实际验证全局断网、例外地址、白名单放行、退出恢复，以及后台服务向网络扩展推送规则的协议（`scripts/macos/ci-e2e.sh`）。这两个任务还会真的做一遍一键更新：编译一个版本号更小的旧版本，由它从假的 GitHub 发布页更新到这次构建的版本，包括下载中途断开、新版本打不开时换回来，并检查更新期间受控应用有没有连上过网（`scripts/ci/update-windows.ps1`、`scripts/macos/ci-update.sh`）。
 
 ## 代码结构
 
@@ -369,6 +383,8 @@ src/
   vpn.rs            VPN 网卡识别与断线检查
   eventlog.rs       连接记录（阻断、放行、泄露，JSON 行文件）
   update.rs         检查 GitHub Releases 上的新版本
+  selfupdate/       一键更新：下载并核对（download.rs）、换上新文件（swap.rs）、新旧版本交接（handover.rs）
+  interim.rs        一键更新时，新版本在旧版本退出之前装的过渡规则（Windows）
   leaktest/         泄露测试：判定逻辑（mod.rs）、DNS（dns.rs）、WebRTC（webrtc.rs）、STUN 客户端（stun.rs）、网卡地址（ifaces.rs）
   controller.rs     阻断/放行决策逻辑，Firewall 抽象，dry-run 后端
   blockall.rs       全局断网的例外规则（局域网网段、DNS、DHCP 端口）
@@ -380,6 +396,7 @@ src/
   gui/lock.rs       「防泄露锁」页
   gui/pfview.rs     「pf 规则」页（macOS）
   gui/auto.rs       界面的后台任务：自动泄露测试、检查更新
+  gui/update.rs     新版本提示、更新的进度，设置里的「检查更新」
   gui/notify.rs     系统通知（Windows Toast、macOS 通知中心）
   gui/backend.rs    界面背后的引擎：本进程（Windows）或后台服务（macOS）
   gui/theme.rs      配色、样式和自绘控件（开关、分段控件、卡片、图标）
@@ -403,6 +420,7 @@ macos/Bridge/       界面调用的网络扩展管理和系统通知（Swift，�
 macos/Tests/        Swift 单元测试与协议测试客户端
 assets/             exe 图标、界面程序清单（requireAdministrator）
 scripts/macos/      .app 打包、Info.plist、CI 端到端测试
+scripts/ci/         CI 用：假的 GitHub 发布页、Windows 上的一键更新测试
 ```
 
 在 Linux 上可以预览界面布局（没有托盘和 WFP，会进入模拟模式）：`cargo run --bin egress-guard-gui -- config.toml`。
