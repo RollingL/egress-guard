@@ -5,40 +5,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
 jobs:
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: false
-      - run: cargo build --bins
-      - name: Mesa
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $tag = '26.3.1'
-          $rel = Invoke-RestMethod -MaximumRetryCount 4 -RetryIntervalSec 15 -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } "https://api.github.com/repos/pal1000/mesa-dist-win/releases/tags/$tag"
-          $asset = $rel.assets | Where-Object { $_.name -eq "mesa3d-$tag-release-msvc.7z" } | Select-Object -First 1
-          $dir = Join-Path $env:RUNNER_TEMP 'mesa'
-          Invoke-WebRequest -MaximumRetryCount 4 -RetryIntervalSec 15 $asset.browser_download_url -OutFile "$dir.7z"
-          7z x "$dir.7z" "-o$dir" -y | Out-Null
-          New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'new') | Out-Null
-          Copy-Item target\debug\egress-guard.exe, target\debug\egress-guard-gui.exe (Join-Path $env:RUNNER_TEMP 'new')
-      - name: 一键更新
-        shell: pwsh
-        timeout-minutes: 15
-        run: scripts\ci\update-windows.ps1 -New "$env:RUNNER_TEMP\new" -Mesa "$env:RUNNER_TEMP\mesa\x64" -Shots "$env:RUNNER_TEMP\shots"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: tmp-windows-shots
-          path: ${{ runner.temp }}/shots/
   macos:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4

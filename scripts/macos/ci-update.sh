@@ -4,7 +4,8 @@
 #
 #   1. 新版本是坏的（一启动就退出）：换回原来的 .app，旧版本继续运行；
 #   2. 像双击打开一样启动，下载中途断开：接着下载，更新后只剩新版本，并接着更新后台服务；
-#   3. 由登录项启动、收在菜单栏里：旧版本（登录项的主进程）退出后，系统不能把新版本一起结束。
+#   3. 由登录项启动、收在菜单栏里：旧版本（登录项的主进程）退出后，系统不能把新版本一起结束；
+#   4. 用上一个发布的安装包再做一遍 2（参数里给了它的 zip 时）：用户电脑上的旧版本要能更新到这次的版本。
 #
 # 会改 hosts、往系统里加一个自签的根证书、允许不输密码就取得管理员权限（结束时都恢复），所以只在 CI 的一次性虚拟机上运行。
 set -uo pipefail
@@ -17,6 +18,7 @@ fi
 REPO=RollingL/egress-guard
 OLD=0.9.1
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+PUBLISHED="${1:-}"
 NEW_APP="$PWD/target/macos/Egress Guard.app"
 SHOTS="$PWD/target/macos/shots"
 W="${RUNNER_TEMP:-/tmp}/update-test"
@@ -114,15 +116,15 @@ echo "127.0.0.1 api.github.com github.com release-assets.githubusercontent.com" 
 sudo dscacheutil -flushcache
 sudo killall -HUP mDNSResponder
 
-install_old() {
+install_old() { # $1 = 放着旧版本 .app 的文件夹
   quit_gui
   sudo rm -rf "$APP" "$WORK_DIR"
-  ditto "$W/old/Egress Guard.app" "$APP"
+  ditto "$1/Egress Guard.app" "$APP"
   : > "$LOG" 2>/dev/null
 }
 
 step "新版本是坏的：换回来，$OLD 继续运行"
-install_old
+install_old "$W/old"
 sudo "$CLI" service install || exit 1
 check "后台服务是旧版本" wait_until 20 service_is "$OLD"
 open "$APP" --args --update
@@ -137,35 +139,45 @@ check "没有换上坏的版本" test "$(app_version)" = "$OLD"
 check ".app 的签名完好" codesign --verify --deep --strict "$APP"
 check "临时文件夹已删除" no_work_dir
 
-step "像双击打开一样启动，下载中途断开：更新到 $VERSION"
-install_old
-start_github "$ZIP" --rate 6000000 --cut $((SIZE * 4 / 10)) --cut $((SIZE * 2 / 10))
-open "$APP" --args --update
-check "旧版本已启动" wait_until 20 eval '[[ -n "$(gui_pids)" ]]'
-BEFORE=$(gui_pids)
-sleep 3
-screencapture -x "$SHOTS/19-update-progress.png"
-check "新版本接替了旧版本" wait_until 120 logged "已从 $OLD 更新到 $VERSION"
-check "旧进程退出了" wait_until 20 gone "${BEFORE%% *}"
-check "临时文件夹已删除" wait_until 40 no_work_dir
-check ".app 是新版本" test "$(app_version)" = "$VERSION"
-check ".app 的签名完好" codesign --verify --deep --strict "$APP"
-check "接着更新了后台服务" wait_until 60 service_is "$VERSION"
-sleep 5
-PID=$(gui_pids)
-ps -o pid,ppid,pgid,command -p "${PID// /,}0"
-check "只剩新进程" test "$(wc -w <<<"$PID")" -eq 1 -a "$PID" != "$BEFORE"
-screencapture -x "$SHOTS/20-update-done.png"
-sudo cat "$W/github/access.log"
-check "断开两次，两次都是接着下载" test "$(sudo grep -c 'start=[1-9][0-9]* status=206' "$W/github/access.log")" -eq 2
-# 菜单栏应用：再次打开时系统要认得新进程就是这个应用，不启动第二个
-open "$APP"
-sleep 3
-check "再次打开时没有启动第二个" test "$(gui_pids)" = "$PID"
-cat "$LOG"
+update_opened() { # $1 = 放着旧版本 .app 的文件夹，$2 = 旧版本的版本号
+  step "像双击打开一样启动，下载中途断开：$2 更新到 $VERSION"
+  install_old "$1"
+  sudo "$CLI" service install || exit 1
+  check "后台服务是旧版本" wait_until 20 service_is "$2"
+  start_github "$ZIP" --rate 6000000 --cut $((SIZE * 4 / 10)) --cut $((SIZE * 2 / 10))
+  open "$APP" --args --update
+  check "旧版本已启动" wait_until 20 eval '[[ -n "$(gui_pids)" ]]'
+  BEFORE=$(gui_pids)
+  sleep 3
+  screencapture -x "$SHOTS/19-update-progress-$2.png"
+  check "新版本接替了旧版本" wait_until 120 logged "已从 $2 更新到 $VERSION"
+  check "旧进程退出了" wait_until 20 gone "${BEFORE%% *}"
+  check "临时文件夹已删除" wait_until 40 no_work_dir
+  check ".app 是新版本" test "$(app_version)" = "$VERSION"
+  check ".app 的签名完好" codesign --verify --deep --strict "$APP"
+  check "接着更新了后台服务" wait_until 60 service_is "$VERSION"
+  sleep 5
+  PID=$(gui_pids)
+  ps -o pid,ppid,pgid,command -p "${PID// /,}0"
+  check "只剩新进程" test "$(wc -w <<<"$PID")" -eq 1 -a "$PID" != "$BEFORE"
+  screencapture -x "$SHOTS/20-update-done-$2.png"
+  sudo cat "$W/github/access.log"
+  check "断开两次，两次都是接着下载" test "$(sudo grep -c 'start=[1-9][0-9]* status=206' "$W/github/access.log")" -eq 2
+  # 菜单栏应用：再次打开时系统要认得新进程就是这个应用，不启动第二个
+  open "$APP"
+  sleep 3
+  check "再次打开时没有启动第二个" test "$(gui_pids)" = "$PID"
+  cat "$LOG"
+}
+update_opened "$W/old" "$OLD"
+if [[ -n "$PUBLISHED" ]]; then
+  ditto -x -k "$PUBLISHED" "$W/published"
+  update_opened "$W/published" "$(plutil -extract CFBundleShortVersionString raw "$W/published/Egress Guard.app/Contents/Info.plist")"
+fi
 
 step "由登录项启动、收在菜单栏里"
-install_old
+install_old "$W/old"
+start_github "$ZIP"
 mkdir -p "$(dirname "$AGENT")"
 cat > "$AGENT" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

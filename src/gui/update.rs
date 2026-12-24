@@ -12,7 +12,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText}
 use super::auto::GuiState;
 use super::backend::{Backend, ServiceState};
 use super::services::friendly_error;
-use super::theme::{self, Palette};
+use super::theme::{self, Glyph, Palette};
 use super::{notify, open_url, shorten, tray, warning_card_with, App};
 use crate::config::UpdateConfig;
 use crate::selfupdate::download::{self, Limits, Progress};
@@ -283,7 +283,7 @@ impl App {
         if let Some(from) = self.updates.from.clone() {
             let (mut notes, mut close) = (false, false);
             let title = format!("已更新到 {}", update::CURRENT);
-            card(ui, p, "✓", &title, &format!("之前是 {from}。"), None, |ui| {
+            card(ui, p, true, &title, &format!("之前是 {from}。"), None, |ui| {
                 close = theme::text_button(ui, p.secondary, "关闭").clicked();
                 notes = theme::gray_button(ui, p, "更新内容").clicked();
             });
@@ -312,7 +312,7 @@ impl App {
             body.push_str("\n全局断网生效中，暂时不能下载。");
         }
         let (mut act, mut dismiss) = (false, false);
-        card(ui, p, "↑", &format!("Egress Guard {} 已发布", rel.version), &body, None, |ui| {
+        card(ui, p, false, &format!("Egress Guard {} 已发布", rel.version), &body, None, |ui| {
             dismiss = theme::text_button(ui, p.secondary, "忽略这个版本").clicked();
             act = if problem.is_none() {
                 theme::accent_button(ui, p, "更新", !blocked).clicked()
@@ -351,7 +351,7 @@ impl App {
                 _ => 1.0,
             };
             let text = phase.text(self.dirty());
-            card(ui, p, "↑", &format!("正在更新到 {}", rel.version), &text, Some(done), |ui| {
+            card(ui, p, false, &format!("正在更新到 {}", rel.version), &text, Some(done), |ui| {
                 if phase == Phase::Switching {
                     ui.add(egui::Spinner::new().size(14.0));
                 } else {
@@ -468,11 +468,11 @@ impl App {
     }
 }
 
-/// 蓝色的提示卡片：圆标、标题、右侧的按钮，下面是说明和进度条（正在更新时）。
+/// 蓝色的提示卡片：圆标（向上的箭头，更新完是对勾）、标题、右侧的按钮，下面是说明和进度条（正在更新时）。
 fn card(
     ui: &mut egui::Ui,
     p: &Palette,
-    mark: &str,
+    updated: bool,
     title: &str,
     text: &str,
     progress: Option<f32>,
@@ -487,7 +487,12 @@ fn card(
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                 ui.painter().circle_filled(r.center(), 8.0, p.accent);
-                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, mark, theme::bold(12.0), Color32::WHITE);
+                if updated {
+                    // 微软雅黑里没有对勾这个字
+                    theme::paint_glyph(ui.painter(), r.shrink(1.5), Glyph::Check, Color32::WHITE);
+                } else {
+                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "↑", theme::bold(12.0), Color32::WHITE);
+                }
                 ui.label(RichText::new(title).font(theme::bold(14.0)).color(p.label));
                 ui.with_layout(Layout::right_to_left(Align::Center), action);
             });
