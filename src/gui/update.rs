@@ -111,6 +111,15 @@ pub(super) fn clean_up() {
     });
 }
 
+/// 更新失败的原因在界面上的说法。
+fn reason(e: &str) -> String {
+    // macOS 按签名决定一个应用能不能改别的应用。本程序没有开发者证书签名，换自己的 .app 时也可能被当成改别的应用
+    if cfg!(target_os = "macos") && e.contains("Operation not permitted") {
+        return "macOS 不允许替换应用，在「系统设置 → 隐私与安全性 → App 管理」里允许 Egress Guard 以后重试".into();
+    }
+    e.to_owned()
+}
+
 /// 在后台线程里更新。
 struct Worker {
     release: Release,
@@ -135,7 +144,7 @@ impl Worker {
             return;
         }
         log::error!("没能更新到 {}：{e:#}", self.release.version);
-        self.set(Phase::Failed(format!("{e:#}")));
+        self.set(Phase::Failed(reason(&format!("{e:#}"))));
     }
 
     fn set(&self, phase: Phase) {

@@ -142,6 +142,8 @@ update_opened() { # $1 = 放着旧版本 .app 的文件夹，$2 = 旧版本的�
   sudo "$CLI" service install || exit 1
   check "后台服务是旧版本" wait_until 20 service_is "$2"
   start_github "$ZIP" --rate 6000000 --cut $((SIZE * 4 / 10)) --cut $((SIZE * 2 / 10))
+  # 和用户那里的一样，带着「从浏览器下载、点过仍要打开、放进了应用程序」的隔离标记
+  find "$APP" -exec xattr -w com.apple.quarantine "01c3;$(printf %x "$(date +%s)");Safari;$(uuidgen)" {} +
   open "$APP" --args --update
   check "旧版本已启动" wait_until 20 eval '[[ -n "$(gui_pids)" ]]'
   BEFORE=$(gui_pids)
@@ -152,6 +154,7 @@ update_opened() { # $1 = 放着旧版本 .app 的文件夹，$2 = 旧版本的�
   check "临时文件夹已删除" wait_until 40 no_work_dir
   check ".app 是新版本" test "$(app_version)" = "$VERSION"
   check ".app 的签名完好" codesign --verify --deep --strict "$APP"
+  check "新的 .app 没有隔离标记（不用再点一次「仍要打开」）" eval '! xattr -p com.apple.quarantine "$APP" 2>/dev/null'
   check "接着更新了后台服务" wait_until 60 service_is "$VERSION"
   sleep 5
   PID=$(gui_pids)
