@@ -32,6 +32,8 @@ pub struct StunPath {
     pub mapped: Option<SocketAddr>,
     /// 给出结果的 STUN 服务器。
     pub server: Option<String>,
+    /// 问过几个 STUN 服务器。0 表示没有可用的服务器（域名都解析不了），等于没有测。
+    pub tried: usize,
     /// 没有结果时的原因。
     pub error: Option<String>,
     pub verdict: Verdict,
@@ -85,6 +87,11 @@ impl WebRtcReport {
 
     pub fn any_response(&self) -> bool {
         self.paths.iter().any(|p| p.mapped.is_some())
+    }
+
+    /// 至少有一条路径问过 STUN 服务器（不管有没有响应）。
+    pub fn any_tried(&self) -> bool {
+        self.paths.iter().any(|p| p.tried > 0)
     }
 }
 
@@ -187,7 +194,7 @@ fn probe(
     judge: &Judge,
     cancel: &(dyn Fn() -> bool + Sync),
 ) -> StunPath {
-    let mut path = StunPath { iface, local, mapped: None, server: None, error: None, verdict: Verdict::NoResponse };
+    let mut path = StunPath { iface, local, mapped: None, server: None, tried: 0, error: None, verdict: Verdict::NoResponse };
     let sock = match UdpSocket::bind(SocketAddr::new(local, 0)) {
         Ok(s) => s,
         Err(e) => {
@@ -196,14 +203,13 @@ fn probe(
         }
     };
     let mut last = None;
-    let mut tried = 0;
     for (name, addrs) in servers {
         for a in addrs.iter().filter(|a| a.is_ipv4() == local.is_ipv4()) {
             if cancel() {
                 path.error = Some("测试已取消".into());
                 return path;
             }
-            tried += 1;
+            path.tried += 1;
             match stun::query(&sock, *a, PER_SERVER, cancel) {
                 Ok(m) => {
                     path.mapped = Some(m);
@@ -216,7 +222,7 @@ fn probe(
         }
     }
     path.error = Some(match last {
-        Some(e) if tried > 1 => format!("{tried} 个 STUN 服务器都没有结果（最后一个：{e}）"),
+        Some(e) if path.tried > 1 => format!("{} 个 STUN 服务器都没有结果（最后一个：{e}）", path.tried),
         Some(e) => e,
         None => if local.is_ipv4() { "没有可用的 IPv4 STUN 服务器" } else { "没有可用的 IPv6 STUN 服务器" }.to_owned(),
     });
@@ -225,6 +231,7 @@ fn probe(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{webrtc_summary, Level};
     use super::*;
 
     #[test]
@@ -232,6 +239,25 @@ mod tests {
         let r = run(&["stun.example.invalid:3478".into()], None, &Judge::default(), &|| true);
         assert!(r.unresolved.iter().all(|u| u.contains("已取消")), "{:?}", r.unresolved);
         assert!(r.paths.iter().all(|p| p.mapped.is_none()));
+        assert!(!r.any_tried());
+    }
+
+    /// 服务器收到请求但不回答（代理不转发 UDP、UDP 被防泄露锁拦住时也是这样）：算问过，结论是未发现泄露；
+    /// 一个可用的服务器都没有：没有问过，仍然是证据不足。
+    #[test]
+    fn silent_server_counts_as_tried() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut r = run(&[server.local_addr().unwrap().to_string()], None, &Judge::default(), &|| false);
+        assert_eq!((r.paths[0].tried, r.paths[0].mapped), (1, None), "{:?}", r.paths[0]);
+        assert!(r.paths[0].error.as_deref().is_some_and(|e| e.contains("无响应")), "{:?}", r.paths[0]);
+        // 测试机器的网卡上可能有公网地址，那是另一项提醒
+        r.hosts.clear();
+        assert_eq!(webrtc_summary(&r), (Level::Ok, "未发现泄露：STUN 服务器都没有响应".into()));
+
+        let mut r = run(&[], None, &Judge::default(), &|| false);
+        assert!(!r.paths.is_empty() && !r.any_tried(), "{:?}", r.paths);
+        r.hosts.clear();
+        assert_eq!(webrtc_summary(&r).0, Level::Inconclusive);
     }
 
     /// 本机回环上的假 STUN 服务器：默认路由的路径拿到映射地址并按白名单判定（服务器写成 IP 时不用解析）。
@@ -267,6 +293,7 @@ mod tests {
             local: "0.0.0.0".parse().unwrap(),
             mapped: mapped.map(|m| SocketAddr::new(m.parse().unwrap(), 5000)),
             server: None,
+            tried: 1,
             error: None,
             verdict: Verdict::NoResponse,
         }
