@@ -306,7 +306,7 @@ fn verdict_hint(v: Verdict) -> &'static str {
         Verdict::Unknown => "不在白名单，也不是可信解析器",
         Verdict::Inconclusive => "客户端网段与白名单只部分重叠，无法确定",
         Verdict::Leak => "白名单以外的地址",
-        Verdict::NoResponse => "STUN 服务器无响应，未验证",
+        Verdict::NoResponse => "STUN 服务器无响应，这条路径看不到公网 IP",
     }
 }
 
@@ -853,8 +853,10 @@ fn webrtc_results(ui: &mut egui::Ui, p: &Palette, r: &WebRtcReport) {
                 (Some(m), server) => (m.ip().to_string(), format!("{title}{}", server.as_ref().map(|s| format!(" · 经 {s}")).unwrap_or_default())),
                 (None, _) => ("—".to_owned(), format!("{title} · {}", x.error.as_deref().unwrap_or("无响应"))),
             };
+            // 一个服务器都没问过的路径（原因写在第二行）没有测试，不能说看不到公网 IP
+            let hint = if x.tried == 0 { "这条路径没有测试" } else { verdict_hint(x.verdict) };
             item_row(ui, p, &main, &sub, |ui| {
-                theme::chip(ui, verdict_color(p, x.verdict), x.verdict.label()).on_hover_text(verdict_hint(x.verdict));
+                theme::chip(ui, verdict_color(p, x.verdict), x.verdict.label()).on_hover_text(hint);
             });
             if i + 1 < n {
                 theme::hairline(ui, p);

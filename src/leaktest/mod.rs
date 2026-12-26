@@ -130,7 +130,7 @@ impl Verdict {
 pub enum Level {
     /// 未发现泄露。
     Ok,
-    /// 证据不足，无法下结论（没有观察到解析器、STUN 全部无响应、ECS 与白名单只部分重叠）。
+    /// 证据不足，无法下结论（没有观察到解析器、没有可用的 STUN 服务器、ECS 与白名单只部分重叠）。
     Inconclusive,
     /// 没有直接泄露，但有需要留意的地方（未知解析器、网卡上的公网地址）。
     Warn,
@@ -189,9 +189,10 @@ pub fn dns_summary(r: &dns::DnsReport) -> (Level, String) {
 
 /// WebRTC 测试的一句话结论。
 ///
-/// STUN 服务器没有响应只说明「到这几个服务器的 UDP 不通」，不能证明其他 UDP 目的地也不通，
-/// 所以全部无响应记为「需要留意（覆盖不足）」，而不是「不会暴露」。STUN 服务器在局域网或 VPN 里面时
-/// 只看到内网地址，同样说明不了公网上的服务器会看到哪个 IP；超出上限没有测试的网卡地址也写进覆盖说明。
+/// 问过的 STUN 服务器都没有响应时算「未发现泄露」：网页从它们那里得不到公网 IP。代理不转发 UDP、
+/// 防泄露锁拦住了 UDP 时一直是这样，不是测试出了问题（0.9.23 及以前算「证据不足」）。
+/// 一个都没问到（域名都解析不了）等于没有测，仍然是证据不足。STUN 服务器在局域网或 VPN 里面时只看到内网地址，
+/// 说明不了公网上的服务器会看到哪个 IP，也是证据不足。超出上限没有测试的网卡地址写进覆盖说明。
 pub fn webrtc_summary(r: &webrtc::WebRtcReport) -> (Level, String) {
     let leaked = r.leaked_ips();
     let exposed = r.exposed_hosts();
@@ -204,9 +205,8 @@ pub fn webrtc_summary(r: &webrtc::WebRtcReport) -> (Level, String) {
     if local > 0 {
         gaps.push(format!("{local} 条路径只看到局域网地址"));
     }
-    if !r.skipped.is_empty() {
-        gaps.push(format!("{} 个网卡地址超出上限没有测试", r.skipped.len()));
-    }
+    let skipped = (!r.skipped.is_empty()).then(|| format!("{} 个网卡地址超出上限没有测试", r.skipped.len()));
+    gaps.extend(skipped.clone());
     if !leaked.is_empty() {
         let ips = leaked.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("、");
         (Level::Leak, format!("WebRTC 会暴露白名单以外的公网 IP：{ips}"))
@@ -214,8 +214,11 @@ pub fn webrtc_summary(r: &webrtc::WebRtcReport) -> (Level, String) {
         (Level::Warn, format!("网卡上有 {exposed} 个白名单以外的公网地址（网页获得摄像头 / 麦克风权限后可读到）"))
     } else if r.paths.is_empty() {
         (Level::Inconclusive, "证据不足：没有可测试的路径".into())
+    } else if !r.any_tried() {
+        (Level::Inconclusive, "证据不足：没有可用的 STUN 服务器".into())
     } else if !r.any_response() {
-        (Level::Inconclusive, "证据不足：STUN 服务器都没有响应".into())
+        let note = skipped.map(|s| format!("（{s}）")).unwrap_or_default();
+        (Level::Ok, format!("未发现泄露：STUN 服务器都没有响应{note}"))
     } else if silent + local == r.paths.len() {
         (
             Level::Inconclusive,
@@ -944,14 +947,28 @@ mod tests {
             local: ip(local),
             mapped: None,
             server: None,
+            tried: 4,
             error: Some("超时".into()),
             verdict: Verdict::NoResponse,
         };
-        // 全部超时：覆盖不足，不是「不会暴露」
+        // 问过的服务器都没有响应：正常状态
         r.paths = vec![silent("0.0.0.0"), silent("::")];
-        let (l, t) = webrtc_summary(&r);
-        assert_eq!(l, Level::Inconclusive);
-        assert!(t.contains("证据不足"), "{t}");
+        assert_eq!(webrtc_summary(&r), (Level::Ok, "未发现泄露：STUN 服务器都没有响应".into()));
+        // IPv6 没有可用的服务器，IPv4 问过：一样
+        r.paths[1].tried = 0;
+        assert_eq!(webrtc_summary(&r).0, Level::Ok);
+        // 超出上限没测的网卡地址写进说明
+        r.skipped = vec!["USB 172.20.10.2".into()];
+        assert_eq!(webrtc_summary(&r).1, "未发现泄露：STUN 服务器都没有响应（1 个网卡地址超出上限没有测试）");
+        r.skipped.clear();
+        // 一个服务器都没问到（域名都解析不了）：没有测，不能说未发现泄露
+        r.paths[0].tried = 0;
+        assert_eq!(webrtc_summary(&r), (Level::Inconclusive, "证据不足：没有可用的 STUN 服务器".into()));
+        // 网卡上有白名单以外的公网地址：STUN 没有响应也要提醒
+        r.paths[0].tried = 4;
+        r.hosts.push(HostAddr { iface: "en0".into(), ip: ip("2001:db8::9"), verdict: Verdict::Exposed });
+        assert_eq!(webrtc_summary(&r).0, Level::Warn);
+        r.hosts.clear();
         // 只有 IPv4 回包：IPv4 在白名单，IPv6 未覆盖
         r.paths[0].mapped = Some("203.0.113.7:4000".parse().unwrap());
         r.paths[0].verdict = Verdict::Whitelisted;
@@ -985,6 +1002,7 @@ mod tests {
             local: ip("0.0.0.0"),
             mapped: Some("198.51.100.9:4000".parse().unwrap()),
             server: None,
+            tried: 1,
             error: None,
             verdict: Verdict::Leak,
         });

@@ -11,7 +11,7 @@ use eframe::egui::{
     Pos2, Rect, Response, RichText, Sense, Shape, Stroke, Theme, Ui, Vec2,
 };
 
-/// 一套配色（浅色或深色）。
+/// 一套配色（浅色或深色）。底色和文字用中性灰；分隔线、三级文字取到在这些底色上看得清的深浅。
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
@@ -39,47 +39,54 @@ pub struct Palette {
     pub indigo: Color32,
     pub gray: Color32,
     pub teal: Color32,
+    /// 开关打开、关闭时的底色。
+    pub switch_on: Color32,
+    pub switch_off: Color32,
 }
 
 impl Palette {
     pub const LIGHT: Palette = Palette {
         dark: false,
-        bg: Color32::from_rgb(0xE8, 0xEB, 0xE7),
-        card: Color32::from_rgb(0xF8, 0xF9, 0xF7),
-        sidebar: Color32::from_rgb(0xE8, 0xEB, 0xE7),
-        separator: Color32::from_rgb(0xCD, 0xD3, 0xCD),
-        label: Color32::from_rgb(0x1C, 0x23, 0x20),
-        secondary: Color32::from_rgb(0x5C, 0x66, 0x61),
-        tertiary: Color32::from_rgb(0x9A, 0xA2, 0x9D),
-        fill: Color32::from_rgb(0xE6, 0xE9, 0xE5),
-        fill_hover: Color32::from_rgb(0xDA, 0xDF, 0xD9),
+        bg: Color32::from_rgb(0xF3, 0xF3, 0xF6),
+        card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        sidebar: Color32::from_rgb(0xEA, 0xEA, 0xEE),
+        separator: Color32::from_rgb(0xD6, 0xD6, 0xDC),
+        label: Color32::from_rgb(0x17, 0x18, 0x1C),
+        secondary: Color32::from_rgb(0x6B, 0x6E, 0x76),
+        tertiary: Color32::from_rgb(0x9C, 0x9E, 0xA5),
+        fill: Color32::from_rgb(0xEE, 0xEE, 0xF2),
+        fill_hover: Color32::from_rgb(0xE2, 0xE2, 0xE8),
         accent: Color32::from_rgb(0x1F, 0x5E, 0x8A),
         green: Color32::from_rgb(0x17, 0x91, 0x4F),
         red: Color32::from_rgb(0xCF, 0x3A, 0x2C),
         orange: Color32::from_rgb(0xC9, 0x85, 0x00),
         indigo: Color32::from_rgb(0x4F, 0x55, 0xB8),
-        gray: Color32::from_rgb(0x8A, 0x91, 0x8C),
+        gray: Color32::from_rgb(0x8E, 0x8E, 0x93),
         teal: Color32::from_rgb(0x2A, 0x93, 0xA6),
+        switch_on: Color32::from_rgb(0x1F, 0xA8, 0x4F),
+        switch_off: Color32::from_rgb(0xE5, 0xE5, 0xEA),
     };
 
     pub const DARK: Palette = Palette {
         dark: true,
-        bg: Color32::from_rgb(0x17, 0x1B, 0x19),
-        card: Color32::from_rgb(0x20, 0x25, 0x22),
-        sidebar: Color32::from_rgb(0x17, 0x1B, 0x19),
-        separator: Color32::from_rgb(0x34, 0x3B, 0x37),
-        label: Color32::from_rgb(0xE4, 0xE9, 0xE5),
-        secondary: Color32::from_rgb(0x9A, 0xA3, 0x9E),
-        tertiary: Color32::from_rgb(0x5F, 0x68, 0x63),
-        fill: Color32::from_rgb(0x2B, 0x31, 0x2E),
-        fill_hover: Color32::from_rgb(0x35, 0x3C, 0x38),
+        bg: Color32::from_rgb(0x1B, 0x1B, 0x1E),
+        card: Color32::from_rgb(0x2A, 0x2A, 0x2E),
+        sidebar: Color32::from_rgb(0x22, 0x22, 0x25),
+        separator: Color32::from_rgb(0x3E, 0x3E, 0x41),
+        label: Color32::from_rgb(0xF5, 0xF5, 0xF7),
+        secondary: Color32::from_rgb(0x98, 0x98, 0x9D),
+        tertiary: Color32::from_rgb(0x6C, 0x6C, 0x71),
+        fill: Color32::from_rgb(0x3A, 0x3A, 0x3C),
+        fill_hover: Color32::from_rgb(0x48, 0x48, 0x4A),
         accent: Color32::from_rgb(0x7F, 0xB4, 0xDE),
         green: Color32::from_rgb(0x3C, 0xCB, 0x7A),
         red: Color32::from_rgb(0xFF, 0x5F, 0x4F),
         orange: Color32::from_rgb(0xF2, 0xA9, 0x3B),
         indigo: Color32::from_rgb(0x8E, 0x93, 0xF0),
-        gray: Color32::from_rgb(0x8A, 0x91, 0x8C),
+        gray: Color32::from_rgb(0x8E, 0x8E, 0x93),
         teal: Color32::from_rgb(0x4C, 0xC3, 0xD6),
+        switch_on: Color32::from_rgb(0x30, 0xD1, 0x58),
+        switch_off: Color32::from_rgb(0x39, 0x39, 0x3D),
     };
 
     pub fn of(ui: &Ui) -> Palette {
@@ -688,16 +695,14 @@ pub fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool) -> Response {
         resp.mark_changed();
     }
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
-    let off_fill = if p.dark { p.fill } else { Color32::from_rgb(0xD5, 0xDA, 0xD4) };
-    let fill = lerp_color(off_fill, p.green, t);
+    let fill = lerp_color(p.switch_off, p.switch_on, t);
     let radius = rect.height() / 2.0;
-    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
-    let knob_r = radius - 3.0;
+    ui.painter().rect_filled(rect, CornerRadius::same(radius as u8), fill);
+    let knob_r = radius - 2.0;
     let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
     let c = Pos2::new(x, rect.center().y);
-    let knob = Rect::from_center_size(c, Vec2::splat(knob_r * 2.0));
-    ui.painter().rect_filled(knob.translate(Vec2::new(0.0, 1.0)), CornerRadius::same(5), Color32::from_black_alpha(30));
-    ui.painter().rect_filled(knob, CornerRadius::same(5), Color32::WHITE);
+    ui.painter().circle_filled(c + Vec2::new(0.0, 1.0), knob_r, Color32::from_black_alpha(30));
+    ui.painter().circle_filled(c, knob_r, Color32::WHITE);
     resp
 }
 
